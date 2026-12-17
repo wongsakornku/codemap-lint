@@ -56,6 +56,7 @@ def is_worktree_rel(path_rel: str) -> bool:
 _VENDOR_JS_SUFFIXES = (".min.js", ".production.js", ".bundle.js")
 _JS_TS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|cts|mts|js|jsx|mjs|cjs)$")
 _SPRING_CFG_RE = re.compile(r"^application(?:-[\w.-]+)?\.(?:properties|ya?ml)$")
+_ROBOT_GENERATOR = re.compile(r"<meta\b[^>]*\bcontent=[\"']Robot Framework\b[^>]*>", re.I)
 _MINIFIED_CHECK_MIN_BYTES = 16 * 1024
 _MINIFIED_LINE_LEN = 2000
 _MINIFIED_PROBE_BYTES = 8192
@@ -273,6 +274,17 @@ def _is_large_or_minified_bundle(
     return False
 
 
+def _is_robot_report(fp: str, name: str) -> bool:
+    if name not in {"log.html", "report.html"}:
+        return False
+    try:
+        with open(fp, "rb") as f:
+            head = f.read(_MINIFIED_PROBE_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return _ROBOT_GENERATOR.search(head) is not None
+
+
 def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
     """Walk root via os.scandir respecting scoped .gitignore rules and classify discovered files."""
     matcher = GitIgnoreMatcher(root, config.exclude)
@@ -333,8 +345,9 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
                     out.py_test_files.append(abs_fp)
                 else:
                     out.py_files.append(abs_fp)
-            elif name.endswith((".html", ".htm", ".jinja", ".jinja2")):
-                out.html_files.append(abs_fp)
+            elif name.endswith((".html", ".htm", ".jinja", ".jinja2", ".gohtml", ".tmpl", ".templ", ".vue")):
+                if not _is_robot_report(abs_fp, name):
+                    out.html_files.append(abs_fp)
             elif name.endswith((".jsp", ".jspx")):
                 out.jsp_files.append(abs_fp)
             elif name.endswith((".ts", ".tsx", ".jsx", ".cts", ".mts")):
@@ -349,6 +362,13 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
                     out.js_files.append(abs_fp)
                     if not _is_vendor_js(rel):
                         out.js_non_vendor_files.append(abs_fp)
+            elif name.endswith(".go"):
+                if "/vendor/" in "/" + rel or name.endswith(("_templ.go", ".pb.go")):
+                    continue
+                if name.endswith("_test.go"):
+                    out.go_test_files.append(abs_fp)
+                else:
+                    out.go_files.append(abs_fp)
             elif name.endswith((".java", ".kt")):
                 if _is_test_java(rel, name):
                     out.java_test_files.append(abs_fp)

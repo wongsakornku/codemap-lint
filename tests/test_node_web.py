@@ -1,0 +1,430 @@
+"""Synthetic Node.js route, client, and environment wiring integration tests."""
+from __future__ import annotations
+
+from code_map.core.engine import CodeMapEngine
+from code_map.frameworks.node_web import NodeWebAdapter
+from tests.helpers import FakeRepoTestCase
+
+
+class NodeWebIntegrationTests(FakeRepoTestCase):
+    def test_express_nested_routers_and_client_calls_on_same_line(self) -> None:
+        self.write("package.json", '{"dependencies":{"express":"*","axios":"*"}}')
+        self.write(
+            "server.mjs",
+            """
+            import makeApp from 'express';
+            import { orders as ordersRouter } from './routes/orders.js';
+            const app = makeApp();
+            app.use('/api/v1', authMiddleware, ordersRouter);
+            app.use('/api/v2', ordersRouter);
+            app.get('env');
+            app.all('/api/health', handler); fetch('/api/health', { method: 'DELETE' });
+            """,
+        )
+        self.write(
+            "routes/orders.ts",
+            """
+            import { Router as createRouter } from 'express';
+            import items from './items';
+            export const orders = createRouter();
+            orders.use('/orders', items);
+            """,
+        )
+        self.write(
+            "routes/items/index.cjs",
+            """
+            const express = require('express');
+            const router = express.Router();
+            module.exports = router;
+            router.route('/items/:id')
+              .get(handler)
+              .patch(handler);
+            /* router.get('/api/ignored', handler); */
+            router.get('/api/internal', handler); fetch('/api/v1/orders/api/internal');
+            """,
+        )
+        self.write(
+            "client.ts",
+            """
+            import http from 'axios';
+            fetch(`/api/v1/orders/items/${id}`);
+            http.patch('/api/v2/orders/items/7', payload);
+            http.delete('/api/v2/orders/items/7');
+            fetch('/api/missing');
+            """,
+        )
+        self.write("app/api/next-only/route.ts", "export function GET() {}\n")
+        self.write("next-client.js", "fetch('/api/next-only');\n")
+        self.write("docs/routes.md", "Use `/api/v1/orders/items/7` or `/api/stale` to load an item.\n")
+
+        engine = CodeMapEngine(self.root)
+        self.assertTrue(NodeWebAdapter().detect(engine._discover(), engine.cache))
+        check = engine.check()
+        self.assertEqual([call["norm"] for call in check["unmapped_fetches"]], ["/api/missing"])
+        mismatch, = check["method_mismatches"]
+        self.assertEqual((mismatch["method"], mismatch["allowed"]), ("DELETE", ["GET", "PATCH"]))
+        result = engine.find("/api/v1/orders/items/:id", exact=True)
+        self.assertEqual({route["method"] for route in result["routes"]}, {"GET", "PATCH"})
+        health = engine.find("/api/health", exact=True)
+        self.assertEqual([route["method"] for route in health["routes"]], ["ANY"])
+        self.assertEqual([call["method"] for call in health["fetches"]], ["DELETE"])
+        self.assertFalse(engine.find("/api/internal", exact=True).get("fetches"))
+        self.assertTrue(engine.find("/api/next-only", exact=True)["routes"])
+        missing = engine.check_docs()["missing"]
+        self.assertEqual([(ref["kind"], ref["missing"]) for ref in missing], [("route", "/api/stale")])
+
+    def test_fastify_scoped_plugins_and_axios_config(self) -> None:
+        self.write(
+            ".codemap.toml",
+            """
+            [[services]]
+            name = "shop"
+            route_files = ["plugins/*.cts"]
+            web_files = ["client.*"]
+            """,
+        )
+        self.write(
+            "main.cjs",
+            """
+            const makeServer = require('fastify');
+            const { orders: ordersPlugin } = require('./plugins/orders.cjs');
+            const server = makeServer();
+            server.register(ordersPlugin, { prefix: '/api' });
+            server.get('/api/status', handler);
+            """,
+        )
+        self.write(
+            "plugins/orders.cts",
+            """
+            const { admin } = require('./admin');
+            exports.orders = async function (instance: FastifyInstance) {
+                instance.register(admin, { prefix: '/admin' });
+                instance.route({
+                    method: ['DELETE', 'PATCH'],
+                    url: '/orders/:id',
+                    handler: deleteOrder,
+                });
+            };
+            const ordinary = (instance) => { instance.get('/decoy', handler); };
+            """,
+        )
+        self.write(
+            "plugins/admin.cjs",
+            """
+            module.exports = { admin };
+            async function admin(app) {
+                app.get('/status', handler);
+            }
+            """,
+        )
+        self.write(
+            "client.js",
+            """
+            const ax = require('axios');
+            const api = ax.create({ baseURL: '/api' });
+            ax({
+                method: 'delete',
+                url: '/api/orders/1',
+            });
+            ax('/api/orders/2', { method: 'PATCH' });
+            api.delete('/orders/3');
+            ax.get('/api/admin/status');
+            ax.get('/api/status');
+            """,
+        )
+        self.write(
+            "client.ts",
+            """
+            import axios from 'axios';
+            const api = axios.create({ baseURL: '/api' });
+            api.request({ url: '/orders/4', method: 'PATCH' });
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual(check["unmapped_fetches"], [])
+        self.assertEqual(check["method_mismatches"], [])
+        self.assertEqual(check["cross_port_fetches"], [])
+        routes = engine.find("/api/orders/:id", exact=True)["routes"]
+        self.assertEqual({(route["method"], route["service"]) for route in routes}, {("DELETE", "shop"), ("PATCH", "shop")})
+        self.assertEqual([call["method"] for call in engine.find("/api/orders/2", exact=True)["fetches"]], ["PATCH"])
+        self.assertEqual([call["method"] for call in engine.find("/api/orders/4", exact=True)["fetches"]], ["PATCH"])
+        self.assertFalse(engine.find("/api/decoy", exact=True).get("routes"))
+
+    def test_hono_base_path_sub_app_methods_and_env(self) -> None:
+        self.write(
+            "main.mts",
+            """
+            import { Hono } from 'hono';
+            import hooks from './hooks.mjs';
+            const app = new Hono<Bindings>().basePath('/api');
+            app.route('/webhooks', hooks);
+            app.on('GET', '/api/repeated', handler);
+            const other = { get: () => {} };
+            // app.get('/api/commented', handler);
+            """,
+        )
+        self.write(
+            "hooks.mts",
+            """
+            import { Hono as Web } from 'hono';
+            const hooks = new Web().basePath('/v2');
+            hooks.on(['GET', 'POST'], '/line', (c) => c.env.LINE_SECRET);
+            hooks.get('/ready', (c) => c.env.UNDECLARED_WORKER_SECRET);
+            export default hooks;
+            """,
+        )
+        self.write(
+            "bot.mjs",
+            """
+            const {
+                BOT_TOKEN,
+                WEBHOOK_SECRET,
+            } = process.env;
+            const channel = process.env['CHANNEL_SECRET'];
+            const unrelated = c.env.IGNORE_THIS;
+            """,
+        )
+        self.write(".env.example", "LINE_SECRET=\nBOT_TOKEN=\nWEBHOOK_SECRET=\nCHANNEL_SECRET=\n")
+        self.write("client.js", "fetch('/api/webhooks/v2/line', { method: 'POST' });\n")
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual(check["unmapped_fetches"], [])
+        self.assertEqual(check["method_mismatches"], [])
+        self.assertEqual(check["undeclared_env_reads"], ["UNDECLARED_WORKER_SECRET"])
+        self.assertEqual(check["unused_env_example"], [])
+        self.assertEqual([r["method"] for r in engine.find("/api/webhooks/v2/line", exact=True)["routes"]], ["GET", "POST"])
+        self.assertTrue(engine.find("/api/api/repeated", exact=True)["routes"])
+        line_secret = engine.find("LINE_SECRET", exact=True)["env"]["LINE_SECRET"]
+        self.assertEqual([loc["file"] for loc in line_secret["reads"]], ["hooks.mts"])
+        self.assertFalse(engine.find("IGNORE_THIS", exact=True).get("env"))
+
+    def test_mount_cycle_terminates_without_unprefixed_aliases(self) -> None:
+        self.write(
+            "server.js",
+            """
+            const express = require('express');
+            const app = express();
+            const first = express.Router();
+            const second = express.Router();
+            app.use('/api', first);
+            first.use('/child', second);
+            second.use('/cycle', first);
+            second.get('/resource', handler);
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        self.assertTrue(engine.find("/api/child/resource", exact=True)["routes"])
+        self.assertFalse(engine.find("/resource", exact=True).get("routes"))
+
+    def test_manifest_detection_and_server_receiver_named_axios(self) -> None:
+        self.write("nested/package.json", '{"devDependencies":{"hono":"*"}}')
+        engine = CodeMapEngine(self.root)
+        self.assertTrue(NodeWebAdapter().detect(engine._discover(), engine.cache))
+        self.write(
+            "server.js",
+            """
+            const makeApp = require('express');
+            const { Router } = require('express');
+            const app = makeApp();
+            const axios = Router();
+            axios.post('/api/server', handler);
+            app.use(axios);
+            """,
+        )
+        result = engine.find("/api/server", exact=True)
+        self.assertTrue(result["routes"])
+        self.assertFalse(result.get("fetches"))
+
+    def test_fastify_cli_activates_chained_and_inline_plugins(self) -> None:
+        self.write("srv/package.json", '{"scripts":{"start":"fastify start server.cjs"}}')
+        self.write(
+            "srv/server.cjs",
+            """
+            module.exports = async function (server) {
+                server.addHook('onRequest', hook)
+                server.register(require('./read'), { prefix: '/api/read' })
+                    .register(async (server) => {
+                        server.get('/items', handler)
+                        server.get('/extra', handler)
+                    }, { prefix: '/api/extra' })
+                server.post('/api/action', handler)
+            }
+            """,
+        )
+        self.write(
+            "srv/read.cjs",
+            """
+            module.exports = function (instance) {
+                instance
+                    .get('/', handler)
+                    .get('/:id', handler)
+            }
+            """,
+        )
+        self.write("srv/unrelated.cjs", "module.exports = (s) => { s.get('/decoy', handler) };")
+        self.write(
+            "client.js",
+            """
+            fetch('/api/read')
+            fetch('/api/read/4')
+            fetch('/api/extra/items')
+            fetch('/api/extra/extra')
+            fetch('/api/action', {method: 'POST'})
+            fetch('/api/missing')
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        self.assertEqual([c["norm"] for c in engine.check()["unmapped_fetches"]], ["/api/missing"])
+        self.assertFalse(engine.find("/decoy", exact=True).get("routes"))
+        self.assertFalse(engine.find("/items", exact=True).get("routes"))
+        self.assertFalse(engine.find("/api/extra", exact=True).get("fetches"))
+
+    def test_express_constructor_and_literal_route_table_mounts(self) -> None:
+        self.write(
+            "server.ts",
+            """
+            import express from 'express';
+            import gateway from './gateway';
+            const server = express().use(gateway);
+            """,
+        )
+        self.write(
+            "gateway.ts",
+            """
+            import { Router } from 'express';
+            import gallery from './gallery';
+            const routes = [{ prefix: '/gallery', child: gallery }];
+            const api = Router().get('/ready', handler);
+            routes.forEach((item) => {
+                api.use(item.prefix, item.child);
+            });
+            export default Router().use('/api', api);
+            """,
+        )
+        self.write(
+            "gallery.ts",
+            """
+            import { Router } from 'express';
+            const gallery = Router();
+            gallery.route('/pictures').get(handler).post(handler);
+            export default gallery;
+            """,
+        )
+        self.write("client.js", "fetch('/api/gallery/pictures'); fetch('/api/ready');")
+        engine = CodeMapEngine(self.root)
+        self.assertEqual(engine.check()["unmapped_fetches"], [])
+        self.assertEqual(
+            {route["method"] for route in engine.find("/api/gallery/pictures", exact=True)["routes"]},
+            {"GET", "POST"},
+        )
+        self.assertFalse(engine.find("/pictures", exact=True).get("routes"))
+
+    def test_external_http_and_module_paths_are_outside_local_wiring(self) -> None:
+        self.write(
+            "client.ts",
+            """
+            import axios from 'axios';
+            export * from
+                './api/definitions.js';
+            const lazy = import('./api/components.js'); fetch('/api/missing');
+            fetch('https://service.example.com/api/remote');
+            axios.get('//service.example.com/api/secondary');
+            fetch('http://localhost:8000/api/local');
+            """,
+        )
+        self.write(
+            "app.html",
+            """
+            <div id="app"></div>
+            <script>
+            fetch('https://service.example.com/api/from-html');
+            </script>
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        self.assertEqual(
+            [c["norm"] for c in engine.check()["unmapped_fetches"]],
+            ["/api/missing", "/api/local"],
+        )
+        self.assertEqual(
+            engine.find("/api/remote", exact=True)["fetches"][0]["host"], "service.example.com",
+        )
+        self.assertFalse(engine.find("/api/definitions.js", exact=True).get("fetches"))
+        self.assertEqual(engine.find("#app", exact=True)["dom_ids"], engine.find("app", exact=True)["dom_ids"])
+
+    def test_client_wrappers_generics_and_path_predicates(self) -> None:
+        self.write(
+            "client.ts",
+            """
+            import axios from 'axios';
+            class CreditClient {
+                private root = '/api';
+                private async send<T>(suffix: string, options: RequestInit = {}): Promise<T> {
+                    return fetch(`${this.root}${suffix}`, { ...options });
+                }
+                replace(id: string) {
+                    return this.send<Result>(`/credits/${id}`, { method: 'PUT' });
+                }
+                list(filter: string) {
+                    const query = filter ? `?filter=${filter}` : '';
+                    return this.send(`/credits${query}`);
+                }
+            }
+            axios.post<Result>('/api/credits');
+            path.startsWith('/api/guard'); path.includes('/api/another-guard');
+            fetch(`${otherOrigin}/api/remote`);
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        self.assertEqual(
+            {(call["method"], call["norm"]) for call in engine.check()["unmapped_fetches"]},
+            {("GET", "/api/credits"), ("POST", "/api/credits"), ("PUT", "/api/credits/{}")},
+        )
+        self.assertTrue(engine.find("/api/remote", exact=True)["fetches"][0]["origin_dynamic"])
+        self.assertEqual([c["norm"] for c in engine.check()["unresolved_api_origins"]], ["/api/remote"])
+        self.assertEqual(engine.find("/api/guard", exact=True)["fetches"][0]["via"], "path_ref")
+
+    def test_vite_connect_path_guard_and_delegated_methods(self) -> None:
+        self.write(
+            "vite.config.ts",
+            """
+            import { defineConfig } from 'vite';
+            import { connect as mount } from './src/middleware.js';
+            export default defineConfig({ plugins: [{
+                configureServer(server) { mount(server.middlewares); },
+                configurePreviewServer(server) { mount(server.middlewares); },
+            }] });
+            """,
+        )
+        self.write(
+            "src/middleware.ts",
+            """
+            export function connect(stack) {
+                stack.use((req, res, next) => {
+                    const pathname = req.url?.split('?')[0];
+                    if (pathname !== '/api/credits') return next();
+                    serve(req, res);
+                });
+            }
+            export function detached(stack) {
+                stack.use((req, res, next) => {
+                    if (req.url !== '/api/detached') return next();
+                    serve(req, res);
+                });
+            }
+            function serve(request, response) {
+                if (request.method === 'GET') read(response);
+                if (request.method === 'PATCH') write(response);
+            }
+            """,
+        )
+        self.write("client.js", "fetch('/api/credits', { method: 'PATCH' });")
+        engine = CodeMapEngine(self.root)
+        routes = engine.find("/api/credits", exact=True)["routes"]
+        self.assertEqual([(r["method"], r["file"]) for r in routes], [
+            ("GET", "src/middleware.ts"), ("PATCH", "src/middleware.ts"),
+        ])
+        self.assertFalse(engine.find("/api/detached", exact=True).get("routes"))
+        self.assertFalse(engine.check()["method_mismatches"])
+        self.assertFalse(engine.check()["unmapped_fetches"])

@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 import ast
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from code_map.parsers.go_lang import GoSource
 
 
 class FileCache:
-    """Caches file text, line splits, parsed Python ASTs, and JS function spans for one invocation."""
+    """Caches source text and parser results for one invocation."""
 
     def __init__(self) -> None:
         self._text: dict[str, str] = {}
         self._lines: dict[str, list[str]] = {}
         self._ast: dict[str, Optional[ast.AST]] = {}
+        self._go: dict[str, GoSource] = {}
         self._js_spans: dict[str, list[tuple[int, int, str]]] = {}
 
     def clear(self) -> None:
@@ -19,6 +23,7 @@ class FileCache:
         self._lines.clear()
         self._ast.clear()
         self._js_spans.clear()
+        self._go.clear()
 
     def read_text(self, fp: str) -> str:
         if fp not in self._text:
@@ -47,3 +52,11 @@ class FileCache:
 
     def set_js_spans(self, fp: str, spans: list[tuple[int, int, str]]) -> None:
         self._js_spans[fp] = spans
+
+
+    def read_go(self, fp: str) -> GoSource:
+        from code_map.parsers.go_lang import GoSource
+
+        if fp not in self._go:
+            self._go[fp] = GoSource(self.read_text(fp))
+        return self._go[fp]

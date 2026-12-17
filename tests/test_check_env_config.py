@@ -2,10 +2,53 @@
 from __future__ import annotations
 
 from code_map.core.engine import CodeMapEngine
+from code_map.core.models import Location
+from code_map.parsers.javascript import extract_js_env_reads
 from tests.helpers import FakeRepoTestCase
 
 
 class EnvConfigCheckTests(FakeRepoTestCase):
+    def test_js_and_ts_environment_reads(self) -> None:
+        self.write(
+            "app/server.js",
+            """
+            const url = process.env.APP_URL;
+            const {
+                API_TOKEN: token = process.env.DEFAULT_TOKEN,
+                // Ignore old keys, FAKE_BINDING: oldValue
+                WEBHOOK_SECRET = "skip, IGNORED_BINDING = placeholder",
+            } = process.env;
+            // process.env.IGNORED_LINE
+            /*
+             * process.env.IGNORED_BLOCK
+             */
+            const label = "process.env.IGNORED_STRING";
+            const result = `process.env.IGNORED_TEMPLATE ${process.env.DISPLAY_NAME}`;
+            """,
+        )
+        self.write("app/worker.mjs", 'const token = process.env["WORKER_TOKEN"];')
+        self.write("app/legacy.cjs", "const token = process.env['LEGACY_TOKEN'];")
+        self.write("app/client.ts", "const url = import.meta.env.PUBLIC_URL; const mode = process.env.APP_MODE;")
+        self.write(
+            ".env.example",
+            "APP_URL=\nAPI_TOKEN=\nWEBHOOK_SECRET=\nWORKER_TOKEN=\nLEGACY_TOKEN=\nPUBLIC_URL=\nAPP_MODE=\nSTALE_VAR=\n",
+        )
+
+        engine = CodeMapEngine(self.root)
+        result = engine.check()
+        self.assertEqual(result["undeclared_env_reads"], ["DEFAULT_TOKEN", "DISPLAY_NAME"])
+        self.assertEqual(result["unused_env_example"], ["STALE_VAR"])
+        found = engine.find("API_TOKEN", exact=True)
+        self.assertEqual(found["env"]["API_TOKEN"]["reads"], [{"file": "app/server.js", "line": 3}])
+
+    def test_hono_environment_reads_are_opt_in(self) -> None:
+        source = "c.env.WEBHOOK_SECRET; c.env.lowercase; unrelated.env.IGNORED;"
+        self.assertEqual(extract_js_env_reads(source, "app.ts"), {})
+        self.assertEqual(
+            extract_js_env_reads(source, "app.ts", include_hono_c_env=True),
+            {"WEBHOOK_SECRET": [Location("app.ts", 1)]},
+        )
+
     def test_env_settings_typos_duplicate_helpers_and_baseline(self) -> None:
         self.write(
             ".codemap.toml",

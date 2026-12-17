@@ -1,4 +1,4 @@
-"""Vanilla JavaScript parser: --outline, --find symbols, fetch() calls, DOM refs, and window globals."""
+"""JavaScript parser for outlines, symbol searches, API calls, DOM wiring, and environment reads."""
 from __future__ import annotations
 
 import re
@@ -6,12 +6,15 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from code_map.core.cache import FileCache
 from code_map.core.models import ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
-from code_map.frameworks.common import normalize_api_path
+from code_map.frameworks.common import join_url_prefix, normalize_api_path
+from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier
 from code_map.parsers.python_ast import enclosing_fn
+from code_map.parsers.vue_sfc import vue_script_lines
 
 JS_CONTROL_KEYWORDS: frozenset[str] = frozenset(
     {
@@ -65,6 +68,10 @@ DOM_REF_PATS = (
     re.compile(r"""querySelector(?:All)?\(\s*["']#([a-zA-Z][a-zA-Z0-9_-]*)(?:["']\s*\)|[\s>+~.:,\[])"""),
 )
 
+_PATH_COMPARISON_PAT = re.compile(r"(?:===?|!==?)\s*$")
+_PATH_PREDICATES = frozenset({
+    "startsWith", "endsWith", "includes", "indexOf", "lastIndexOf", "match", "search", "replace", "replaceAll", "split",
+})
 _VERB_PREFIX_PAT = re.compile(r"""\(\s*["'](GET|POST|PUT|DELETE|PATCH)["']\s*,\s*$""")
 _CONCAT_PART_PAT = re.compile(
     r"""\s*\+\s*(?:(?P<q>["'])(?P<lit>(?:\\.|(?!(?P=q)).)*)(?P=q)|(?P<expr>[A-Za-z_$][\w$.]*(?:\([^()]*\))?))"""
@@ -353,6 +360,238 @@ def strip_js_comments(line: str, in_block_comment: bool = False) -> tuple[str, b
     return "".join(out), in_block_comment
 
 
+_ENV_KEY = r"_*[A-Z][A-Z0-9_]*"
+_JS_COMMENT_TOKEN = r"//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)"
+_JS_QUOTED_TOKEN = r""""(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'"""
+_JS_ENV_TOKEN_PAT = re.compile(
+    rf"{_JS_COMMENT_TOKEN}|{_JS_QUOTED_TOKEN}"
+    r"|(?<![\w$])(?:const|let|var)(?=\s*\{(?P<bindings>[^{}]+)\}\s*=\s*process\.env\b(?![\w$.]|\s*\[))"
+    rf"|(?<![\w$])(?:process\.env|import\.meta\.env)(?:\.(?P<dot>{_ENV_KEY})(?![\w$])"
+    rf"""|\[\s*(?P<quote>['"])(?P<bracket>{_ENV_KEY})(?P=quote)\s*\])"""
+    rf"|(?<![\w$.])c\.env\.(?P<hono>{_ENV_KEY})(?![\w$])"
+    r"|(?P<delimiter>[\x60{}])"
+)
+_JS_ENV_BINDING_PAT = re.compile(rf"(?:^|,)\s*({_ENV_KEY})(?=\s*(?:[,=:]|$))")
+_JS_BINDING_NONCODE_PAT = re.compile(rf"{_JS_COMMENT_TOKEN}|{_JS_QUOTED_TOKEN}")
+_JS_TEMPLATE_TEXT_PAT = re.compile(r"(?:\\[\s\S]|[^\x60\\$]|\$(?!\{))*(\x60|\$\{|\Z)")
+
+
+def extract_js_env_reads(src: str, rel: str, *, include_hono_c_env: bool = False) -> dict[str, list[Location]]:
+    """Find static JS/TS environment reads and their source lines."""
+    if "process.env" not in src and "import.meta.env" not in src and not (include_hono_c_env and "c.env." in src):
+        return {}
+
+    hits: list[tuple[int, str]] = []
+    interpolation_depths: list[int] = []
+    offset = 0
+    while match := _JS_ENV_TOKEN_PAT.search(src, offset):
+        offset = match.end()
+        delimiter = match["delimiter"]
+        if delimiter == "`" or (delimiter == "}" and interpolation_depths and interpolation_depths[-1] == 0):
+            if delimiter == "}":
+                interpolation_depths.pop()
+            # Skip template text, then resume scanning at the next expression.
+            template = _JS_TEMPLATE_TEXT_PAT.match(src, offset)
+            assert template is not None
+            offset = template.end()
+            if template[1] == "${":
+                interpolation_depths.append(0)
+        elif delimiter and interpolation_depths:
+            interpolation_depths[-1] += 1 if delimiter == "{" else -1
+
+        key = match["dot"] or match["bracket"] or (match["hono"] if include_hono_c_env else None)
+        if key:
+            hits.append((match.start(), key))
+        elif bindings := match["bindings"]:
+            bindings = _JS_BINDING_NONCODE_PAT.sub(lambda token: " " * len(token[0]), bindings)
+            hits.extend(
+                (match.start("bindings") + binding.start(1), binding[1])
+                for binding in _JS_ENV_BINDING_PAT.finditer(bindings)
+            )
+
+    reads: dict[str, list[Location]] = defaultdict(list)
+    lineno, line_offset = 1, 0
+    for key_offset, key in sorted(hits):
+        lineno += src.count("\n", line_offset, key_offset)
+        line_offset = key_offset
+        loc = Location(rel, lineno)
+        if not reads[key] or reads[key][-1] != loc:
+            reads[key].append(loc)
+    return dict(reads)
+
+
+_AXIOS_METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
+_ABSOLUTE_URL = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:)?//")
+
+
+def _axios_calls(
+    js: JSSource, route_literals: LiteralPositions | None,
+) -> tuple[list[tuple[Token, str, str | None]], LiteralPositions]:
+    bindings = list(js.bindings())
+    libraries = {
+        binding.local for binding in bindings if binding.module == "axios" and binding.member in ("default", "*")
+    }
+    declared = {binding.local for binding in bindings}
+    declared.update(
+        js.text(i + 1) for i, token in enumerate(js.tokens) if token.text in ("const", "let", "var", "function")
+    )
+    if "axios" not in declared:
+        libraries.add("axios")
+
+    clients = dict.fromkeys(libraries, "")
+    literals: LiteralPositions = {}
+    for i, token in enumerate(js.tokens):
+        if token.text not in ("const", "let", "var") or not is_identifier(js.text(i + 1)):
+            continue
+        if js.text(i + 2) != "=" or js.text(i + 3) not in libraries:
+            continue
+        if js.words(i + 4, i + 7) != (".", "create", "("):
+            continue
+        options = js.parts(i + 6)
+        base = js.literal(js.properties(options[0][0]).get("baseURL", (0, 0))) if options else None
+        clients[js.text(i + 1)] = (base.literal() or "") if base else ""
+        if base:
+            literals.setdefault(base.line, set()).add(base.column)
+
+    calls: list[tuple[Token, str, str | None]] = []
+    for i, token in enumerate(js.tokens):
+        if token.text not in clients or js.text(i - 1) == ".":
+            continue
+        member = js.text(i + 2) if js.text(i + 1) == "." else ""
+        if member and member not in _AXIOS_METHODS and member != "request":
+            continue
+        opening = js.call_opening(i + (3 if member else 1))
+        if opening < 0 or not (args := js.parts(opening)):
+            continue
+        fields = js.properties(args[0][0])
+        method = member.upper() if member in _AXIOS_METHODS else "GET"
+        base = clients[token.text]
+        if member in _AXIOS_METHODS or (not member and js.text(args[0][0]) != "{"):
+            url = js.literal(args[0], template=True)
+            if not member and len(args) > 1:
+                fields = js.properties(args[1][0])
+        else:
+            url = js.literal(fields.get("url", (0, 0)), template=True)
+        if member not in _AXIOS_METHODS and "method" in fields:
+            value = js.literal(fields["method"])
+            method = (value.literal() or "").upper() if value else None
+        if not url or (route_literals and url.column in route_literals.get(url.line, ())):
+            continue
+        path = url.literal(template=True) or ""
+        literals.setdefault(url.line, set()).add(url.column)
+        if base and not _ABSOLUTE_URL.match(path):
+            path = join_url_prefix(base, "/" + path.lstrip("/"))
+        if path:
+            calls.append((token, path, method))
+    return calls, literals
+
+
+def _class_request_calls(js: JSSource) -> list[tuple[Token, Token, str, str | None]]:
+    """Follow same-class endpoint wrappers with a literal base and forwarded options."""
+    calls = []
+    for i, token in enumerate(js.tokens):
+        if token.text != "class" or not is_identifier(js.text(i + 1)) or js.text(i + 2) != "{":
+            continue
+        start = i + 2
+        end = js.closes.get(start, start)
+        base_fields: dict[str, str] = {}
+        methods: dict[str, str] = {}
+        query_vars: dict[int, set[str]] = {}
+        j = start + 1
+        while j < end:
+            name = js.text(j)
+            if is_identifier(name) and js.text(j + 1) == "=" and (value := js.literal((j + 2, j + 3))):
+                base_fields[name] = value.literal() or ""
+            opening = js.call_opening(j + 1) if is_identifier(name) else -1
+            if opening >= 0:
+                args = js.parts(opening)
+                body = js.closes[opening] + 1
+                # A typed return such as Promise<Result> can precede the body.
+                while js.text(body) not in ("{", ";", "=", "", "}"):
+                    body += 1
+                body_end = js.closes.get(body, body)
+                if args and body_end > body:
+                    endpoint = js.text(args[0][0])
+                    options = js.text(args[1][0]) if len(args) > 1 else ""
+                    for k in range(body + 1, body_end):
+                        if js.words(k, k + 2) != ("fetch", "("):
+                            continue
+                        fetch_args = js.parts(k + 1)
+                        url = js.literal(fetch_args[0], template=True) if fetch_args else None
+                        if not url:
+                            continue
+                        match = re.fullmatch(r"\$\{this\.([\w$]+)\}\$\{" + re.escape(endpoint) + r"\}", url.literal(template=True) or "")
+                        if match and len(fetch_args) > 1 and (
+                            js.words(*fetch_args[1]) == (options,)
+                            or js.words(fetch_args[1][0], fetch_args[1][0] + 5) == ("{", ".", ".", ".", options)
+                        ):
+                            methods[name] = match[1]
+                    names = set()
+                    for k in range(body + 1, body_end):
+                        if js.text(k) != "const" or js.text(k + 2) != "=" or js.text(k + 4) != "?":
+                            continue
+                        query = js.literal((k + 5, k + 6), template=True)
+                        empty = js.literal((k + 7, k + 8))
+                        if (
+                            query and (query.literal(template=True) or "").startswith("?")
+                            and js.text(k + 6) == ":" and empty and empty.literal() == ""
+                        ):
+                            names.add(js.text(k + 1))
+                    if names:
+                        for k in range(body + 1, body_end):
+                            if js.words(k, k + 2) == ("this", "."):
+                                query_vars[k] = names
+                    j = body_end
+            j = js.closes.get(j, j) + 1
+        if not methods:
+            continue
+        for j in range(start + 1, end):
+            if js.words(j, j + 2) != ("this", ".") or (name := js.text(j + 2)) not in methods:
+                continue
+            base = base_fields.get(methods[name], "")
+            opening = js.call_opening(j + 3)
+            args = js.parts(opening)
+            url = js.literal(args[0], template=True) if args else None
+            if not base.startswith("/") or not url or not (path := url.literal(template=True)) or not path.startswith("/"):
+                continue
+            method = "GET"
+            if len(args) > 1:
+                fields = js.properties(args[1][0])
+                verb = js.literal(fields.get("method", (0, 0)))
+                if verb:
+                    method = (verb.literal() or "").upper()
+                elif "method" in fields or js.text(args[1][0]) != "{":
+                    method = None
+            if names := query_vars.get(j):
+                match = re.search(r"\$\{([\w$]+)\}$", path)
+                if match and match[1] in names:
+                    path = path[:match.start()]
+            calls.append((js.tokens[j], url, join_url_prefix(base, path), method))
+    return calls
+
+
+def _api_host(url: str) -> str:
+    if not _ABSOLUTE_URL.match(url):
+        return ""
+    try:
+        return urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+
+
+def _module_literals(js: JSSource) -> LiteralPositions:
+    out: LiteralPositions = {}
+    for i, token in enumerate(js.tokens):
+        if not token.text.startswith(("'./", '"./', "'../", '"../')):
+            continue
+        if (
+            js.text(i - 1) in ("from", "import")
+            or js.words(i - 2, i) in (("require", "("), ("import", "("))
+        ):
+            out.setdefault(token.line, set()).add(token.column)
+    return out
+
+
 def extract_api_calls_from_lines(
     lines: list[str],
     rel: str,
@@ -362,10 +601,47 @@ def extract_api_calls_from_lines(
     is_js_file: bool,
     *,
     include_enclosing_fn: bool = True,
+    route_literals: LiteralPositions | None = None,
 ) -> list[ApiCall]:
-    """Extract fetch/api calls and literal API URLs from a JS or HTML file."""
-    call_pat, _ = _compile_api_pats(api_prefixes)
+    """Extract fetch, Axios, and other API URL references from JavaScript or HTML."""
+    call_pat, str_pat = _compile_api_pats(api_prefixes)
     out: list[ApiCall] = []
+    client_literals: LiteralPositions = {}
+    module_literals: LiteralPositions = {}
+    if is_js_file:
+        src = "\n".join(lines) if rel.endswith(".vue") else cache.read_text(fp)
+        has_axios = "axios" in src
+        has_wrappers = "class " in src and "fetch" in src and "${this." in src
+        has_modules = "./" in src and any(word in src for word in ("import", "export", "require"))
+        if has_axios or has_modules or has_wrappers:
+            js = JSSource(src)
+            if has_modules:
+                module_literals = _module_literals(js)
+            calls = []
+            if has_axios:
+                calls, client_literals = _axios_calls(js, route_literals)
+            if has_wrappers:
+                for token, url, path, method in _class_request_calls(js):
+                    client_literals.setdefault(url.line, set()).add(url.column)
+                    calls.append((token, path, method))
+            for token, raw, method in calls:
+                idx = _find_prefix_idx(raw, api_prefixes)
+                if idx < 0:
+                    continue
+                path = raw[idx:]
+                out.append(ApiCall(
+                    raw=path,
+                    norm=normalize_api_path(path),
+                    method=method,
+                    file=rel,
+                    line=token.line,
+                    via="call",
+                    enclosing_fn=js_fn_at(fp, token.line, cache) if include_enclosing_fn else "",
+                    is_relative=not _ABSOLUTE_URL.match(raw) and not raw.startswith("${"),
+                    dynamic="${" in raw,
+                    host=_api_host(raw),
+                    origin_dynamic=raw.startswith("${"),
+                ))
     in_block = False
     for lineno, raw_line in enumerate(lines, 1):
         line, in_block = strip_js_comments(raw_line, in_block)
@@ -379,6 +655,12 @@ def extract_api_calls_from_lines(
                 lit_start = start
             else:
                 lit_start = -1
+            if (
+                lit_start in client_literals.get(lineno, ())
+                or lit_start in module_literals.get(lineno, ())
+                or (route_literals and lit_start in route_literals.get(lineno, ()))
+            ):
+                continue
             dyn = _concat_url(line, lit_start) if lit_start >= 0 else None
             method = _infer_fetch_method(lines, lineno - 1, start) if via == "call" else None
             vm = _VERB_PREFIX_PAT.search(line[:lit_start]) if lit_start >= 0 else None
@@ -388,12 +670,27 @@ def extract_api_calls_from_lines(
                 idx = _find_prefix_idx(dyn, api_prefixes)
                 path = dyn[idx:] if idx >= 0 else dyn
             is_rel = True
+            host = ""
+            origin_dynamic = False
+            if via == "ref":
+                if _PATH_COMPARISON_PAT.search(line, 0, lit_start):
+                    via = "path_ref"
+                if ("//" in line or "${" in line) and (literal := str_pat.match(line, lit_start)):
+                    raw_ref = literal.group(1)
+                    host = _api_host(raw_ref)
+                    origin_dynamic = raw_ref.startswith("${")
+                    is_rel = not host and not origin_dynamic
             if via == "call" and start in call_matches:
                 m = call_matches[start]
                 raw_full = m.group(1)
+                host = _api_host(raw_full)
+                callee = line[start:m.start(1)].partition("(")[0].rsplit(".", 1)[-1]
+                if callee in _PATH_PREDICATES:
+                    via, method = "path_ref", None
                 full_call = m.group(0)
                 prefix_part = full_call[: full_call.find(raw_full)] if raw_full in full_call else ""
-                is_rel = any(raw_full.startswith(p) for p in api_prefixes) and "+" not in prefix_part
+                origin_dynamic = raw_full.startswith("${") or "+" in prefix_part
+                is_rel = not host and not origin_dynamic
             out.append(
                 ApiCall(
                     raw=path,
@@ -405,9 +702,11 @@ def extract_api_calls_from_lines(
                     enclosing_fn=js_fn_at(fp, lineno, cache) if (is_js_file and include_enclosing_fn) else "",
                     is_relative=is_rel,
                     dynamic=dyn is not None,
+                    host=host,
+                    origin_dynamic=origin_dynamic,
                 )
             )
-    return out
+    return sorted(out, key=lambda call: call.line) if client_literals else out
 
 
 def find_js_symbols(
@@ -423,7 +722,7 @@ def find_js_symbols(
     api_prefixes: tuple[str, ...] = ("/api/",),
 ) -> dict[str, Any]:
     """Search JS/TS/HTML files for function defs, calls, property reads, object keys, and string literals."""
-    from code_map.parsers.ts_react import match_multiline_ts_arrow, ts_def
+    from code_map.parsers.typescript import match_multiline_ts_arrow, ts_def
 
     q = query.lower()
     needle = query if case_sensitive else q
@@ -445,9 +744,10 @@ def find_js_symbols(
 
     for fp in files:
         rel = rel_path(fp, root)
-        is_ts = fp.endswith((".ts", ".tsx", ".jsx", ".cts", ".mts"))
+        is_vue = fp.endswith(".vue")
+        is_ts = is_vue or fp.endswith((".ts", ".tsx", ".jsx", ".cts", ".mts"))
         is_js_like = is_ts or fp.endswith((".js", ".mjs", ".cjs"))
-        lines = cache.read_lines(fp)
+        lines = vue_script_lines(cache.read_text(fp)) if is_vue else cache.read_lines(fp)
         in_block = False
         for lineno, raw_line in enumerate(lines, 1):
             code_line, in_block = strip_js_comments(raw_line, in_block) if is_js_like else (raw_line, False)
@@ -540,11 +840,14 @@ def extract_js_facts(
     *,
     mode: str = "check",
     include_enclosing_fn: bool = False,
+    route_literals: dict[str, LiteralPositions] | None = None,
+    hono_files: set[str] | None = None,
 ) -> LayerFacts:
-    """Extract JS API calls, DOM defs/refs, handler defs, and window global usage."""
+    """Extract JS API calls, DOM wiring, window global usage, and env reads."""
     facts = LayerFacts()
     need_full = mode == "check"
     need_find_or_check = mode in ("check", "find")
+    env_files = set(non_vendor_js) if need_find_or_check else set()
     collect_js_defs = bool(config.duplicate_helpers.js) and need_full
     def_pats = (
         [
@@ -559,6 +862,11 @@ def extract_js_facts(
     for fp in js_files:
         rel = rel_path(fp, root)
         lines = cache.read_lines(fp)
+        if fp in env_files:
+            for key, locs in extract_js_env_reads(
+                cache.read_text(fp), rel, include_hono_c_env=hono_files is not None and rel in hono_files,
+            ).items():
+                facts.env_reads.setdefault(key, []).extend(locs)
         if need_find_or_check:
             facts.api_calls.extend(
                 extract_api_calls_from_lines(
@@ -569,6 +877,7 @@ def extract_js_facts(
                     config.api_prefixes,
                     is_js_file=True,
                     include_enclosing_fn=include_enclosing_fn,
+                    route_literals=route_literals.get(rel) if route_literals else None,
                 )
             )
         for lineno, line in enumerate(lines, 1):

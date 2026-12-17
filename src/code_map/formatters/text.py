@@ -72,7 +72,12 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
     if res.get("fetches"):
         lines.append("[fetches]")
         for f in res["fetches"]:
-            tag = "  (literal)" if f.get("via") == "ref" else ""
+            if f.get("origin_dynamic"):
+                tag = "  (unresolved origin)"
+            elif f.get("via") in ("ref", "path_ref"):
+                tag = "  (literal)"
+            else:
+                tag = ""
             fn = f" (in {f['fn']})" if f.get("fn") else ""
             lines.append(f"  {f['raw']} -> {f['file']}:{f['line']}{fn}{tag}")
 
@@ -141,22 +146,20 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
         for st in py["strings"]:
             lines.append(f"  {st['file']}:{st['line']}: {st['name']!r}")
 
-    java = res.get("java") or {}
-    if java.get("definitions"):
-        lines.append("[java_defs]")
-        for d in java["definitions"]:
-            lines.append(f"  {d['kind']} {d['name']} -> {d['file']}:{d['line']}")
-    for key, title, fmt_key in (
-        ("calls", "[java_calls]", lambda n: f"{n}()"),
-        ("imports", "[java_imports]", lambda n: n),
-    ):
-        if java.get(key):
-            lines.append(title)
-            by_name = defaultdict(list)
-            for item in java[key]:
-                by_name[item["name"]].append(item)
-            for n, locs in by_name.items():
-                lines.append(f"  {fmt_key(n)}: {format_locs(locs)}")
+    for language in ("java", "go"):
+        symbols = res.get(language) or {}
+        if symbols.get("definitions"):
+            lines.append(f"[{language}_defs]")
+            for d in symbols["definitions"]:
+                lines.append(f"  {d['kind']} {d['name']} -> {d['file']}:{d['line']}")
+        for key, fmt_key in (("calls", lambda n: f"{n}()"), ("imports", lambda n: n)):
+            if symbols.get(key):
+                lines.append(f"[{language}_{key}]")
+                by_name = defaultdict(list)
+                for item in symbols[key]:
+                    by_name[item["name"]].append(item)
+                for n, locs in by_name.items():
+                    lines.append(f"  {fmt_key(n)}: {format_locs(locs)}")
 
     if res.get("text"):
         lines.append("[text]")
@@ -231,6 +234,10 @@ def format_check(res: dict[str, Any]) -> str:
     if not lines:
         lines.append("OK (0 wiring issues)")
 
+    if res.get("unresolved_api_origins"):
+        lines.append("info unresolved_api_origins:")
+        for f in res["unresolved_api_origins"]:
+            lines.append(f"  {f['norm']} -> {f['file']}:{f['line']}")
     if res.get("unused_settings"):
         lines.append("info unused_settings: " + ", ".join(res["unused_settings"]))
     if res.get("unused_window_handlers"):
@@ -252,8 +259,12 @@ def format_check(res: dict[str, Any]) -> str:
 
 
 def format_check_docs(res: dict[str, Any]) -> str:
-    checked = ", ".join(res.get("docs_checked") or []) or "(none)"
-    lines = [f"# check-docs: {checked}"]
+    checked = res.get("docs_checked") or []
+    if not checked:
+        return "# check-docs (0 files)"
+    count = len(checked)
+    label = "file" if count == 1 else "files"
+    lines = [f"# check-docs ({count} {label}): {', '.join(checked)}"]
     for m in res.get("missing") or []:
         extra = f" ({m['missing']})" if m["missing"] != m["token"] else ""
         lines.append(f"  {m['file']}:{m['line']}  {m['kind']}  `{m['token']}`{extra}")

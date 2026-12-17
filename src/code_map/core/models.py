@@ -80,6 +80,8 @@ class ApiCall:
     enclosing_fn: str = ""
     is_relative: bool = True
     dynamic: bool = False
+    host: str = ""
+    origin_dynamic: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -91,6 +93,10 @@ class ApiCall:
         }
         if self.method is not None:
             out["method"] = self.method
+        if self.host:
+            out["host"] = self.host
+        if self.origin_dynamic:
+            out["origin_dynamic"] = True
         if self.dynamic:
             out["dynamic"] = True
         if self.enclosing_fn:
@@ -232,6 +238,8 @@ class DiscoveredFiles:
     ts_test_files: list[str] = field(default_factory=list)
     java_files: list[str] = field(default_factory=list)
     java_test_files: list[str] = field(default_factory=list)
+    go_files: list[str] = field(default_factory=list)
+    go_test_files: list[str] = field(default_factory=list)
     jsp_files: list[str] = field(default_factory=list)
     spring_config_files: list[str] = field(default_factory=list)
     css_files: list[str] = field(default_factory=list)
@@ -247,4 +255,4 @@ class DiscoveredFiles:
 
     @property
     def all_test_files(self) -> list[str]:
-        return self.py_test_files + self.ts_test_files + self.java_test_files
+        return self.py_test_files + self.ts_test_files + self.java_test_files + self.go_test_files

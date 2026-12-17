@@ -54,3 +54,32 @@ class WebDomCheckTests(FakeRepoTestCase):
         res = CodeMapEngine(self.root).check()
         norms = [f["norm"] for f in res["unmapped_fetches"]]
         self.assertEqual(norms, ["/api/missing_inline", "/api/missing_script"])
+
+    def test_vue_script_and_robot_report_discovery(self) -> None:
+        self.write(
+            "Dashboard.vue",
+            """
+            <template><main id="main-panel"></main></template>
+            <script setup lang="ts">
+            const loadCredits = (): void => {
+                fetch('/api/missing');
+                document.getElementById('main-panel');
+            };
+            </script>
+            """,
+        )
+        self.write(
+            "generated/report.html",
+            """
+            <meta name="Generator" content="Robot Framework 7">
+            <script>document.getElementById('absent-report-control');</script>
+            """,
+        )
+        self.write("report.html", "<script>document.getElementById('ordinary-control');</script>")
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual(list(check["missing_dom_ids"]), ["ordinary-control"])
+        self.assertEqual([c["norm"] for c in check["unmapped_fetches"]], ["/api/missing"])
+        result = engine.find("loadCredits", exact=True)
+        self.assertEqual(result["js"]["definitions"][0]["line"], 3)
+        self.assertEqual(engine.outline("Dashboard.vue")["items"][0]["name"], "loadCredits")

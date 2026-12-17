@@ -7,7 +7,7 @@
 
 **Zero-Dependency Cross-Layer Code Map & Wiring Linter for AI Coding Agents**
 
-Pure Python 3.11+ standard library (uses built-in `tomllib` — no `tomli` or third-party packages). Zero database, zero cache — runs live in ~70–160 ms directly on your repository across **Python (FastAPI / Flask)**, **Next.js (TS/React)**, **Java / Kotlin (Spring Boot)**, **HTML / Jinja2 / Thymeleaf / JSP**, and **Vanilla JS**.
+Pure Python 3.11+ standard library (uses built-in `tomllib` — no `tomli` or third-party packages). Zero database, zero cache — runs live in ~70–160 ms directly on your repository across **Python (FastAPI / Flask)**, **Node.js (Express / Fastify / Hono)**, **Next.js (TS/React)**, **Go (Gin / Echo / Chi / Fiber / net/http)**, **Java / Kotlin (Spring Boot)**, and **HTML templates with HTMX**.
 
 ---
 
@@ -41,9 +41,10 @@ uvx --from git+https://github.com/wongsakornku/codemap-lint codemap --check
 
 > **Agent Sandbox tip:** When an AI coding agent runs inside a restricted sandbox where directories outside the active workspace aren't mounted, install non-editably (`pip install /path/to/codemap-lint` or `pip install git+https://github.com/wongsakornku/codemap-lint.git`) instead of `pip install -e ...` so `codemap` works immediately inside any project environment.
 >
-> **Standalone `zipapp` for Node / Java / non-Python environments:**
+> **Standalone `zipapp` for Node.js, Go, and Java projects**
 > ```bash
 > git clone https://github.com/wongsakornku/codemap-lint.git
+> mkdir -p ~/.local/bin
 > python3 -m zipapp codemap-lint/src -p "/usr/bin/env python3" -m "code_map.cli:main" -c -o ~/.local/bin/codemap
 > chmod +x ~/.local/bin/codemap
 > ```
@@ -54,7 +55,7 @@ uvx --from git+https://github.com/wongsakornku/codemap-lint codemap --check
 
 ### 1. `--outline <file>` — Save tokens before reading large files
 
-Returns symbols and exact line ranges for Python (FastAPI/Flask route badges + constants), Next.js TS/React (`component`, `hook`, `fn`, `interface`, `type`, `route.ts` verb badges), Java/Kotlin/Spring Boot (`class`, `interface`, `object`, `method`, `fn`, `@RestController`, `@RequestMapping`/`@GetMapping` badges), HTML/Jinja2/JSP (`<style>`, `<script>`, `{% include %}`, landmark `#id`s), and Vanilla JS.
+Returns symbols and exact line ranges for Python (FastAPI/Flask route badges + constants), Next.js TS/React (`component`, `hook`, `fn`, `interface`, `type`, `route.ts` verb badges), Java/Kotlin/Spring Boot (`class`, `interface`, `object`, `method`, `fn`, `@RestController`, `@RequestMapping`/`@GetMapping` badges), Go (types, structs, interfaces, functions, and receiver methods), HTML and templates (script blocks, template references, and landmark IDs), and JavaScript.
 
 ```bash
 codemap --outline app/routes.py
@@ -70,7 +71,7 @@ codemap --outline app/routes.py
 
 ### 2. `--find <query>` — Cross-layer trace in one command
 
-Traces a symbol, API route, DOM ID, config key, env var, or free-text string across Python AST, JS, HTML/Jinja2, `.env.example`, shell scripts, tests, and docs — with `[unclassified]` fallback for 100% recall.
+Traces a symbol, API route, DOM ID, config key, env var, or free-text string across backend code, JS/TS, HTML and Go templates, `.env.example`, shell scripts, tests, and docs — with `[unclassified]` fallback for 100% recall.
 
 - Use `--exact` for whole-word matching and `-s` / `--case-sensitive` for short or uppercase identifiers (e.g. `PORT`).
 - Use `--root <subdir>` to scope searches to a single subproject inside a monorepo.
@@ -100,11 +101,11 @@ codemap --root services/orders --find OrderService --json
 
 Catches broken cross-layer contracts before they ship (exits `1` on errors):
 
-- **Unmapped fetches:** `fetch(...)` / `api(...)` / Thymeleaf `th:action` / JSP `action` URLs with no matching FastAPI, Flask, Next.js App Router, or Spring Boot route
+- **Unmapped requests.** Finds URLs in fetch, Axios, HTMX, Thymeleaf, and JSP that have no matching route in a supported framework.
 - **HTTP method mismatches:** `fetch('/api/orders', { method: 'DELETE' })` against a `GET`/`POST`-only route
 - **Missing event handlers:** `onclick` / `onchange` / `oninput` / `onsubmit` calling undefined JS functions
-- **Missing DOM IDs:** `getElementById(...)` / `querySelector('#...')` missing from templates or JS-built HTML
-- **Env & config contracts:** unused `.env.example` keys, undeclared `os.environ` / `process.env.*` / `System.getenv` reads, and Spring `@Value("${...}")` checks against `application.properties` / `application.yml`
+- **Missing DOM IDs.** Checks JS ID lookups and HTMX `hx-target` values that use a single ID selector.
+- **Env and config contracts.** Checks `.env.example` against environment reads in Python, JS/TS (including Hono bindings), Go, and Java/Kotlin. Spring configuration references are checked against `application.properties` or `application.yml`.
 - **Opt-in contracts (`.codemap.toml`):** multi-service cross-port checks, static AST settings validation + Levenshtein-1 typo detection, and canonical helper duplicate checks
 
 ```bash
@@ -140,7 +141,7 @@ Paste this short rule block into your `CLAUDE.md`, `AGENTS.md`, or `.cursorrules
 ## Code Navigation (`codemap`)
 - Large files (>150 lines): run `codemap --outline <file>` first, then read only needed lines.
 - Trace symbols, routes, DOM `#id`s, or env vars: `codemap --find <query>`.
-- After editing routes, `fetch()`, `on*` handlers, or DOM IDs: `codemap --check`.
+- Run `codemap --check` after editing routes, fetch or Axios calls, HTMX attributes, event handlers, or DOM IDs.
 - After renaming or removing files or symbols: `codemap --check-docs`.
 ```
 
@@ -162,7 +163,7 @@ See [docs/agent-templates.md](docs/agent-templates.md) for the full template.
 
 ## Zero Config by Default (Optional `.codemap.toml`)
 
-`codemap` auto-discovers your repository layout from the project root while respecting `.gitignore` (plus `.venv`, `node_modules`, `__pycache__`, `dist`, `build`, `vendor/`, AI/Git worktree directories like `.worktrees` and `.<tool>/worktrees`, and generated minified/HTML bundles).
+`codemap` auto-discovers your repository layout from the project root while respecting `.gitignore` (plus `.venv`, `node_modules`, `__pycache__`, `dist`, `build`, vendored Go files, AI/Git worktree directories like `.worktrees` and `.<tool>/worktrees`, and generated minified/HTML bundles).
 
 Need multi-service boundaries, static settings key validation, or CI baselines? Add `.codemap.toml` or `[tool.codemap]` in `pyproject.toml`. See [docs/configuration.md](docs/configuration.md).
 
@@ -180,7 +181,22 @@ Need multi-service boundaries, static settings key validation, or CI baselines? 
 
 - **Python + Web:** FastAPI (`@app` / `APIRouter` / `include_router` / `add_api_route`), Flask (`Blueprint`), HTML/Jinja2, Vanilla JS, `.env.example`, `*.sh`
 - **Next.js (TS/React):** App Router `app/api/**/route.{ts,tsx,js}` ↔ `fetch('/api/...')`, `--outline` for `.tsx`/`.ts` (`component`, `hook`, `fn`, `interface`, `type`), `process.env.*` ↔ `.env.example`
+- **Node.js.** Express routers, Fastify plugins, and Hono sub-apps with static mount prefixes. CodeMap traces Vite Connect middleware registered by dev and preview hooks when the mount, path guard, and HTTP methods are visible in source. Client extraction includes generic Axios calls and same-class fetch wrappers with a literal base path.
+- **Go.** Gin and Echo route groups, Chi scoped routes and mounts to routers in the same package, Fiber route groups, and Go 1.22 method patterns in net/http. Outline and find cover Go symbols, test files, and environment reads.
+- **Vue.** Outline and find JavaScript or TypeScript symbols in inline script blocks. Wiring checks include API calls and DOM IDs.
+- **HTMX.** Checks root-relative request URLs in HTML and Go templates. In templ components it follows static format strings passed to fmt.Sprintf and reports the component in the outline.
 - **Java / Kotlin / Spring Boot & WebFlux:** `--outline` `.java` & `.kt` classes/methods/functions/annotations, `@RequestMapping` / `@GetMapping` / `@PostMapping`, Spring WebFlux (`RouterFunctions.route()`, Kotlin `router {}` DSL, and JVM `::method` references) ↔ Thymeleaf (`th:action` / `th:href`) / JSP / JS `fetch()`, `@Value("${...}")` ↔ `application.properties` / `application.yml`
+
+For a Go and HTMX project, pass a Go source file to outline and search an endpoint to trace its callers.
+
+```bash
+codemap --outline internal/orders/routes.go
+codemap --find /api/orders
+codemap --check
+codemap --check-docs
+```
+
+The project API prefixes control generic JavaScript URL extraction. Root-relative HTMX requests are checked across all path prefixes. See [the configuration reference](docs/configuration.md).
 
 ---
 

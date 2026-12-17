@@ -1,14 +1,13 @@
 """Spring Boot & WebFlux framework adapter (annotations + RouterFunctions / coRouter)."""
 from __future__ import annotations
 
-import fnmatch
 import re
 from pathlib import Path
 
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
-from code_map.frameworks.common import normalize_api_path
+from code_map.frameworks.common import normalize_api_path, route_service_for
 from code_map.parsers.java_spring import (
     extract_spring_mapping_specs,
     iter_java_members,
@@ -42,14 +41,6 @@ _BUILDER_PATH_RE = re.compile(r'\.path\(\s*"([^"]+)"\s*,')
 _WEBFLUX_VERB_RE = re.compile(
     r'(?<![A-Za-z0-9_])(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s*\(\s*"([^"]*)"(?:\s*[,)])'
 )
-
-
-def _service_for(rel: str, config: ProjectConfig) -> str:
-    for svc in config.services:
-        for pat in svc.route_files:
-            if rel == pat or fnmatch.fnmatch(rel, pat):
-                return svc.name
-    return ""
 
 
 def extract_webflux_functional_routes(lines: list[str]) -> list[tuple[int, str, str]]:
@@ -151,7 +142,7 @@ class SpringBootAdapter:
             if not has_mapping and not has_functional:
                 continue
             rel = rel_path(fp, root)
-            svc = _service_for(rel, config)
+            svc = route_service_for(rel, config)
             lines = cache.read_lines(fp)
             if has_mapping:
                 for _lineno, kind, _name, cls_prefix, _end, ann_entries in iter_java_members(lines, include_end=False):

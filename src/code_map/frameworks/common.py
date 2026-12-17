@@ -2,14 +2,29 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import re
 from collections.abc import Iterator
 from typing import Any
 
+from code_map.core.models import ProjectConfig
+
+_COLON_PARAM_PAT = re.compile(r"(?<=/):[A-Za-z_][\w-]*(?:\?(?=/|\?|$))?(?=/|\?|$)")
+_STAR_PARAM_PAT = re.compile(r"(?<=/)\*(?:[A-Za-z_][\w-]*)?(?=/|$)")
+_GO_TEMPLATE_PARAM_PAT = re.compile(r"\{\{.*?\}\}")
+
 
 def normalize_api_path(path: str) -> str:
     """Normalize an API route or fetch URL into a canonical template path."""
-    p = path.split("?")[0].strip()
+    p = path.strip()
+    if ":" in p:
+        # Consume optional parameter markers before stripping the query string.
+        p = _COLON_PARAM_PAT.sub("{}", p)
+    if "{{" in p:
+        p = _GO_TEMPLATE_PARAM_PAT.sub("{}", p)
+    p = p.partition("?")[0].rstrip()
+    if "*" in p:
+        p = _STAR_PARAM_PAT.sub("{}", p)
     # Strip trailing template query-string interpolations like /api/items${qs}
     p = re.sub(r"\$\{[a-zA-Z0-9_]*qs[^}]*\}$", "", p)
     # JS template expressions ${id} -> {}
@@ -156,3 +171,10 @@ def collect_py_imports(
                 if trel:
                     mod_aliases[alias.asname or alias.name.split(".")[-1]] = trel
     return imports, mod_aliases
+
+
+def route_service_for(rel: str, config: ProjectConfig) -> str:
+    for service in config.services:
+        if any(fnmatch.fnmatch(rel, pattern) for pattern in service.route_files):
+            return service.name
+    return ""

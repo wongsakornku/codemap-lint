@@ -1,4 +1,4 @@
-"""TypeScript / React (TSX) parser: --outline, fetch() extraction, and process.env.* reads."""
+"""Parse TypeScript and JSX for outlines, API calls, and environment reads."""
 from __future__ import annotations
 
 import re
@@ -7,13 +7,15 @@ from pathlib import Path
 from code_map.core.cache import FileCache
 from code_map.core.models import LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
-from code_map.parsers.js_vanilla import (
+from code_map.parsers.javascript import (
     _JS_LINE_STR_PAT,
     extract_api_calls_from_lines,
+    extract_js_env_reads,
     js_block_end,
     js_def,
     strip_js_comments,
 )
+from code_map.parsers.js_source import LiteralPositions
 
 _HTTP_VERBS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 
@@ -32,10 +34,6 @@ _TS_CLASS_PAT = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?cl
 _TS_IFACE_PAT = re.compile(r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)\b")
 _TS_TYPE_PAT = re.compile(r"^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*=")
 _TS_CONST_PAT = re.compile(r"^\s*(?:export\s+)?const\s+([A-Z][A-Z0-9_]{1,})\b(?:\s*:\s*[^=]+)?\s*=")
-
-_ENV_DOT_PAT = re.compile(r"\bprocess\.env\.([A-Z][A-Z0-9_]*)\b")
-_ENV_BRACKET_PAT = re.compile(r"""\bprocess\.env\[["']([A-Z][A-Z0-9_]*)["']\]""")
-_ENV_MULTI_DESTRUCT_PAT = re.compile(r"\b(?:const|let|var)\s*\{([^}]+)\}\s*=\s*process\.env\b", re.S)
 
 
 def ts_def(line: str) -> str:
@@ -229,16 +227,21 @@ def extract_ts_facts(
     config: ProjectConfig,
     *,
     include_enclosing_fn: bool = False,
+    route_literals: dict[str, LiteralPositions] | None = None,
+    hono_files: set[str] | None = None,
 ) -> LayerFacts:
-    """Extract fetch() API calls, JS/TS definitions, and process.env.* reads."""
+    """Extract fetch() API calls, JS/TS definitions, and environment reads."""
     facts = LayerFacts()
     collect_defs = bool(config.duplicate_helpers.js)
     for fp in ts_files:
         rel = rel_path(fp, root)
         src = cache.read_text(fp)
-        has_api = any(p in src for p in config.api_prefixes)
-        has_env = "process.env" in src
-        if not has_api and not has_env and not collect_defs:
+        has_api = any(p in src for p in config.api_prefixes) or "axios" in src or ("fetch" in src and "${this." in src)
+        for key, locs in extract_js_env_reads(
+            src, rel, include_hono_c_env=hono_files is not None and rel in hono_files,
+        ).items():
+            facts.env_reads.setdefault(key, []).extend(locs)
+        if not has_api and not collect_defs:
             continue
         lines = cache.read_lines(fp)
         if has_api:
@@ -251,26 +254,13 @@ def extract_ts_facts(
                     config.api_prefixes,
                     is_js_file=True,
                     include_enclosing_fn=include_enclosing_fn,
+                    route_literals=route_literals.get(rel) if route_literals else None,
                 )
             )
-        if not has_env and not collect_defs:
+        if not collect_defs:
             continue
-        if has_env:
-            for dm in _ENV_MULTI_DESTRUCT_PAT.finditer(src):
-                block_start = src.count("\n", 0, dm.start(1)) + 1
-                for offset, subline in enumerate(dm.group(1).splitlines()):
-                    for part in subline.split(","):
-                        ident = part.strip().split(":", 1)[0].split("=", 1)[0].strip()
-                        if ident.isupper() and any(c.isalpha() for c in ident):
-                            facts.env_reads.setdefault(ident, []).append(Location(rel, block_start + offset))
         for lineno, line in enumerate(lines, 1):
-            if has_env and "process.env" in line:
-                keys: set[str] = set(_ENV_DOT_PAT.findall(line))
-                keys.update(_ENV_BRACKET_PAT.findall(line))
-                for k in sorted(keys):
-                    facts.env_reads.setdefault(k, []).append(Location(rel, lineno))
-            if collect_defs:
-                name = ts_def(line) or js_def(line)
-                if name:
-                    facts.js_defs.setdefault(name, []).append(Location(rel, lineno))
+            name = ts_def(line) or js_def(line)
+            if name:
+                facts.js_defs.setdefault(name, []).append(Location(rel, lineno))
     return facts

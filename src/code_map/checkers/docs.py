@@ -14,7 +14,7 @@ from code_map.discovery import GitIgnoreMatcher, _glob_to_regex, is_worktree_rel
 from code_map.frameworks.common import match_route_methods, normalize_api_path
 
 _DOC_TICK_PAT = re.compile(r"`([^`\n]+)`")
-_DOC_PATH_EXT = (".py", ".js", ".mjs", ".ts", ".tsx", ".html", ".htm", ".css", ".md", ".sh", ".toml", ".txt", ".json", ".yml", ".yaml", ".properties")
+_DOC_PATH_EXT = (".py", ".js", ".mjs", ".ts", ".tsx", ".vue", ".html", ".htm", ".css", ".md", ".sh", ".toml", ".txt", ".json", ".yml", ".yaml", ".properties", ".go", ".gohtml", ".tmpl", ".templ")
 _DOC_PLACEHOLDERS = frozenset({"id", "dom_id", "x", "fn", "key", "name", "query", "file", "path"})
 _DOC_SKIP_WORDS = frozenset({"true", "false", "none", "null", "and", "or", "not", "all"})
 _DEFAULT_HISTORY_RE = re.compile(r"(?i)\b(?:removed|deleted|retired|deprecated|known gap)\b")
@@ -32,6 +32,8 @@ def _doc_corpus(discovered: DiscoveredFiles, cache: FileCache, root: Path) -> tu
         + discovered.ts_test_files
         + discovered.java_files
         + discovered.java_test_files
+        + discovered.go_files
+        + discovered.go_test_files
         + discovered.spring_config_files
         + discovered.css_files
         + [fp for fp in discovered.other_files if not fp.endswith(".md")]

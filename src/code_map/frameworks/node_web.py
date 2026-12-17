@@ -1,0 +1,519 @@
+"""Static route extraction for Express, Fastify, and Hono."""
+from __future__ import annotations
+
+import json
+import posixpath
+import shlex
+from collections import defaultdict
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Iterator, NamedTuple
+
+from code_map.core.cache import FileCache
+from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
+from code_map.discovery import rel_path
+from code_map.frameworks.common import join_route_path, join_url_prefix, normalize_api_path, route_service_for
+from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier
+
+_PACKAGES = ("express", "fastify", "hono")
+_EXTENSIONS = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "all"}
+
+Owner = tuple[str, str]
+
+
+class Mount(NamedTuple):
+    parent: Owner
+    module: str
+    name: str
+    prefix: str
+    plugin: bool = False
+
+
+class Route(NamedTuple):
+    method: str
+    path: str
+    line: int
+
+
+def _resolve_module(rel: str, specifier: str, sources: Mapping[str, str]) -> str:
+    if not specifier.startswith(("./", "../")):
+        return ""
+    base = posixpath.normpath(posixpath.join(posixpath.dirname(rel), specifier))
+    if base in sources:
+        return base
+    stem, suffix = posixpath.splitext(base)
+    rewritten = {".js": (".ts", ".tsx"), ".mjs": (".mts",), ".cjs": (".cts",)}
+    for candidate in (
+        *(stem + ext for ext in rewritten.get(suffix, ())),
+        *(base + ext for ext in _EXTENSIONS),
+        *(base + "/index" + ext for ext in _EXTENSIONS),
+    ):
+        if candidate in sources:
+            return candidate
+    return ""
+
+
+def _manifest_detected(src: str) -> bool:
+    if not any(package in src for package in _PACKAGES):
+        return False
+    try:
+        manifest = json.loads(src)
+    except ValueError:
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+        group = manifest.get(key)
+        if isinstance(group, dict) and any(package in group for package in _PACKAGES):
+            return True
+    return False
+
+
+def _fastify_entries(rel: str, src: str, sources: Mapping[str, str]) -> set[str]:
+    if "fastify" not in src:
+        return set()
+    try:
+        manifest = json.loads(src)
+    except ValueError:
+        return set()
+    scripts = manifest.get("scripts") if isinstance(manifest, dict) else None
+    if not isinstance(scripts, dict):
+        return set()
+    entries = set()
+    for script in scripts.values():
+        if not isinstance(script, str) or "fastify" not in script:
+            continue
+        try:
+            words = shlex.split(script)
+        except ValueError:
+            continue
+        for i in range(len(words) - 2):
+            if words[i:i + 2] == ["fastify", "start"] and not words[i + 2].startswith("-"):
+                specifier = words[i + 2]
+                if not specifier.startswith(("./", "../", "/")):
+                    specifier = "./" + specifier
+                if target := _resolve_module(rel, specifier, sources):
+                    entries.add(target)
+    return entries
+
+
+def _function_body(js: JSSource, start: int) -> tuple[str, int, int] | None:
+    """Find a Fastify plugin's first parameter and braced body."""
+    if js.text(start) == "async":
+        start += 1
+    if js.text(start) == "function":
+        start += 1
+        if is_identifier(js.text(start)):
+            start += 1
+    receiver = js.text(start + 1) if js.text(start) == "(" else js.text(start)
+    end = js.closes.get(start, start) + 1
+    if js.text(end) == "=>":
+        end += 1
+    if is_identifier(receiver) and js.text(end) == "{" and end in js.closes:
+        return receiver, end, js.closes[end]
+    return None
+
+
+class NodeModule:
+    def __init__(self, rel: str, js: JSSource, sources: Mapping[str, str]) -> None:
+        self.rel = rel
+        self.js = js
+        self.sources = sources
+        self.chains: dict[int, str] = {}
+        self.tables: dict[str, int] = {}
+        self.loops: list[tuple[int, int, str, str]] = []
+        self.imports: dict[str, Owner] = {}
+        self.exports: dict[str, str] = {}
+        self.receivers: dict[str, str] = {}
+        self.base_paths: dict[str, Token] = {}
+        self.functions: dict[str, tuple[str, int, int]] = {}
+        self.packages: dict[str, tuple[str, str]] = {}
+        for binding in js.bindings():
+            if binding.module in _PACKAGES:
+                self.packages[binding.local] = (binding.module, binding.member)
+            elif target := _resolve_module(rel, binding.module, sources):
+                self.imports[binding.local] = (target, binding.member)
+        self._collect_declarations()
+        for i, token in enumerate(js.tokens):
+            if token.text in self.tables and js.words(i + 1, i + 4) == (".", "forEach", "("):
+                args = js.parts(i + 3)
+                if args and (body := _function_body(js, args[0][0])):
+                    self.loops.append((*body[1:], body[0], token.text))
+
+    def _collect_declarations(self) -> None:
+        js = self.js
+        for i, token in enumerate(js.tokens):
+            word = token.text
+            if word in ("const", "let", "var") and is_identifier(name := js.text(i + 1)):
+                if js.text(i - 1) == "export":
+                    self.exports[name] = name
+                equals = i + 2
+                if js.text(equals) == ":":
+                    line = token.line
+                    while equals < len(js.tokens) and js.tokens[equals].line == line and js.text(equals) not in ("=", ";"):
+                        equals += 1
+                if js.text(equals) == "=":
+                    self._receiver(name, equals + 1)
+                    if word == "const" and js.text(equals + 1) == "[":
+                        self.tables[name] = equals + 1
+                    if body := _function_body(js, equals + 1):
+                        self.functions[name] = body
+            elif word == "function" and is_identifier(name := js.text(i + 1)):
+                if body := _function_body(js, i):
+                    self.functions[name] = body
+                    preceding = i - (2 if js.text(i - 1) == "async" else 1)
+                    if js.text(preceding) == "default" and js.text(preceding - 1) == "export":
+                        self.exports["default"] = name
+                    elif js.text(preceding) == "export":
+                        self.exports[name] = name
+            elif word == "export":
+                if js.text(i + 1) == "{":
+                    self._export_members(i + 1)
+                elif js.text(i + 1) == "default":
+                    start = i + 2
+                    if body := _function_body(js, start):
+                        self.functions["<default>"] = body
+                        self.exports["default"] = "<default>"
+                    elif self._receiver("<default>", start):
+                        self.exports["default"] = "<default>"
+                    elif js.text(start) not in ("new", "function") and is_identifier(js.text(start)):
+                        self.exports["default"] = js.text(start)
+            elif word == "module" and js.words(i + 1, i + 4) == (".", "exports", "="):
+                start = i + 4
+                if js.text(start) == "{":
+                    self._export_members(start)
+                elif body := _function_body(js, start):
+                    self.functions["<default>"] = body
+                    self.exports["default"] = "<default>"
+                elif self._receiver("<default>", start):
+                    self.exports["default"] = "<default>"
+                elif is_identifier(js.text(start)):
+                    self.exports["default"] = js.text(start)
+            elif word == "exports" and js.text(i + 1) == "." and js.text(i + 3) == "=":
+                name = js.text(i + 2)
+                if body := _function_body(js, i + 4):
+                    self.functions[name] = body
+                    self.exports[name] = name
+                elif is_identifier(js.text(i + 4)):
+                    self.exports[name] = js.text(i + 4)
+
+    def _export_members(self, opening: int) -> None:
+        for start, end in self.js.parts(opening):
+            member = self.js.text(start)
+            if end == start + 1 and is_identifier(member):
+                self.exports[member] = member
+            elif end == start + 3 and self.js.text(start + 1) == "as":
+                self.exports[self.js.text(start + 2)] = member
+            elif end == start + 3 and self.js.text(start + 1) == ":":
+                self.exports[member] = self.js.text(start + 2)
+
+    def _receiver(self, name: str, start: int) -> bool:
+        js = self.js
+        constructor = js.text(start) == "new"
+        start += constructor
+        receiver = js.text(start)
+        package, member = self.packages.get(receiver, ("", ""))
+        after = start + 1
+        if js.words(start, start + 2) == ("require", "("):
+            args = js.parts(start + 1)
+            if len(args) == 1 and (literal := js.literal(args[0])):
+                package, member = literal.literal() or "", "default"
+                after = js.closes[start + 1] + 1
+        if js.text(after) == ".":
+            member = js.text(after + 1)
+            after += 2
+        if js.text(after) == "<":
+            # Common TypeScript constructor type arguments, e.g. new Hono<Env>().
+            depth = 1
+            while depth and js.text(after + 1) not in ("", ";"):
+                after += 1
+                depth += (js.text(after) == "<") - (js.text(after) == ">")
+            after += 1
+        if js.text(after) != "(" or after not in js.closes:
+            return False
+        if (package, member) in (("express", "default"), ("express", "Router"),
+                                 ("fastify", "default"), ("fastify", "fastify"), ("hono", "Hono"),
+                                 ("hono", "default")):
+            self.receivers[name] = package
+            tail = js.closes[after] + 1
+            self.chains[tail] = name
+            if package == "hono" and js.words(tail, tail + 3) == (".", "basePath", "("):
+                args = js.parts(tail + 2)
+                if args and (path := js.literal(args[0])):
+                    self.base_paths[name] = path
+            return True
+        return False
+
+    def target(self, span: tuple[int, int]) -> Owner | None:
+        start, end = span
+        name = self.js.text(start)
+        if is_identifier(name) and end == start + 1:
+            return self.imports.get(name, ("", name))
+        if end == start + 3 and self.js.text(start + 1) == "." and name in self.imports:
+            module, member = self.imports[name]
+            if member in ("*", "default"):
+                return module, self.js.text(start + 2)
+        if js_arg := self.js.literal_require(start, end):
+            if module := _resolve_module(self.rel, js_arg, self.sources):
+                return module, "default"
+        return None
+
+    def _calls(self) -> Iterator[tuple[int, str, int]]:
+        js = self.js
+        chained = dict(self.chains)
+        for i, token in enumerate(js.tokens):
+            if receiver := chained.pop(i, ""):
+                dot = i
+            elif js.text(i - 1) != "." and js.text(i + 1) == ".":
+                receiver, dot = token.text, i + 1
+            else:
+                continue
+            opening = dot + 2
+            if js.text(dot) != "." or js.text(opening) != "(" or opening not in js.closes:
+                continue
+            # Express route() switches to the route builder until the chain ends.
+            tail = js.closes[opening] + 1
+            if js.text(tail) == "." and (js.text(dot + 1) != "route" or self.receivers.get(receiver) != "express"):
+                chained[tail] = receiver
+            yield i, receiver, opening
+
+    def _table_mounts(
+        self, owner: Owner, index: int, args: list[tuple[int, int]],
+    ) -> Iterator[tuple[Mount, Token]]:
+        js = self.js
+        if len(args) != 2:
+            return
+        (first, first_end), (second, second_end) = args
+        if first_end != first + 3 or second_end != second + 3:
+            return
+        param = js.text(first)
+        if js.text(second) != param or js.text(first + 1) != "." or js.text(second + 1) != ".":
+            return
+        for start, end, receiver, table in self.loops:
+            if receiver != param or not start < index < end:
+                continue
+            for row, row_end in js.parts(self.tables[table]):
+                if js.text(row) != "{" or js.closes.get(row) != row_end - 1:
+                    continue
+                fields = js.properties(row)
+                path = js.literal(fields.get(js.text(first + 2), (0, 0)))
+                target = self.target(fields.get(js.text(second + 2), (0, 0)))
+                if path and target and (prefix := path.literal()) and prefix.startswith("/"):
+                    yield Mount(owner, *target, prefix), path
+
+    def collect_routes(
+        self,
+        routes: dict[Owner, list[Route]],
+        mounts: list[Mount],
+        literals: LiteralPositions,
+        active_plugins: set[str],
+    ) -> None:
+        js = self.js
+        for path in self.base_paths.values():
+            literals.setdefault(path.line, set()).add(path.column)
+        scopes: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
+        for name, (receiver, start, end) in self.functions.items():
+            if name in active_plugins:
+                scopes[receiver].append((name, start, end))
+        for scopes_for_receiver in scopes.values():
+            scopes_for_receiver.sort(key=lambda scope: scope[1], reverse=True)
+        for i, receiver, opening in self._calls():
+            name = receiver
+            package = self.receivers.get(receiver)
+            for local, start, end in scopes.get(receiver, ()):
+                if start < i < end:
+                    name, package = local, "fastify"
+                    break
+            if not package:
+                continue
+            owner = (self.rel, name)
+            verb = js.text(opening - 1)
+            args = js.parts(opening)
+            if not args:
+                continue
+            path = js.literal(args[0])
+            methods: list[str] = []
+            if verb in _METHODS:
+                methods = [verb]
+            elif package == "express" and verb == "route":
+                tail = js.closes[opening] + 1
+                while js.text(tail) == "." and js.text(tail + 2) == "(" and tail + 2 in js.closes:
+                    if js.text(tail + 1) in _METHODS:
+                        methods.append(js.text(tail + 1))
+                    tail = js.closes[tail + 2] + 1
+            elif package == "fastify" and verb == "route":
+                fields = js.properties(args[0][0])
+                path = js.literal(fields.get("url", fields.get("path", (0, 0))))
+                methods = self._methods(fields.get("method", (0, 0)))
+            elif package == "hono" and verb == "on" and len(args) >= 2:
+                path = js.literal(args[1])
+                methods = self._methods(args[0])
+            elif (package, verb) in (("express", "use"), ("hono", "route")):
+                if package == "express" and not path:
+                    for mount, table_path in self._table_mounts(owner, i, args):
+                        mounts.append(mount)
+                        literals.setdefault(table_path.line, set()).add(table_path.column)
+                for arg in args[bool(path):]:
+                    if target := self.target(arg):
+                        mounts.append(Mount(owner, *target, (path.literal() or "") if path else ""))
+            elif package == "fastify" and verb == "register":
+                prefix = js.properties(args[1][0]).get("prefix", (0, 0)) if len(args) > 1 else (0, 0)
+                path = js.literal(prefix)
+                target = self.target(args[0])
+                if not target and (body := _function_body(js, args[0][0])) and body[2] == args[0][1] - 1:
+                    inline = f"<plugin:{opening}>"
+                    self.functions[inline] = body
+                    target = ("", inline)
+                if target:
+                    mounts.append(Mount(owner, *target, (path.literal() or "") if path else "", plugin=True))
+            if path and (methods or verb in ("use", "route", "register")):
+                literals.setdefault(path.line, set()).add(path.column)
+            raw_path = path.literal() if path else None
+            if methods and raw_path and raw_path.startswith(("/", "*")):
+                line = js.tokens[opening - 1 if js.text(i) == "." else i].line
+                routes[owner].extend(
+                    Route("ANY" if method in ("all", "ALL", "*") else method.upper(), raw_path, line)
+                    for method in methods if method
+                )
+
+    def _methods(self, span: tuple[int, int]) -> list[str]:
+        spans = self.js.parts(span[0]) if span[0] < span[1] and self.js.text(span[0]) == "[" else [span]
+        return [token.literal() or "" for part in spans if (token := self.js.literal(part))]
+
+
+class NodeWebAdapter:
+    name = "node_web"
+
+    def detect(self, files: DiscoveredFiles, cache: FileCache) -> bool:
+        for fp in files.all_files:
+            if Path(fp).name == "package.json" and _manifest_detected(cache.read_text(fp)):
+                return True
+        for fp in files.js_non_vendor_files + files.ts_files:
+            src = cache.read_text(fp)
+            if any(package in src for package in _PACKAGES):
+                js = JSSource(src)
+                if any(binding.module in _PACKAGES for binding in js.bindings()):
+                    return True
+                for i, token in enumerate(js.tokens):
+                    if token.text == "import" and (module := js.literal((i + 1, i + 2))) and module.literal() in _PACKAGES:
+                        return True
+                    if token.text == "require" and js.text(i + 1) == "(":
+                        args = js.parts(i + 1)
+                        if args and (package := js.literal(args[0])) and package.literal() in _PACKAGES:
+                            return True
+        return False
+
+    def extract_facts(
+        self,
+        files: DiscoveredFiles,
+        root: Path,
+        cache: FileCache,
+        config: ProjectConfig,
+        *,
+        route_literals: dict[str, LiteralPositions] | None = None,
+        hono_files: set[str] | None = None,
+    ) -> LayerFacts:
+        facts = LayerFacts()
+        sources = {rel_path(fp, root): cache.read_text(fp) for fp in files.js_non_vendor_files + files.ts_files}
+        entries = set()
+        for fp in files.all_files:
+            if Path(fp).name == "package.json":
+                entries.update(_fastify_entries(rel_path(fp, root), cache.read_text(fp), sources))
+        # Relative imports may lead to plugin modules which have no framework import of their own.
+        if not entries and not any(any(package in src for package in _PACKAGES) for src in sources.values()):
+            return facts
+        modules = {
+            rel: NodeModule(rel, JSSource(src), sources)
+            for rel, src in sources.items()
+            if any(hint in src for hint in ("import", "require", "export", "register"))
+        }
+        if not entries and not any(module.receivers for module in modules.values()):
+            return facts
+        routes: dict[Owner, list[Route]] = defaultdict(list)
+
+        def resolve(parent: str, mount: Mount) -> Owner:
+            if not mount.module:
+                return parent, mount.name
+            module = modules.get(mount.module)
+            return mount.module, module.exports.get(mount.name, "") if module else ""
+
+        if hono_files is not None:
+            hono_files.update(rel for rel, module in modules.items() if "hono" in module.receivers.values())
+
+        # Start at actual Fastify instances and activate only plugins passed to register().
+        active_plugins: dict[str, set[str]] = defaultdict(set)
+        for rel in sorted(entries):
+            if (module := modules.get(rel)) and (entry := module.exports.get("default")) in module.functions:
+                active_plugins[rel].add(entry)
+        pending = list(modules)
+        scanned: dict[str, frozenset[str]] = {}
+        collected_mounts: dict[str, list[Mount]] = {}
+        positions = route_literals if route_literals is not None else {}
+        while pending:
+            rel = pending.pop()
+            active = frozenset(active_plugins[rel])
+            if scanned.get(rel) == active:
+                continue
+            scanned[rel] = active
+            module = modules[rel]
+            for owner in [(rel, name) for name in (*module.receivers, *active)]:
+                routes.pop(owner, None)
+            mounts: list[Mount] = []
+            literals: LiteralPositions = {}
+            module.collect_routes(routes, mounts, literals, active_plugins[rel])
+            if route_literals is not None and literals:
+                positions[rel] = literals
+            collected_mounts[rel] = mounts
+            for mount in mounts:
+                if mount.plugin:
+                    target = resolve(rel, mount)
+                    child, name = target
+                    if child in modules and name in modules[child].functions and name not in active_plugins[child]:
+                        active_plugins[child].add(name)
+                        pending.append(child)
+
+        children: dict[Owner, list[tuple[Owner, str]]] = defaultdict(list)
+        incoming: set[Owner] = set()
+        owners = {(rel, name) for rel, module in modules.items() for name in (*module.receivers, *active_plugins[rel])}
+        for rel, mounts in collected_mounts.items():
+            for mount in mounts:
+                target = resolve(rel, mount)
+                if target in owners:
+                    children[mount.parent].append((target, mount.prefix))
+                    incoming.add(target)
+
+        seen: set[tuple[Owner, str]] = set()
+        visited: set[Owner] = set()
+
+        def walk(start: Owner) -> None:
+            stack = [(start, "", frozenset())]
+            while stack:
+                owner, prefix, ancestors = stack.pop()
+                if owner in ancestors or (owner, prefix) in seen:
+                    continue
+                seen.add((owner, prefix))
+                visited.add(owner)
+                rel, name = owner
+                if base := modules[rel].base_paths.get(name):
+                    prefix = join_url_prefix(prefix, base.literal() or "")
+                service = route_service_for(rel, config)
+                for route in routes.get(owner, ()):
+                    # Node mounts concatenate even when both parts happen to have the same prefix.
+                    local_path = route.path if route.path.startswith("/") else "/" + route.path
+                    path = join_route_path(prefix, local_path)
+                    if prefix and path == local_path:
+                        path = join_url_prefix(prefix, local_path)
+                    facts.routes.append(RouteDef(route.method, path, normalize_api_path(path), rel, route.line, service=service))
+                stack.extend(
+                    (child, join_url_prefix(prefix, part), ancestors | {owner})
+                    for child, part in reversed(children.get(owner, ()))
+                )
+
+        for owner in sorted(owners - incoming):
+            walk(owner)
+        for owner in sorted(owners - visited):
+            if owner not in visited:
+                walk(owner)
+        return facts
+

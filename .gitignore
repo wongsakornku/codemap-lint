@@ -12,4 +12,3 @@ venv/
 .ruff_cache/
 .coverage
 htmlcov/
-plan/
