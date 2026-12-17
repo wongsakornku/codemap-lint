@@ -106,3 +106,29 @@ class FastAPICheckTests(FakeRepoTestCase):
         self.assertEqual(len(res["cross_port_fetches"]), 1)
         self.assertEqual(res["cross_port_fetches"][0]["file"], "templates/main.html")
         self.assertEqual(res["cross_port_fetches"][0]["target_server"], "admin")
+
+    def test_fastapi_routes_not_duplicated_when_route_dot_text_exists(self) -> None:
+        self.write(
+            "app/routers/settings.py",
+            """
+            from fastapi import APIRouter
+            router = APIRouter(prefix="/api")
+
+            @router.post("/restart_headless_mt5")
+            def restart_headless():
+                return {}
+            """,
+        )
+        self.write(
+            "app/main.py",
+            """
+            from fastapi import FastAPI
+            from app.routers import settings
+            # note: legacy check looks for helper.route('/unused')
+            app = FastAPI()
+            app.include_router(settings.router)
+            """,
+        )
+        found = CodeMapEngine(self.root).find("/api/restart_headless_mt5")
+        self.assertEqual(len(found["routes"]), 1)
+        self.assertEqual(found["routes"][0]["path"], "/api/restart_headless_mt5")

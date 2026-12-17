@@ -8,9 +8,10 @@ import re
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
-from code_map.frameworks.common import normalize_api_path
+from code_map.frameworks.common import iter_func_defs, normalize_api_path
 
 _FASTAPI_VERBS = frozenset({"get", "post", "put", "delete", "patch", "websocket", "options", "head"})
+_FASTAPI_DEC_RE = re.compile(r"@\s*[\w.]+\.(?:get|post|put|delete|patch|websocket|options|head|api_route)\s*\(", re.I)
 _ADD_ROUTE_LIT = re.compile(r"""add_api_route\(\s*["']([^"']+)["'](.*)""")
 _ADD_ROUTE_LOOP = re.compile(r"""^\s*for\s+(\w+)\s+in\s+[\(\[](.*)[\)\]]\s*:""")
 
@@ -161,6 +162,8 @@ class FastAPIAdapter:
 
         # Pass 1: find APIRouter(...) definitions per file
         for fp in files.py_files:
+            if "APIRouter" not in cache.read_text(fp):
+                continue
             rel = rel_path(fp, root)
             tree = cache.parse_ast(fp)
             if not isinstance(tree, ast.Module):
@@ -176,12 +179,15 @@ class FastAPIAdapter:
                         for t in node.targets:
                             if isinstance(t, ast.Name):
                                 routers[t.id] = pref.rstrip("/")
-            file_routers[rel] = routers
+            if routers:
+                file_routers[rel] = routers
 
         # Pass 2: collect include_router(target, prefix=...) mounts across files
         # mounted_prefixes[(target_rel, target_router_var)] -> list[include_prefix]
         mounted_prefixes: dict[tuple[str, str], list[str]] = {}
         for fp in files.py_files:
+            if "include_router" not in cache.read_text(fp):
+                continue
             rel = rel_path(fp, root)
             tree = cache.parse_ast(fp)
             if not isinstance(tree, ast.Module):
@@ -227,46 +233,51 @@ class FastAPIAdapter:
 
         # Pass 3: extract routes from decorators and add_api_route
         for fp in files.py_files:
+            txt = cache.read_text(fp)
+            has_decorator = bool(_FASTAPI_DEC_RE.search(txt))
+            has_add_api = "add_api_route" in txt
+            if not has_decorator and not has_add_api:
+                continue
             rel = rel_path(fp, root)
             svc = _service_for(rel, config)
-            tree = cache.parse_ast(fp)
-            if isinstance(tree, ast.Module):
-                routers = file_routers.get(rel, {})
-                for node in ast.walk(tree):
-                    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        continue
-                    for dec in node.decorator_list:
-                        if not (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)):
-                            continue
-                        verb_attr = dec.func.attr.lower()
-                        if verb_attr not in _FASTAPI_VERBS and verb_attr != "api_route":
-                            continue
-                        raw_path = _const_str(dec.args[0]) if dec.args else _kw_str(dec, "path")
-                        if raw_path is None:
-                            continue
-                        method = _extract_methods_kw(dec) if verb_attr == "api_route" else verb_attr.upper()
-                        owner = dec.func.value.id if isinstance(dec.func.value, ast.Name) else ""
+            if has_decorator:
+                tree = cache.parse_ast(fp)
+                if isinstance(tree, ast.Module):
+                    routers = file_routers.get(rel, {})
+                    for node in iter_func_defs(tree.body):
+                        for dec in node.decorator_list:
+                            if not (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)):
+                                continue
+                            verb_attr = dec.func.attr.lower()
+                            if verb_attr not in _FASTAPI_VERBS and verb_attr != "api_route":
+                                continue
+                            raw_path = _const_str(dec.args[0]) if dec.args else _kw_str(dec, "path")
+                            if raw_path is None:
+                                continue
+                            method = _extract_methods_kw(dec) if verb_attr == "api_route" else verb_attr.upper()
+                            owner = dec.func.value.id if isinstance(dec.func.value, ast.Name) else ""
 
-                        if owner in routers:
-                            r_pref = routers[owner]
-                            mounts = mounted_prefixes.get((rel, owner))
-                            prefixes = [_join_prefix(mp, r_pref) for mp in mounts] if mounts else [r_pref]
-                        else:
-                            prefixes = [""]
+                            if owner in routers:
+                                r_pref = routers[owner]
+                                mounts = mounted_prefixes.get((rel, owner))
+                                prefixes = [_join_prefix(mp, r_pref) for mp in mounts] if mounts else [r_pref]
+                            else:
+                                prefixes = [""]
 
-                        for pref in prefixes:
-                            full_path = _join_path(pref, raw_path) if pref and not raw_path.startswith(pref) else raw_path
-                            facts.routes.append(
-                                RouteDef(
-                                    method=method,
-                                    path=full_path,
-                                    norm=normalize_api_path(full_path),
-                                    file=rel,
-                                    line=dec.lineno,
-                                    service=svc,
+                            for pref in prefixes:
+                                full_path = _join_path(pref, raw_path) if pref and not raw_path.startswith(pref) else raw_path
+                                facts.routes.append(
+                                    RouteDef(
+                                        method=method,
+                                        path=full_path,
+                                        norm=normalize_api_path(full_path),
+                                        file=rel,
+                                        line=dec.lineno,
+                                        service=svc,
+                                    )
                                 )
-                            )
 
-            facts.routes.extend(_scan_add_api_routes(fp, rel, svc, cache))
+            if has_add_api:
+                facts.routes.extend(_scan_add_api_routes(fp, rel, svc, cache))
 
         return facts

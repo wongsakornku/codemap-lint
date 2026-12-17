@@ -60,3 +60,18 @@ class CLITests(FakeRepoTestCase):
         # Info-only finding: exit 0 normally, exit 1 under --strict
         self.assertEqual(self._run_cli("--check").returncode, 0)
         self.assertEqual(self._run_cli("--check", "--strict").returncode, 1)
+
+    def test_cli_external_config_flag(self) -> None:
+        self.write("static/app.js", "fetch('/api/legacy');\n")
+        ext_cfg = self.root / "_external_cfg.toml"
+        ext_cfg.write_text('[baseline]\nunmapped_fetches = ["/api/legacy"]\n', encoding="utf-8")
+
+        without_cfg = self._run_cli("--check")
+        self.assertEqual(without_cfg.returncode, 1)
+
+        with_cfg = self._run_cli("--config", str(ext_cfg), "--check")
+        self.assertEqual(with_cfg.returncode, 0)
+        self.assertIn("OK (0 wiring issues)", with_cfg.stdout)
+
+        missing_cfg = self._run_cli("--config", "no_such_file.toml", "--check")
+        self.assertEqual(missing_cfg.returncode, 2)

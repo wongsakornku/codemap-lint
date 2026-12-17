@@ -12,6 +12,7 @@ from code_map.core.models import LayerFacts, Location, OutlineItem, ProjectConfi
 from code_map.discovery import rel_path
 
 _ATTR_FUNCS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
+_TOP_DEF_PAT = re.compile(r"^(?:async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 _DICT_GET_PAT = re.compile(r"""(?:\b[A-Za-z_][A-Za-z0-9_]*|\))\.get\(\s*["']([a-zA-Z0-9_]+)["']""")
 _ENV_READ_PAT = re.compile(
     r"""(?:os\.environ\.get|os\.environ\.setdefault|os\.getenv|ENV_VARS\.get|_env_\w*|os\.environ\[)\(?\s*["']([A-Z][A-Z0-9_]*)["']"""
@@ -340,6 +341,21 @@ def extract_static_setting_keys(root: Path, cache: FileCache, config: ProjectCon
     return keys, source_files
 
 
+def _collect_func_strings(tree: ast.Module) -> list[str]:
+    """Collect string constants inside function/async-function bodies in a single AST pass."""
+    out: list[str] = []
+    stack: list[tuple[ast.AST, bool]] = [(tree, False)]
+    while stack:
+        node, in_func = stack.pop()
+        if in_func and isinstance(node, ast.Constant) and isinstance(node.value, str):
+            out.append(repr(node.value))
+            continue
+        next_in_func = in_func or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, next_in_func))
+    return out
+
+
 def extract_python_facts(
     files: list[str],
     root: Path,
@@ -356,24 +372,30 @@ def extract_python_facts(
         escaped = "|".join(re.escape(g) for g in config.settings.strict_getters)
         strict_pat = re.compile(rf"""(?:{escaped})\(\s*(?:[^,)]+,\s*)?["']([a-zA-Z0-9_]+)["']""")
 
+    collect_top_defs = bool(config.duplicate_helpers.python)
     prefix_texts: list[str] = []
     non_source_texts: list[str] = []
 
     for fp in files:
         rel = rel_path(fp, root)
-        lines = cache.read_lines(fp)
         src = cache.read_text(fp)
         prefix_texts.append(src)
 
-        for lineno, line in enumerate(lines, 1):
-            for k in set(_ENV_READ_PAT.findall(line)):
-                facts.env_reads.setdefault(k, []).append(Location(rel, lineno))
+        has_env_hint = "environ" in src or "getenv" in src or "ENV_VARS" in src or "_env_" in src
+        need_lines = has_env_hint or collect_top_defs or bool(known_keys or strict_pat)
+        lines = cache.read_lines(fp) if need_lines else ()
 
-        tree = cache.parse_ast(fp)
-        if isinstance(tree, ast.Module):
-            for node in tree.body:
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    facts.py_top_defs.setdefault(node.name, []).append(Location(rel, node.lineno))
+        if has_env_hint:
+            for lineno, line in enumerate(lines, 1):
+                if "environ" in line or "getenv" in line or "ENV_VARS" in line or "_env_" in line:
+                    for k in set(_ENV_READ_PAT.findall(line)):
+                        facts.env_reads.setdefault(k, []).append(Location(rel, lineno))
+
+        if collect_top_defs:
+            for lineno, line in enumerate(lines, 1):
+                m = _TOP_DEF_PAT.match(line)
+                if m:
+                    facts.py_top_defs.setdefault(m.group(1), []).append(Location(rel, lineno))
 
         if known_keys or strict_pat:
             spans: list[tuple[int, int, str]] | None = None
@@ -398,12 +420,10 @@ def extract_python_facts(
 
             if rel not in source_files:
                 non_source_texts.append(src)
-            elif isinstance(tree, ast.Module):
-                for node in ast.walk(tree):
-                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        for sub in ast.walk(node):
-                            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                                non_source_texts.append(repr(sub.value))
+            else:
+                tree = cache.parse_ast(fp)
+                if isinstance(tree, ast.Module):
+                    non_source_texts.extend(_collect_func_strings(tree))
 
     if known_keys:
         blob = "\n".join(non_source_texts)

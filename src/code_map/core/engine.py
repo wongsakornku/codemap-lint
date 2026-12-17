@@ -114,6 +114,15 @@ class CodeMapEngine:
         facts.merge(extract_env_shell_facts(discovered.env_files, discovered.shell_files, self.root, self.cache))
         for adapter in self.framework_adapters:
             facts.merge(adapter.extract_facts(discovered, self.root, self.cache, self.config))
+        if facts.routes:
+            seen_routes: set[tuple[str, str, str, int, str]] = set()
+            deduped = []
+            for r in facts.routes:
+                key = (r.method, r.path, r.file, r.line, r.service)
+                if key not in seen_routes:
+                    seen_routes.add(key)
+                    deduped.append(r)
+            facts.routes = deduped
         return facts
 
     def outline(self, filepath: str) -> dict[str, Any]:

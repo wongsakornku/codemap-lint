@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import re
 
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
-from code_map.frameworks.common import normalize_api_path
+from code_map.frameworks.common import iter_func_defs, normalize_api_path
 
 _FLASK_VERBS = frozenset({"get", "post", "put", "delete", "patch"})
+_FLASK_DEC_RE = re.compile(r"@\s*[\w.]+\.(?:route|get|post|put|delete|patch)\s*\(", re.I)
 
 
 def _const_str(node: ast.AST | None) -> str | None:
@@ -72,7 +74,7 @@ class FlaskAdapter:
     def detect(self, files: DiscoveredFiles, cache: FileCache) -> bool:
         for fp in files.py_files:
             txt = cache.read_text(fp)
-            if "Flask(" in txt or "Blueprint(" in txt or ".route(" in txt:
+            if "Flask(" in txt or "Blueprint(" in txt or "from flask" in txt or "import flask" in txt:
                 return True
         return False
 
@@ -99,6 +101,8 @@ class FlaskAdapter:
 
         # Pass 1: Blueprint definitions
         for fp in files.py_files:
+            if "Blueprint" not in cache.read_text(fp):
+                continue
             rel = rel_path(fp, root)
             tree = cache.parse_ast(fp)
             if not isinstance(tree, ast.Module):
@@ -114,11 +118,14 @@ class FlaskAdapter:
                         for t in node.targets:
                             if isinstance(t, ast.Name):
                                 bps[t.id] = pref
-            file_bps[rel] = bps
+            if bps:
+                file_bps[rel] = bps
 
         # Pass 2: register_blueprint(bp, url_prefix=...)
         reg_prefixes: dict[tuple[str, str], list[str]] = {}
         for fp in files.py_files:
+            if "register_blueprint" not in cache.read_text(fp):
+                continue
             rel = rel_path(fp, root)
             tree = cache.parse_ast(fp)
             if not isinstance(tree, ast.Module):
@@ -165,15 +172,18 @@ class FlaskAdapter:
 
         # Pass 3: @app.route / @bp.route / @bp.get...
         for fp in files.py_files:
+            txt = cache.read_text(fp)
+            if ("APIRouter" in txt or "FastAPI" in txt) and ("Blueprint" not in txt and "Flask" not in txt):
+                continue
+            if not _FLASK_DEC_RE.search(txt):
+                continue
             rel = rel_path(fp, root)
             svc = _service_for(rel, config)
             tree = cache.parse_ast(fp)
             if not isinstance(tree, ast.Module):
                 continue
             bps = file_bps.get(rel, {})
-            for node in ast.walk(tree):
-                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    continue
+            for node in iter_func_defs(tree.body):
                 for dec in node.decorator_list:
                     if not (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)):
                         continue

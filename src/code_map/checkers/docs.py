@@ -48,7 +48,7 @@ def _doc_path_exists(tok: str, root: Path, rel_paths: set[str], basenames: set[s
         return True
     if "/" not in t:
         return t in basenames
-    return False
+    return any(rp.endswith("/" + t) for rp in rel_paths)
 
 
 def _doc_candidates(tok: str, root: Path, api_prefixes: tuple[str, ...]) -> list[tuple[str, str]]:

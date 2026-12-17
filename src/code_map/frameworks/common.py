@@ -1,6 +1,8 @@
 """Shared URL path normalization and HTTP method matching helpers."""
 from __future__ import annotations
 
+import ast
+from collections.abc import Iterator
 import re
 
 
@@ -33,3 +35,48 @@ def match_route_methods(norm: str, route_methods: dict[str, set[str]]) -> set[st
         if len(rs) == len(segs) and all(a == b or a == "{}" or b == "{}" for a, b in zip(segs, rs, strict=True)):
             found = (found or set()) | ms
     return found
+
+
+_TRY_STAR = getattr(ast, "TryStar", None)
+_COMPOUND_STMT_TYPES: tuple[type[ast.AST], ...] = tuple(
+    t
+    for t in (
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.If,
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        ast.With,
+        ast.AsyncWith,
+        ast.Try,
+        _TRY_STAR,
+    )
+    if t is not None
+)
+
+
+def iter_func_defs(stmts: list[ast.stmt]) -> Iterator[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Yield FunctionDef/AsyncFunctionDef nodes traversing only compound statement bodies."""
+    stack: list[list[ast.stmt]] = [stmts]
+    while stack:
+        for stmt in stack.pop():
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                yield stmt
+            if not isinstance(stmt, _COMPOUND_STMT_TYPES):
+                continue
+            body = getattr(stmt, "body", None)
+            if body:
+                stack.append(body)
+            orelse = getattr(stmt, "orelse", None)
+            if orelse:
+                stack.append(orelse)
+            finalbody = getattr(stmt, "finalbody", None)
+            if finalbody:
+                stack.append(finalbody)
+            handlers = getattr(stmt, "handlers", None)
+            if handlers:
+                for h in handlers:
+                    if h.body:
+                        stack.append(h.body)

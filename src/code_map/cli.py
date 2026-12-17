@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 from code_map import __version__
+from code_map.config import load_config
 from code_map.core.engine import ERROR_KEYS, INFO_KEYS, CodeMapEngine
 from code_map.discovery import find_project_root
 from code_map.formatters.json_fmt import format_json
@@ -19,6 +20,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--version", action="version", version=f"codemap {__version__}")
     ap.add_argument("--root", default="", help="Project root directory (auto-detected if omitted)")
+    ap.add_argument("--config", default="", metavar="FILE", help="Path to a .codemap.toml (or pyproject.toml) config file")
     ap.add_argument("--outline", default="", metavar="FILE", help="Print compact symbol/line-range outline for a file")
     ap.add_argument(
         "--find",
@@ -46,7 +48,17 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     root = Path(args.root).resolve() if args.root else find_project_root(Path.cwd())
-    engine = CodeMapEngine(root)
+    config = None
+    if args.config:
+        cfg_cand = Path(args.config)
+        if not cfg_cand.is_absolute():
+            cwd_cand = Path.cwd() / cfg_cand
+            cfg_cand = cwd_cand if cwd_cand.is_file() else root / cfg_cand
+        if not cfg_cand.is_file():
+            print(f"codemap: config file not found: {args.config}", file=sys.stderr)
+            return 2
+        config = load_config(root, config_path=cfg_cand.resolve())
+    engine = CodeMapEngine(root, config=config)
     limit = 0 if args.all else args.limit
 
     if args.check_docs is not None:

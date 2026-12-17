@@ -196,7 +196,7 @@ class DocsConfig:
         "AGENTS.md",
         "CLAUDE.md",
         ".cursorrules",
-        "docs/**/*.md",
+        "docs/*.md",
         ".claude/skills/**/*.md",
     )
     ignore_tokens: tuple[str, ...] = ()

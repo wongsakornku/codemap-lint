@@ -80,8 +80,18 @@ def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
     )
 
 
-def load_config(root: Path) -> ProjectConfig:
-    """Load configuration from .codemap.toml or pyproject.toml [tool.codemap] if present."""
+def load_config(root: Path, config_path: Path | None = None) -> ProjectConfig:
+    """Load configuration from an explicit path, .codemap.toml, or pyproject.toml [tool.codemap]."""
+    if config_path is not None:
+        with open(config_path, "rb") as f:
+            data = tomllib.load(f)
+        if not isinstance(data, dict):
+            return ProjectConfig()
+        if config_path.name == "pyproject.toml":
+            tool_cfg = (data.get("tool") or {}).get("codemap")
+            return _parse_config_dict(tool_cfg if isinstance(tool_cfg, dict) else {})
+        return _parse_config_dict(data)
+
     codemap_toml = root / ".codemap.toml"
     if codemap_toml.is_file():
         with open(codemap_toml, "rb") as f:

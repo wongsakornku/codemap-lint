@@ -39,3 +39,18 @@ class WebDomCheckTests(FakeRepoTestCase):
         self.assertIn("deadGlobal", res["unused_window_handlers"])
         self.assertNotIn("usedBare", res["unused_window_handlers"])
         self.assertNotIn("saveItem", res["unused_window_handlers"])
+
+    def test_html_ignores_api_text_in_non_script_attributes(self) -> None:
+        self.write(
+            "templates/arena.html",
+            """
+            <div title="status via /api/grid/status)">Feed</div>
+            <button onclick="fetch('/api/missing_inline')">Run</button>
+            <script>
+              fetch('/api/missing_script');
+            </script>
+            """,
+        )
+        res = CodeMapEngine(self.root).check()
+        norms = [f["norm"] for f in res["unmapped_fetches"]]
+        self.assertEqual(norms, ["/api/missing_inline", "/api/missing_script"])

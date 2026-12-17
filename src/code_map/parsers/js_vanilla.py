@@ -157,6 +157,8 @@ def outline_js(lines: list[str]) -> list[OutlineItem]:
 
 def api_refs_in_line(line: str, api_prefixes: tuple[str, ...] = ("/api/",)) -> list[tuple[str, int, str]]:
     """Return [(path, match_start, via)] for API URL literals on one line."""
+    if not any(p in line for p in api_prefixes):
+        return []
     call_pat, str_pat = _compile_api_pats(api_prefixes)
     out: list[tuple[str, int, str]] = []
     spans: list[tuple[int, int]] = []
@@ -252,6 +254,8 @@ def extract_api_calls_from_lines(
     call_pat, _ = _compile_api_pats(api_prefixes)
     out: list[ApiCall] = []
     for lineno, line in enumerate(lines, 1):
+        if not any(p in line for p in api_prefixes):
+            continue
         call_matches = {m.start(): m for m in call_pat.finditer(line)}
         for path, start, via in api_refs_in_line(line, api_prefixes):
             lit_start = start if via == "ref" else -1

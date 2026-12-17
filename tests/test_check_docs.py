@@ -50,3 +50,12 @@ class CheckDocsTests(FakeRepoTestCase):
                 ("dom_id", "ghost-id"),
             },
         )
+
+    def test_suffix_path_matching_and_default_top_level_docs_glob(self) -> None:
+        self.write("server/routers/items.py", "def list_items():\n    return []\n")
+        self.write("docs/architecture.md", "See `routers/items.py` and `list_items`.\n")
+        self.write("docs/plans/old_plan.md", "Stale `nonexistent_plan_symbol` in `ghost/path.py`.\n")
+
+        res = CodeMapEngine(self.root).check_docs()
+        self.assertEqual(res["docs_checked"], ["docs/architecture.md"])
+        self.assertEqual(res["missing"], [])

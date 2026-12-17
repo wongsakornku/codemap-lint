@@ -65,6 +65,30 @@ def outline_html(lines: list[str]) -> list[OutlineItem]:
     return items
 
 
+_INLINE_CALL_RE = re.compile(r"\b(?:fetch|api|EventSource)\s*\(")
+
+
+def _html_script_lines(lines: list[str]) -> list[str]:
+    """Return a line-aligned list keeping <script> blocks and inline API call attributes."""
+    out: list[str] = []
+    in_script = False
+    for line in lines:
+        low = line.lower()
+        has_open = "<script" in low
+        has_close = "</script>" in low
+        if in_script or has_open:
+            out.append(line)
+            if has_open and not has_close:
+                in_script = True
+            elif has_close:
+                in_script = False
+        elif _INLINE_CALL_RE.search(line):
+            out.append(line)
+        else:
+            out.append("")
+    return out
+
+
 def extract_html_facts(
     html_files: list[str],
     root: Path,
@@ -82,7 +106,9 @@ def extract_html_facts(
     for fp in html_files:
         rel = rel_path(fp, root)
         lines = cache.read_lines(fp)
-        facts.api_calls.extend(extract_api_calls_from_lines(lines, rel, fp, cache, config.api_prefixes, is_js_file=False))
+        facts.api_calls.extend(
+            extract_api_calls_from_lines(_html_script_lines(lines), rel, fp, cache, config.api_prefixes, is_js_file=False)
+        )
         for lineno, line in enumerate(lines, 1):
             for fn in HTML_EVENT_PAT.findall(line):
                 if fn not in _EVENT_KEYWORDS:
