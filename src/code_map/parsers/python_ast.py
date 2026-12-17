@@ -60,11 +60,11 @@ def enclosing_fn(spans: list[tuple[int, int, str]], lineno: int) -> str:
     return name
 
 
-def exact_text_pattern(query: str) -> re.Pattern[str]:
-    """Build a case-insensitive whole-word/token regex for --exact text/string matches."""
+def exact_text_pattern(query: str, case_sensitive: bool = False) -> re.Pattern[str]:
+    """Build a whole-word/token regex for --exact text/string matches."""
     left = r"(?<!\w)" if query and (query[0].isalnum() or query[0] == "_") else ""
     right = r"(?!\w)" if query and (query[-1].isalnum() or query[-1] == "_") else ""
-    return re.compile(left + re.escape(query) + right, re.I)
+    return re.compile(left + re.escape(query) + right, 0 if case_sensitive else re.I)
 
 
 def _cap(
@@ -73,11 +73,14 @@ def _cap(
     label: str,
     trunc: dict[str, int],
     q: str = "",
+    raw_query: str = "",
 ) -> list[dict[str, Any]]:
     ordered = sorted(
         items,
         key=lambda x: (
-            0 if q and str(x.get("name", "")).lower() == q else 1,
+            0
+            if raw_query and str(x.get("name", "")) == raw_query
+            else (1 if q and str(x.get("name", "")).lower() == q else 2),
             x["file"],
             x.get("line", 0),
         ),
@@ -128,13 +131,16 @@ def find_python_symbols(
     limit: int = 40,
     exclude_dict_keys: set[str] | None = None,
     exact: bool = False,
+    case_sensitive: bool = False,
 ) -> dict[str, Any]:
     """Search Python AST for definitions, calls, attrs, constants, dict keys, args, SQL refs, imports, and strings."""
     q = query.lower()
     excl = exclude_dict_keys or set()
-    text_pat = exact_text_pattern(query) if exact else None
+    text_pat = exact_text_pattern(query, case_sensitive=case_sensitive) if exact else None
 
     def _match_name(cand: str) -> bool:
+        if case_sensitive:
+            return cand == query if exact else query in cand
         cl = cand.lower()
         return cl == q if exact else q in cl
     defs: list[dict[str, Any]] = []
@@ -154,10 +160,11 @@ def find_python_symbols(
     seen_strs: set[tuple[str, int]] = set()
 
     if re.fullmatch(r"\w+", query):
+        re_flags = 0 if case_sensitive else re.I
         word_pat = (
-            re.compile(r"(?<!\w)" + re.escape(query) + r"(?!\w)", re.I)
+            re.compile(r"(?<!\w)" + re.escape(query) + r"(?!\w)", re_flags)
             if exact
-            else re.compile(r"(?<![\w])[\w]*" + re.escape(query) + r"[\w]*(?![\w])", re.I)
+            else re.compile(r"(?<![\w])[\w]*" + re.escape(query) + r"[\w]*(?![\w])", re_flags)
         )
     else:
         word_pat = None
@@ -276,9 +283,11 @@ def find_python_symbols(
                             sql_refs.append({"name": m.group(0), "file": rel, "line": lineno})
             elif isinstance(node, ast.Import):
                 for alias in node.names:
+                    short_alias = alias.name.rsplit(".", 1)[-1]
+                    short_match = (short_alias == query) if case_sensitive else (short_alias.lower() == q)
                     matched = (
                         _match_name(alias.name)
-                        or (exact and alias.name.rsplit(".", 1)[-1].lower() == q)
+                        or (exact and short_match)
                         or (alias.asname and _match_name(alias.asname))
                     )
                     if matched:
@@ -288,7 +297,9 @@ def find_python_symbols(
                 matched_names = [
                     a.name for a in node.names if _match_name(a.name) or (a.asname and _match_name(a.asname))
                 ]
-                mod_hit = bool(mod) and (_match_name(mod) or (exact and mod.rsplit(".", 1)[-1].lower() == q))
+                short_mod = mod.rsplit(".", 1)[-1]
+                mod_short_match = (short_mod == query) if case_sensitive else (short_mod.lower() == q)
+                mod_hit = bool(mod) and (_match_name(mod) or (exact and mod_short_match))
                 if mod_hit or matched_names:
                     label = mod if mod_hit else f"{mod}.{','.join(matched_names)}"
                     imports.append({"name": label, "file": rel, "line": node.lineno})
@@ -297,14 +308,20 @@ def find_python_symbols(
             if isinstance(node, ast.JoinedStr):
                 parts = [v for v in node.values if _is_str(v)]
                 consumed.update(id(v) for v in parts)
-                hit = any(text_pat.search(v.value) for v in parts) if text_pat is not None else any(q in v.value.lower() for v in parts)
+                hit = (
+                    any(text_pat.search(v.value) for v in parts)
+                    if text_pat is not None
+                    else any((query in v.value) if case_sensitive else (q in v.value.lower()) for v in parts)
+                )
                 if id(node) not in consumed and hit:
                     text = "".join(v.value if _is_str(v) else "{}" for v in node.values)
                     if (rel, node.lineno) not in seen_strs:
                         seen_strs.add((rel, node.lineno))
                         strs.append({"name": text[:60], "file": rel, "line": node.lineno})
             elif _is_str(node) and id(node) not in consumed and (
-                bool(text_pat.search(node.value)) if text_pat is not None else q in node.value.lower()
+                bool(text_pat.search(node.value))
+                if text_pat is not None
+                else ((query in node.value) if case_sensitive else (q in node.value.lower()))
             ):
                 if (rel, node.lineno) not in seen_strs:
                     seen_strs.add((rel, node.lineno))
@@ -321,15 +338,15 @@ def find_python_symbols(
     str_lim = 0 if limit <= 0 else (30 if limit == 40 else limit)
     trunc: dict[str, int] = {}
     return {
-        "definitions": _cap(defs, limit, "py_defs", trunc, q=q),
-        "calls": _cap(calls, calls_lim, "py_calls", trunc, q=q),
-        "attrs": _cap(attrs, limit, "py_attrs", trunc, q=q),
-        "const_refs": _cap(const_refs, const_lim, "py_const_refs", trunc, q=q),
-        "dict_keys": _cap(dict_keys, limit, "py_dict_keys", trunc, q=q),
-        "args": _cap(args, limit, "py_args", trunc, q=q),
+        "definitions": _cap(defs, limit, "py_defs", trunc, q=q, raw_query=query),
+        "calls": _cap(calls, calls_lim, "py_calls", trunc, q=q, raw_query=query),
+        "attrs": _cap(attrs, limit, "py_attrs", trunc, q=q, raw_query=query),
+        "const_refs": _cap(const_refs, const_lim, "py_const_refs", trunc, q=q, raw_query=query),
+        "dict_keys": _cap(dict_keys, limit, "py_dict_keys", trunc, q=q, raw_query=query),
+        "args": _cap(args, limit, "py_args", trunc, q=q, raw_query=query),
         "strings": _cap(strs, str_lim, "py_strings", trunc),
-        "imports": _cap(imports, limit, "py_imports", trunc, q=q),
-        "sql_refs": _cap(sql_refs, limit, "py_sql_refs", trunc, q=q),
+        "imports": _cap(imports, limit, "py_imports", trunc, q=q, raw_query=query),
+        "sql_refs": _cap(sql_refs, limit, "py_sql_refs", trunc, q=q, raw_query=query),
         "truncated": trunc,
     }
 

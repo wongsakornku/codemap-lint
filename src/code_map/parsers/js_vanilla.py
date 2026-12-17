@@ -298,12 +298,15 @@ def find_js_symbols(
     limit: int = 40,
     exclude_keys: set[str] | None = None,
     exact: bool = False,
+    case_sensitive: bool = False,
 ) -> dict[str, Any]:
     """Search JS/HTML files for function defs, calls, property reads, object keys, and string literals."""
     q = query.lower()
     excl = exclude_keys or set()
 
     def _match_name(cand: str) -> bool:
+        if case_sensitive:
+            return cand == query if exact else query in cand
         cl = cand.lower()
         return cl == q if exact else q in cl
 
@@ -354,7 +357,7 @@ def find_js_symbols(
         ordered = sorted(
             items,
             key=lambda x: (
-                0 if str(x.get("name", "")).lower() == q else 1,
+                0 if str(x.get("name", "")) == query else (1 if str(x.get("name", "")).lower() == q else 2),
                 x["file"],
                 x["line"],
             ),

@@ -59,3 +59,32 @@ class CheckDocsTests(FakeRepoTestCase):
         res = CodeMapEngine(self.root).check_docs()
         self.assertEqual(res["docs_checked"], ["docs/architecture.md"])
         self.assertEqual(res["missing"], [])
+
+    def test_allows_identifier_pairs_and_external_package_subpaths(self) -> None:
+        self.write(
+            "src/lib/metrics.ts",
+            """
+            import dynamic from "next/dynamic";
+            export function readStats(cpuUsage: number, memoryUsage: number) {
+              return { cpuUsage, memoryUsage };
+            }
+            """,
+        )
+        self.write(
+            "AGENTS.md",
+            """
+            Uses `next/dynamic` for lazy loading and reports `cpuUsage/memoryUsage` metrics.
+            Broken repo references: `src/lib/missing.ts`, `src/lib/missingModule`, and `missing_dir/`.
+            """,
+        )
+
+        res = CodeMapEngine(self.root).check_docs()
+        got = {(m["kind"], m["missing"]) for m in res["missing"]}
+        self.assertEqual(
+            got,
+            {
+                ("path", "src/lib/missing.ts"),
+                ("path", "src/lib/missingModule"),
+                ("path", "missing_dir/"),
+            },
+        )

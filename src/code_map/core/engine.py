@@ -188,16 +188,21 @@ class CodeMapEngine:
 
     def _scan_text(
         self,
-        q: str,
+        needle: str,
         files: list[str],
         limit: int = 40,
         text_pat: re.Pattern[str] | None = None,
+        case_sensitive: bool = False,
     ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for fp in files:
             rel = rel_path(fp, self.root)
             for lineno, line in enumerate(self.cache.read_lines(fp), 1):
-                matched = bool(text_pat.search(line)) if text_pat is not None else q in line.lower()
+                matched = (
+                    bool(text_pat.search(line))
+                    if text_pat is not None
+                    else (needle in line if case_sensitive else needle in line.lower())
+                )
                 if matched:
                     out.append({"file": rel, "line": lineno, "text": line.strip()[:140]})
                     if limit > 0 and len(out) >= limit:
@@ -206,17 +211,22 @@ class CodeMapEngine:
 
     def _scan_tests(
         self,
-        q: str,
+        needle: str,
         test_files: list[str],
         limit: int,
         text_pat: re.Pattern[str] | None = None,
+        case_sensitive: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
         out: list[dict[str, Any]] = []
         for fp in test_files:
             rel = rel_path(fp, self.root)
             first, hits = 0, 0
             for lineno, line in enumerate(self.cache.read_lines(fp), 1):
-                matched = bool(text_pat.search(line)) if text_pat is not None else q in line.lower()
+                matched = (
+                    bool(text_pat.search(line))
+                    if text_pat is not None
+                    else (needle in line if case_sensitive else needle in line.lower())
+                )
                 if matched:
                     hits += 1
                     first = first or lineno
@@ -226,7 +236,13 @@ class CodeMapEngine:
         total = len(out)
         return (out if limit <= 0 else out[:limit]), total
 
-    def find(self, query: str, limit: int = 40, exact: bool = False) -> dict[str, Any]:
+    def find(
+        self,
+        query: str,
+        limit: int = 40,
+        exact: bool = False,
+        case_sensitive: bool = False,
+    ) -> dict[str, Any]:
         """Trace a query across backend, frontend, settings, env, tests, and docs."""
         if len(query.strip()) < MIN_QUERY_LEN:
             return {
@@ -234,16 +250,48 @@ class CodeMapEngine:
                 "error": f"query too short (min {MIN_QUERY_LEN} chars): every file would match",
             }
         self.cache.clear()
-        return self._find_inner(query, limit=limit, exact=exact)
+        return self._find_inner(query, limit=limit, exact=exact, case_sensitive=case_sensitive)
 
-    def _find_inner(self, query: str, limit: int = 40, exact: bool = False) -> dict[str, Any]:
+    def _find_inner(
+        self,
+        query: str,
+        limit: int = 40,
+        exact: bool = False,
+        case_sensitive: bool = False,
+    ) -> dict[str, Any]:
         q = query.lower()
-        text_pat = exact_text_pattern(query) if exact else None
+        needle = query if case_sensitive else q
+        text_pat = exact_text_pattern(query, case_sensitive=case_sensitive) if exact else None
         discovered = self._discover()
 
-        py_files = [fp for fp in discovered.py_files if q in self.cache.read_text(fp).lower()]
-        web_files = [fp for fp in discovered.web_files if q in self.cache.read_text(fp).lower()]
-        java_files = [fp for fp in discovered.java_files if q in self.cache.read_text(fp).lower()]
+        def _match(cand: str) -> bool:
+            if case_sensitive:
+                return cand == query if exact else query in cand
+            cl = cand.lower()
+            return cl == q if exact else q in cl
+
+        def _rank(cand: str) -> int:
+            if cand == query:
+                return 0
+            if cand.lower() == q:
+                return 1
+            return 2
+
+        py_files = [
+            fp
+            for fp in discovered.py_files
+            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
+        ]
+        web_files = [
+            fp
+            for fp in discovered.web_files
+            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
+        ]
+        java_files = [
+            fp
+            for fp in discovered.java_files
+            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
+        ]
 
         facts = self._collect_facts(discovered)
 
@@ -251,8 +299,8 @@ class CodeMapEngine:
         static_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
         known_settings = static_settings | facts.config_defs
         matched_keys = sorted(
-            (k for k in known_settings if (k.lower() == q if exact else q in k.lower())),
-            key=lambda k: (0 if k.lower() == q else 1, k),
+            (k for k in known_settings if _match(k)),
+            key=lambda k: (_rank(k), k),
         )
         settings_uses: dict[str, list[dict[str, Any]]] = {}
         settings_decl: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -289,31 +337,23 @@ class CodeMapEngine:
             (
                 r.to_dict()
                 for r in facts.routes
-                if (
-                    (r.path.lower() == q or r.norm.lower() == q)
-                    if exact
-                    else (q in r.path.lower() or q in r.norm.lower())
-                )
+                if _match(r.path) or _match(r.norm)
             ),
-            key=lambda r: (0 if r["path"].lower() == q or r["norm"].lower() == q else 1, r["file"], r["line"]),
+            key=lambda r: (min(_rank(r["path"]), _rank(r["norm"])), r["file"], r["line"]),
         )
         fetches = sorted(
             (
                 f.to_dict()
                 for f in facts.api_calls
-                if (
-                    (f.raw.lower() == q or f.norm.lower() == q)
-                    if exact
-                    else (q in f.raw.lower() or q in f.norm.lower())
-                )
+                if _match(f.raw) or _match(f.norm)
             ),
-            key=lambda f: (0 if f["raw"].lower() == q or f["norm"].lower() == q else 1, f["file"], f["line"]),
+            key=lambda f: (min(_rank(f["raw"]), _rank(f["norm"])), f["file"], f["line"]),
         )
 
         onclicks: dict[str, list[dict[str, Any]]] = {
             fn: [loc.to_dict() for loc in locs]
-            for fn, locs in sorted(facts.event_refs.items(), key=lambda kv: (0 if kv[0].lower() == q else 1, kv[0]))
-            if (fn.lower() == q if exact else q in fn.lower())
+            for fn, locs in sorted(facts.event_refs.items(), key=lambda kv: (_rank(kv[0]), kv[0]))
+            if _match(fn)
         }
 
         dom_ids: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -322,9 +362,9 @@ class CodeMapEngine:
             (
                 el_id
                 for el_id in set(facts.dom_defs) | set(facts.dom_refs)
-                if (el_id.lower() == q if exact else q in el_id.lower())
+                if _match(el_id)
             ),
-            key=lambda k: (0 if k.lower() == q else 1, k),
+            key=lambda k: (_rank(k), k),
         )
         for el_id in dom_keys:
             for source_map in (facts.dom_defs, facts.dom_refs):
@@ -337,7 +377,7 @@ class CodeMapEngine:
         includes = [
             inc
             for inc in facts.template_includes
-            if (inc["name"].lower() == q if exact else q in inc["name"].lower())
+            if _match(inc["name"])
         ]
 
         py_path_refs: list[dict[str, Any]] = []
@@ -346,7 +386,11 @@ class CodeMapEngine:
             for fp in py_files:
                 rel = rel_path(fp, self.root)
                 for lineno, line in enumerate(self.cache.read_lines(fp), 1):
-                    line_hit = bool(text_pat.search(line)) if text_pat is not None else q in line.lower()
+                    line_hit = (
+                        bool(text_pat.search(line))
+                        if text_pat is not None
+                        else (needle in line if case_sensitive else needle in line.lower())
+                    )
                     if line_hit and (rel, lineno) not in route_locs:
                         py_path_refs.append({"file": rel, "line": lineno})
 
@@ -355,9 +399,9 @@ class CodeMapEngine:
             (
                 k
                 for k in set(facts.env_reads) | set(facts.env_decls) | set(facts.env_sh)
-                if (k.lower() == q if exact else q in k.lower())
+                if _match(k)
             ),
-            key=lambda k: (0 if k.lower() == q else 1, k),
+            key=lambda k: (_rank(k), k),
         )
         for k in env_keys:
             env_hits[k] = {
@@ -375,6 +419,7 @@ class CodeMapEngine:
             limit=limit,
             exclude_keys=set(matched_keys) | set(dom_ids.keys()) | set(onclicks.keys()),
             exact=exact,
+            case_sensitive=case_sensitive,
         )
         py_res = find_python_symbols(
             query,
@@ -384,15 +429,40 @@ class CodeMapEngine:
             limit=limit,
             exclude_dict_keys=set(matched_keys),
             exact=exact,
+            case_sensitive=case_sensitive,
         )
         java_res = (
-            find_java_symbols(query, java_files, self.root, self.cache, limit=limit, exact=exact)
+            find_java_symbols(
+                query,
+                java_files,
+                self.root,
+                self.cache,
+                limit=limit,
+                exact=exact,
+                case_sensitive=case_sensitive,
+            )
             if java_files
             else {"definitions": [], "calls": [], "imports": [], "truncated": {}}
         )
-        tests_list, tests_total = self._scan_tests(q, discovered.all_test_files, limit=sub_lim, text_pat=text_pat)
-        other_files = [fp for fp in discovered.other_files if q in self.cache.read_text(fp).lower()]
-        other_hits = self._scan_text(q, other_files, limit=sub_lim, text_pat=text_pat)
+        tests_list, tests_total = self._scan_tests(
+            needle,
+            discovered.all_test_files,
+            limit=sub_lim,
+            text_pat=text_pat,
+            case_sensitive=case_sensitive,
+        )
+        other_files = [
+            fp
+            for fp in discovered.other_files
+            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
+        ]
+        other_hits = self._scan_text(
+            needle,
+            other_files,
+            limit=sub_lim,
+            text_pat=text_pat,
+            case_sensitive=case_sensitive,
+        )
 
         py_path_total = len(py_path_refs)
         py_path_capped = py_path_refs if limit <= 0 else py_path_refs[:limit]
@@ -426,7 +496,13 @@ class CodeMapEngine:
         }
 
         res["text"] = (
-            self._scan_text(q, py_files + web_files + java_files, limit=limit, text_pat=text_pat)
+            self._scan_text(
+                needle,
+                py_files + web_files + java_files,
+                limit=limit,
+                text_pat=text_pat,
+                case_sensitive=case_sensitive,
+            )
             if not _IDENT_QUERY_PAT.fullmatch(query) or not _has_structured(res)
             else []
         )
@@ -440,7 +516,7 @@ class CodeMapEngine:
         # Dotted fallback (`obj.attr` -> `attr`)
         m = _DOTTED_PAT.fullmatch(query)
         if m and not _has_structured(res) and m.group(1).lower() not in _FILE_EXTS:
-            sub = self._find_inner(m.group(1), limit=limit, exact=exact)
+            sub = self._find_inner(m.group(1), limit=limit, exact=exact, case_sensitive=case_sensitive)
             sub["query"] = query
             sub["note"] = (
                 f"no symbol named '{query}': showing '{m.group(1)}' "
@@ -453,7 +529,13 @@ class CodeMapEngine:
             covered = set(_iter_locs(res))
             unc = [
                 t
-                for t in self._scan_text(q, py_files + web_files + java_files, limit=0, text_pat=text_pat)
+                for t in self._scan_text(
+                    needle,
+                    py_files + web_files + java_files,
+                    limit=0,
+                    text_pat=text_pat,
+                    case_sensitive=case_sensitive,
+                )
                 if (t["file"], t["line"]) not in covered
             ]
             res["unclassified_total"] = len(unc)

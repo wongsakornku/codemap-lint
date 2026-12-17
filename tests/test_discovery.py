@@ -95,3 +95,16 @@ class DiscoveryTests(FakeRepoTestCase):
         unlimited_rels = {rel_path(p, self.root) for p in disc_unlimited.all_files}
         self.assertIn("static/huge.html", unlimited_rels)
         self.assertNotIn("static/bundle.js", unlimited_rels)
+
+    def test_auto_ignores_ai_and_git_worktree_dirs(self) -> None:
+        self.write("src/app.py", "def ok():\n    return 1\n")
+        self.write(".kilo/worktrees/feature-a/src/app.py", "def dup():\n    return 2\n")
+        self.write(".cursor/worktrees/feature-b/index.js", "function dup() {}\n")
+        self.write(".claude/worktrees/feature-c/mod.py", "def dup():\n    return 3\n")
+        self.write(".worktrees/hotfix/helper.py", "def dup():\n    return 4\n")
+
+        cfg = load_config(self.root)
+        disc = discover_files(self.root, cfg)
+        all_rels = {rel_path(p, self.root) for p in disc.all_files}
+
+        self.assertEqual(all_rels, {"src/app.py"})

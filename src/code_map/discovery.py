@@ -36,10 +36,22 @@ DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
         ".turbo",
         ".parcel-cache",
         "storybook-static",
+        ".worktrees",
     }
 )
 
 DEFAULT_IGNORED_REL_PREFIXES: tuple[str, ...] = (".claude/worktrees/",)
+
+
+def is_worktree_rel(path_rel: str) -> bool:
+    """Return True if path_rel falls under `.worktrees/` or `.<tool>/worktrees/`."""
+    parts = path_rel.replace("\\", "/").split("/")
+    if ".worktrees" in parts:
+        return True
+    return any(
+        parts[i].startswith(".") and parts[i + 1] == "worktrees"
+        for i in range(len(parts) - 1)
+    )
 
 _VENDOR_JS_SUFFIXES = (".min.js", ".production.js", ".bundle.js")
 _JS_TS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs)$")
@@ -170,6 +182,8 @@ class GitIgnoreMatcher:
         if any(p in DEFAULT_IGNORED_DIRS or p.endswith(".egg-info") for p in parts):
             return True
         if any(path_rel.startswith(pref) for pref in DEFAULT_IGNORED_REL_PREFIXES):
+            return True
+        if is_worktree_rel(path_rel):
             return True
         for pat in self._extra_excludes:
             p = pat.rstrip("/")

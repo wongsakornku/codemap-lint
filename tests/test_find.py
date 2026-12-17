@@ -147,3 +147,45 @@ class FindTests(FakeRepoTestCase):
         self.assertEqual([d["name"] for d in exact_res["js"]["definitions"]], ["on_message"])
         self.assertEqual([t["file"] for t in exact_res["tests"]], ["tests/test_z_exact.py"])
         self.assertEqual([(u["file"], u["line"]) for u in exact_res["unclassified"]], [("z_exact.py", 1)])
+
+    def test_find_case_sensitive_flag_and_exact_case_ranking(self) -> None:
+        self.write(
+            "a_lower.py",
+            """
+            # lowercase port comment
+            def port():
+                return 8080
+            """,
+        )
+        self.write(
+            "z_upper.py",
+            """
+            import os
+            PORT = int(os.environ.get("PORT", "3000"))
+            """,
+        )
+        self.write(
+            "web/client.js",
+            """
+            const endpoint = { port: 3000 };
+            function port() { return 1; }
+            function PORT() { return endpoint.port; }
+            """,
+        )
+        self.write(".env.example", "PORT=3000\n")
+
+        engine = CodeMapEngine(self.root)
+
+        # Default (case-insensitive) ranks exact-case PORT ahead of lowercase port
+        insensitive = engine.find("PORT", exact=True)
+        py_defs = [d["name"] for d in insensitive["python"]["definitions"]]
+        self.assertEqual(py_defs, ["PORT", "port"])
+
+        # case_sensitive=True + exact=True filters out lowercase port/endpoint.port
+        sensitive = engine.find("PORT", exact=True, case_sensitive=True)
+        self.assertEqual([d["name"] for d in sensitive["python"]["definitions"]], ["PORT"])
+        self.assertEqual([d["name"] for d in sensitive["js"]["definitions"]], ["PORT"])
+        self.assertEqual(sensitive["js"]["props"], [])
+        self.assertEqual(sensitive["js"]["obj_keys"], [])
+        self.assertEqual(sensitive["unclassified"], [])
+        self.assertIn("PORT", sensitive["env"])

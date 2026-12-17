@@ -84,3 +84,12 @@ class CLITests(FakeRepoTestCase):
         data = json.loads(res.stdout)
         defs = [d["name"] for d in data["python"]["definitions"]]
         self.assertEqual(defs, ["on_message"])
+
+    def test_cli_find_case_sensitive_flag(self) -> None:
+        self.write("a.py", "def port(): return 1\n")
+        self.write("b.py", "PORT = 8080\n")
+        res = self._run_cli("--find", "PORT", "--exact", "-s", "--json")
+        self.assertEqual(res.returncode, 0)
+        data = json.loads(res.stdout)
+        defs = [d["name"] for d in data["python"]["definitions"]]
+        self.assertEqual(defs, ["PORT"])

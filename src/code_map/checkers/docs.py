@@ -9,7 +9,7 @@ from typing import Any
 
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig
-from code_map.discovery import rel_path
+from code_map.discovery import is_worktree_rel, rel_path
 from code_map.frameworks.common import normalize_api_path
 
 _DOC_TICK_PAT = re.compile(r"`([^`\n]+)`")
@@ -53,6 +53,25 @@ def _doc_path_exists(tok: str, root: Path, rel_paths: set[str], basenames: set[s
     if "/" not in t:
         return t in basenames
     return any(rp.endswith("/" + t) for rp in rel_paths)
+
+
+def _is_non_repo_slash_token(val: str, root: Path, words: set[str], repo_dirs: set[str]) -> bool:
+    """Return True if a slash token without a file extension is identifiers or an external package subpath."""
+    if (
+        "/" not in val
+        or val.endswith("/")
+        or val.startswith(".")
+        or val.endswith(_DOC_PATH_EXT)
+        or "." in val.rsplit("/", 1)[-1]
+    ):
+        return False
+    segs = val.split("/")
+    if segs and all(re.fullmatch(r"[A-Za-z_$][\w$-]*", s) and s in words for s in segs):
+        return True
+    first = segs[0]
+    if first and first not in repo_dirs and not (root / first).is_dir():
+        return True
+    return False
 
 
 def _doc_candidates(tok: str, root: Path, api_prefixes: tuple[str, ...]) -> list[tuple[str, str]]:
@@ -100,6 +119,7 @@ def check_docs(
 ) -> dict[str, Any]:
     """Check backticked names, paths, routes, and #dom_ids in docs against the live repo."""
     words, rel_paths, basenames = _doc_corpus(discovered, cache, root)
+    repo_dirs: set[str] = {seg for rp in rel_paths for seg in rp.split("/")[:-1]}
     route_norms = {r.norm for r in facts.routes}
     dom_defined = set(facts.dom_defs.keys())
     ignore_tokens = set(config.docs.ignore_tokens)
@@ -114,7 +134,7 @@ def check_docs(
         matched = [g] if os.path.isabs(g) else sorted(glob.glob(str(root / g), recursive=True))
         for fp in matched:
             abs_fp = os.path.abspath(fp)
-            if os.path.isfile(abs_fp) and abs_fp not in seen_fp and "/.claude/worktrees/" not in abs_fp.replace("\\", "/"):
+            if os.path.isfile(abs_fp) and abs_fp not in seen_fp and not is_worktree_rel(abs_fp):
                 seen_fp.add(abs_fp)
                 targets.append(abs_fp)
 
@@ -143,6 +163,7 @@ def check_docs(
                         val in words
                         if kind == "name"
                         else _doc_path_exists(val, root, rel_paths, basenames)
+                        or _is_non_repo_slash_token(val, root, words, repo_dirs)
                         if kind == "path"
                         else normalize_api_path(val) in route_norms
                         if kind == "route"

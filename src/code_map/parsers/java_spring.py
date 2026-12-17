@@ -303,11 +303,14 @@ def find_java_symbols(
     cache: FileCache,
     limit: int = 40,
     exact: bool = False,
+    case_sensitive: bool = False,
 ) -> dict[str, Any]:
-    """Search Java files for class/method definitions, calls, and imports."""
+    """Search Java/Kotlin files for class/method definitions, calls, and imports."""
     q = query.lower()
 
     def _match_name(cand: str) -> bool:
+        if case_sensitive:
+            return cand == query if exact else query in cand
         cl = cand.lower()
         return cl == q if exact else q in cl
 
@@ -326,14 +329,15 @@ def find_java_symbols(
             if im:
                 imp = im.group(1)
                 short_imp = imp.rsplit(".", 1)[-1]
-                if _match_name(imp) or (exact and short_imp.lower() == q):
+                short_hit = (short_imp == query) if case_sensitive else (short_imp.lower() == q)
+                if _match_name(imp) or (exact and short_hit):
                     imports.append({"name": imp, "file": rel, "line": lineno})
 
     def_names = sorted({d["name"].rsplit(".", 1)[-1] for d in defs})
     calls: list[dict[str, Any]] = []
     alt = "|".join(re.escape(n) for n in def_names)
     call_pat = re.compile(rf"(?:\b({alt})\s*\(|::({alt})\b)") if def_names else None
-    text_pat = exact_text_pattern(query) if exact else None
+    text_pat = exact_text_pattern(query, case_sensitive=case_sensitive) if exact else None
     def_locs = {(d["file"], d["line"]) for d in defs}
 
     if call_pat is not None:
@@ -349,10 +353,18 @@ def find_java_symbols(
                         calls.append({"name": cname, "file": rel, "line": lineno})
 
     def _cap(items: list[dict[str, Any]], lim: int, label: str, trunc: dict[str, int]) -> list[dict[str, Any]]:
+        def _rank(name_val: str) -> int:
+            short_val = name_val.rsplit(".", 1)[-1]
+            if short_val == query or name_val == query:
+                return 0
+            if short_val.lower() == q or name_val.lower() == q:
+                return 1
+            return 2
+
         ordered = sorted(
             items,
             key=lambda x: (
-                0 if str(x.get("name", "")).rsplit(".", 1)[-1].lower() == q or str(x.get("name", "")).lower() == q else 1,
+                _rank(str(x.get("name", ""))),
                 x["file"],
                 x["line"],
             ),
