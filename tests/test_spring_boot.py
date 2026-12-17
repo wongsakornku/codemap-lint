@@ -243,3 +243,144 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
             prop_find["settings_decl"]["app.customer-limit"][0]["file"],
             "src/main/resources/application.properties",
         )
+
+    def test_webflux_functional_routes_and_method_references(self) -> None:
+        self.write(
+            "src/main/java/com/example/OrderRouter.java",
+            """
+            package com.example;
+
+            import org.springframework.context.annotation.Bean;
+            import org.springframework.context.annotation.Configuration;
+            import org.springframework.web.reactive.function.server.RequestPredicates;
+            import org.springframework.web.reactive.function.server.RouterFunction;
+            import org.springframework.web.reactive.function.server.RouterFunctions;
+            import org.springframework.web.reactive.function.server.ServerResponse;
+
+            @Configuration
+            public class OrderRouter {
+                @Bean
+                public RouterFunction<ServerResponse> orderRoutes(OrderHandler handler) {
+                    return RouterFunctions.route()
+                        .path("/api/orders", b -> b
+                            .GET("", handler::listOrders)
+                            .POST("/{id}", handler::createOrder)
+                        )
+                        .build();
+                }
+
+                @Bean
+                public RouterFunction<ServerResponse> legacyRoutes(OrderHandler handler) {
+                    return RouterFunctions.route(RequestPredicates.DELETE("/api/orders/{id}"), handler::deleteOrder)
+                        .andRoute(RequestPredicates.GET("/api/health"), handler::health);
+                }
+            }
+            """,
+        )
+        self.write(
+            "src/main/java/com/example/OrderHandler.java",
+            """
+            package com.example;
+
+            import org.springframework.stereotype.Component;
+            import org.springframework.web.reactive.function.server.ServerRequest;
+            import org.springframework.web.reactive.function.server.ServerResponse;
+            import reactor.core.publisher.Mono;
+
+            @Component
+            public class OrderHandler {
+                private final OrderService orderService;
+
+                public Mono<ServerResponse> listOrders(ServerRequest req) {
+                    return req.bodyToMono(String.class)
+                        .flatMap(orderService::processOrder)
+                        .flatMap(res -> ServerResponse.ok().bodyValue(res));
+                }
+
+                public Mono<ServerResponse> createOrder(ServerRequest req) {
+                    return ServerResponse.ok().build();
+                }
+
+                public Mono<ServerResponse> deleteOrder(ServerRequest req) {
+                    return ServerResponse.noContent().build();
+                }
+
+                public Mono<ServerResponse> health(ServerRequest req) {
+                    return ServerResponse.ok().build();
+                }
+            }
+            """,
+        )
+        self.write(
+            "src/main/kotlin/com/example/OrderService.kt",
+            """
+            package com.example
+
+            import reactor.core.publisher.Mono
+
+            class OrderService {
+                fun processOrder(payload: String): Mono<String> {
+                    return Mono.just(payload)
+                }
+            }
+            """,
+        )
+        self.write(
+            "src/main/kotlin/com/example/CustomerRouter.kt",
+            """
+            package com.example
+
+            import org.springframework.context.annotation.Bean
+            import org.springframework.context.annotation.Configuration
+            import org.springframework.web.reactive.function.server.coRouter
+
+            @Configuration
+            class CustomerRouter {
+                @Bean
+                fun customerRoutes(handler: CustomerHandler) = coRouter {
+                    "/api/customers".nest {
+                        GET("", handler::listCustomers)
+                        PUT("/{id}", handler::updateCustomer)
+                    }
+                }
+            }
+            """,
+        )
+        self.write(
+            "static/app.js",
+            """
+            fetch('/api/orders');
+            fetch('/api/orders/1', { method: 'POST' });
+            fetch('/api/orders/1', { method: 'DELETE' });
+            fetch('/api/health');
+            fetch('/api/customers');
+            fetch('/api/customers/9', { method: 'PUT' });
+            fetch('/api/customers/9', { method: 'DELETE' });
+            fetch('/api/missing');
+            """,
+        )
+
+        engine = CodeMapEngine(self.root)
+
+        chk = engine.check()
+        self.assertEqual([f["norm"] for f in chk["unmapped_fetches"]], ["/api/missing"])
+        self.assertEqual(len(chk["method_mismatches"]), 1)
+        self.assertEqual(chk["method_mismatches"][0]["method"], "DELETE")
+        self.assertEqual(chk["method_mismatches"][0]["norm"], "/api/customers/9")
+        self.assertEqual(chk["method_mismatches"][0]["allowed"], ["PUT"])
+
+        svc_find = engine.find("processOrder", exact=True)
+        self.assertEqual(
+            [d["file"] for d in svc_find["java"]["definitions"]],
+            ["src/main/kotlin/com/example/OrderService.kt"],
+        )
+        self.assertEqual(
+            [c["file"] for c in svc_find["java"]["calls"]],
+            ["src/main/java/com/example/OrderHandler.java"],
+        )
+
+        handler_find = engine.find("listOrders", exact=True)
+        self.assertEqual(
+            [c["file"] for c in handler_find["java"]["calls"]],
+            ["src/main/java/com/example/OrderRouter.java"],
+        )

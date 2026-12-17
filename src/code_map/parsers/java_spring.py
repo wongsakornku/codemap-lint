@@ -331,7 +331,8 @@ def find_java_symbols(
 
     def_names = sorted({d["name"].rsplit(".", 1)[-1] for d in defs})
     calls: list[dict[str, Any]] = []
-    call_pat = re.compile(r"\b(" + "|".join(re.escape(n) for n in def_names) + r")\s*\(") if def_names else None
+    alt = "|".join(re.escape(n) for n in def_names)
+    call_pat = re.compile(rf"(?:\b({alt})\s*\(|::({alt})\b)") if def_names else None
     text_pat = exact_text_pattern(query) if exact else None
     def_locs = {(d["file"], d["line"]) for d in defs}
 
@@ -343,7 +344,7 @@ def find_java_symbols(
                     continue
                 if text_pat is not None and not text_pat.search(line):
                     continue
-                for cname in set(call_pat.findall(line)):
+                for cname in {m.group(1) or m.group(2) for m in call_pat.finditer(line)}:
                     if _match_name(cname):
                         calls.append({"name": cname, "file": rel, "line": lineno})
 
