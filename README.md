@@ -1,8 +1,13 @@
 # codemap
 
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)](#why-codemap)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/<your-user>/codemap-lint/ci.yml?label=CI)](#github-actions-ci)
+
 **Zero-Dependency Cross-Layer Code Map & Wiring Linter for AI Coding Agents**
 
-Pure Python 3.11+ standard library. Zero external packages, zero database, zero cache — runs live in ~70–160 ms directly on your repository.
+Pure Python 3.11+ standard library (uses built-in `tomllib` — no `tomli` or third-party packages). Zero database, zero cache — runs live in ~70–160 ms directly on your repository.
 
 ---
 
@@ -23,11 +28,15 @@ Traditional Repo Maps and Knowledge Graphs (Aider Repo Map, Tree-sitter call gra
 ## Installation
 
 ```bash
-# Run directly without installing
-uvx codemap --check
+# Run directly without installing (PyPI package: codemap-lint)
+uvx codemap-lint --check
 
-# Or install globally / into your dev environment
-pip install codemap
+# Or install into your environment (provides the `codemap` CLI)
+pip install codemap-lint
+codemap --check
+
+# Try directly from GitHub before PyPI release
+uvx --from git+https://github.com/<your-user>/codemap-lint codemap --check
 ```
 
 ---
@@ -59,6 +68,18 @@ codemap --find /api/orders
 codemap --find create_order,OrderService --all
 ```
 
+```text
+# find: /api/orders
+[routes]
+  GET /api/orders -> app/routes.py:12
+  POST /api/orders -> app/routes.py:20
+[fetches]
+  /api/orders -> static/js/orders.js:18 (in loadOrders)
+  /api/orders -> static/js/orders.js:42 (in deleteOrder)
+[tests]
+  tests/test_orders.py:14 (3 hits)
+```
+
 ### 3. `--check` — Cross-layer wiring linter (CI-ready)
 
 Catches broken cross-layer contracts before they ship (exits `1` on errors):
@@ -75,12 +96,49 @@ codemap --check
 codemap --check --json
 ```
 
+```text
+method_mismatches:
+  DELETE /api/orders (allowed: GET,POST) -> static/js/orders.js:42
+missing_dom_ids:
+  #order-total: static/js/orders.js:58
+missing_onclick_handlers:
+  exportCsv: templates/orders.html:19
+```
+
 ### 4. `--check-docs` — Keep agent docs honest
 
 Verifies that backticked symbol names, file paths, API routes, and DOM IDs in `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, and `docs/*.md` actually exist in the codebase.
 
 ```bash
 codemap --check-docs
+```
+
+---
+
+## Quick Setup for AI Agents
+
+Paste this short rule block into your `CLAUDE.md`, `AGENTS.md`, or `.cursorrules`:
+
+```markdown
+## Code Navigation (`codemap`)
+- Large files (>150 lines): run `codemap --outline <file>` first, then read only needed lines.
+- Trace symbols, routes, DOM `#id`s, or env vars: `codemap --find <query>`.
+- After editing routes, `fetch()`, `on*` handlers, or DOM IDs: `codemap --check`.
+- After renaming or removing files or symbols: `codemap --check-docs`.
+```
+
+See [docs/agent-templates.md](docs/agent-templates.md) for the full template.
+
+---
+
+## GitHub Actions (CI)
+
+```yaml
+- uses: astral-sh/setup-uv@v5
+- name: Check cross-layer wiring & docs
+  run: |
+    uvx codemap-lint --check
+    uvx codemap-lint --check-docs
 ```
 
 ---
@@ -106,3 +164,9 @@ Need multi-service boundaries, static settings key validation, or CI baselines? 
 - **v0.1 (Current):** Python (FastAPI, Flask) + HTML/Jinja2 + Vanilla JS + `.env.example` / `*.sh` + `--check-docs`
 - **v0.2:** Next.js (App Router `route.ts` ↔ `fetch()`, `.tsx` outline, `process.env.*`)
 - **v0.3:** Java / Spring Boot (`@RequestMapping` / `@GetMapping` ↔ Thymeleaf/JSP/JS, `@Value`)
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) for details.

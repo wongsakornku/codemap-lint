@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "codemap"
+name = "codemap-lint"
 version = "0.1.0"
 description = "Zero-Dependency Cross-Layer Code Map & Wiring Linter for AI Coding Agents"
 readme = "README.md"
@@ -25,6 +25,7 @@ classifiers = [
 
 [project.scripts]
 codemap = "code_map.cli:main"
+codemap-lint = "code_map.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
