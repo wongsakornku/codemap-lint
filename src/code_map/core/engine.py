@@ -1,0 +1,350 @@
+"""Core orchestration engine for outline, cross-layer find, contract check, and docs check."""
+from __future__ import annotations
+
+from collections import defaultdict
+from pathlib import Path
+import re
+from typing import Any
+
+from code_map.checkers.config_env import check_config_and_env
+from code_map.checkers.docs import check_docs as _run_check_docs
+from code_map.checkers.wiring import check_wiring
+from code_map.config import load_config
+from code_map.core.cache import FileCache
+from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig
+from code_map.discovery import discover_files, rel_path
+from code_map.frameworks.common import normalize_api_path
+from code_map.frameworks.fastapi import FastAPIAdapter, fastapi_route_label
+from code_map.frameworks.flask import FlaskAdapter, flask_route_label
+from code_map.parsers.env_shell import extract_env_shell_facts
+from code_map.parsers.html_jinja import extract_html_facts, outline_html
+from code_map.parsers.js_vanilla import extract_js_facts, find_js_symbols, outline_js
+from code_map.parsers.python_ast import (
+    extract_python_facts,
+    extract_static_setting_keys,
+    find_python_symbols,
+    outline_python,
+)
+
+MIN_QUERY_LEN = 3
+
+ERROR_KEYS: tuple[str, ...] = (
+    "unknown_setting_reads",
+    "unmapped_fetches",
+    "method_mismatches",
+    "cross_port_fetches",
+    "missing_onclick_handlers",
+    "missing_dom_ids",
+)
+
+INFO_KEYS: tuple[str, ...] = (
+    "unused_settings",
+    "unused_window_handlers",
+    "unused_env_example",
+    "suspected_setting_typos",
+    "duplicate_helpers",
+)
+
+_DOTTED_PAT = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.([A-Za-z_]\w{2,})")
+_FILE_EXTS = frozenset({"py", "js", "mjs", "ts", "tsx", "html", "htm", "css", "md", "json", "sh", "txt", "toml", "db", "env"})
+_IDENT_QUERY_PAT = re.compile(r"[A-Za-z0-9_./:#$-]+")
+
+
+def _combined_route_label(node: Any) -> str:
+    return fastapi_route_label(node) or flask_route_label(node)
+
+
+def _iter_locs(obj: Any):
+    if isinstance(obj, dict):
+        if "file" in obj and "line" in obj:
+            yield (obj["file"], obj["line"])
+        for v in obj.values():
+            yield from _iter_locs(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _iter_locs(v)
+
+
+def _has_structured(res: dict[str, Any]) -> bool:
+    if any(
+        res.get(k)
+        for k in (
+            "py_path_refs",
+            "settings_uses",
+            "settings_decl",
+            "settings_web",
+            "routes",
+            "fetches",
+            "onclicks",
+            "dom_ids",
+            "env",
+            "includes",
+        )
+    ):
+        return True
+    return any(v for sec in ("js", "python") for k, v in (res.get(sec) or {}).items() if k != "truncated")
+
+
+class CodeMapEngine:
+    """Zero-cache live code map & cross-layer wiring linter."""
+
+    def __init__(self, root: Path, config: ProjectConfig | None = None) -> None:
+        self.root = root.resolve()
+        self.config = config if config is not None else load_config(self.root)
+        self.cache = FileCache()
+        self.framework_adapters = (FastAPIAdapter(), FlaskAdapter())
+
+    def _discover(self) -> DiscoveredFiles:
+        return discover_files(self.root, self.config)
+
+    def _collect_facts(self, discovered: DiscoveredFiles) -> LayerFacts:
+        facts = LayerFacts()
+        facts.merge(extract_python_facts(discovered.py_files, self.root, self.cache, self.config))
+        facts.merge(
+            extract_js_facts(
+                discovered.js_files,
+                discovered.js_non_vendor_files,
+                discovered.html_files,
+                self.root,
+                self.cache,
+                self.config,
+            )
+        )
+        facts.merge(extract_html_facts(discovered.html_files, self.root, self.cache, self.config))
+        facts.merge(extract_env_shell_facts(discovered.env_files, discovered.shell_files, self.root, self.cache))
+        for adapter in self.framework_adapters:
+            facts.merge(adapter.extract_facts(discovered, self.root, self.cache, self.config))
+        return facts
+
+    def outline(self, filepath: str) -> dict[str, Any]:
+        """Return compact structural outline (symbols + line ranges) for a file."""
+        p = Path(filepath)
+        abs_path = p if p.is_absolute() else self.root / filepath
+        if not abs_path.is_file():
+            return {"file": filepath, "error": "not found", "items": []}
+        rel = rel_path(abs_path, self.root)
+        lines = self.cache.read_lines(str(abs_path))
+        if rel.endswith(".py"):
+            items = outline_python(abs_path, self.cache, route_label_fn=_combined_route_label)
+        elif rel.endswith((".html", ".htm", ".jinja", ".jinja2")):
+            items = outline_html(lines)
+        else:
+            items = outline_js(lines)
+        return {
+            "file": rel,
+            "total_lines": len(lines),
+            "items": [it.to_dict() for it in items],
+        }
+
+    def check(self) -> dict[str, Any]:
+        """Run all cross-layer contract checks."""
+        self.cache.clear()
+        discovered = self._discover()
+        facts = self._collect_facts(discovered)
+        wiring = check_wiring(facts, self.config)
+        cfg_env = check_config_and_env(facts, discovered, self.cache, self.config)
+        return {**wiring, **cfg_env}
+
+    def check_docs(self, doc_files: list[str] | None = None) -> dict[str, Any]:
+        """Check backticked names, paths, routes, and #dom_ids in project documentation."""
+        self.cache.clear()
+        discovered = self._discover()
+        facts = self._collect_facts(discovered)
+        return _run_check_docs(self.root, self.cache, discovered, facts, self.config, doc_files=doc_files)
+
+    def _scan_text(self, q: str, files: list[str], limit: int = 40) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for fp in files:
+            rel = rel_path(fp, self.root)
+            for lineno, line in enumerate(self.cache.read_lines(fp), 1):
+                if q in line.lower():
+                    out.append({"file": rel, "line": lineno, "text": line.strip()[:140]})
+                    if limit > 0 and len(out) >= limit:
+                        return out
+        return out
+
+    def _scan_tests(self, q: str, test_files: list[str], limit: int) -> tuple[list[dict[str, Any]], int]:
+        out: list[dict[str, Any]] = []
+        for fp in test_files:
+            rel = rel_path(fp, self.root)
+            first, hits = 0, 0
+            for lineno, line in enumerate(self.cache.read_lines(fp), 1):
+                if q in line.lower():
+                    hits += 1
+                    first = first or lineno
+            if hits:
+                out.append({"file": rel, "line": first, "hits": hits})
+        out.sort(key=lambda x: (-x["hits"], x["file"]))
+        total = len(out)
+        return (out if limit <= 0 else out[:limit]), total
+
+    def find(self, query: str, limit: int = 40) -> dict[str, Any]:
+        """Trace a query across backend, frontend, settings, env, tests, and docs."""
+        if len(query.strip()) < MIN_QUERY_LEN:
+            return {
+                "query": query,
+                "error": f"query too short (min {MIN_QUERY_LEN} chars): every file would match",
+            }
+        self.cache.clear()
+        return self._find_inner(query, limit=limit)
+
+    def _find_inner(self, query: str, limit: int = 40) -> dict[str, Any]:
+        q = query.lower()
+        discovered = self._discover()
+
+        py_files = [fp for fp in discovered.py_files if q in self.cache.read_text(fp).lower()]
+        web_files = [fp for fp in discovered.web_files if q in self.cache.read_text(fp).lower()]
+
+        facts = self._collect_facts(discovered)
+
+        # Settings (if configured via [settings].sources)
+        known_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
+        matched_keys = sorted(k for k in known_settings if q in k.lower())
+        settings_uses: dict[str, list[dict[str, Any]]] = {}
+        settings_decl: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        settings_web: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        if matched_keys:
+            read_locs: set[tuple[str, int]] = set()
+            for k in matched_keys:
+                if k in facts.config_reads:
+                    settings_uses[k] = facts.config_reads[k]
+                    for u in facts.config_reads[k]:
+                        read_locs.add((u["file"], u["line"]))
+                qpat = re.compile(r"""["']""" + re.escape(k) + r"""["']|^\s*""" + re.escape(k) + r"""\s*:\s*\S""")
+                wpat = re.compile(r"""(?<![\w-])""" + re.escape(k) + r"""(?![\w-])""")
+                for fp in py_files:
+                    rel = rel_path(fp, self.root)
+                    for lineno, line in enumerate(self.cache.read_lines(fp), 1):
+                        if (rel, lineno) not in read_locs and qpat.search(line):
+                            settings_decl[k].append({"file": rel, "line": lineno})
+                for fp in web_files:
+                    rel = rel_path(fp, self.root)
+                    for lineno, line in enumerate(self.cache.read_lines(fp), 1):
+                        if wpat.search(line):
+                            settings_web[k].append({"file": rel, "line": lineno})
+
+        routes = [r.to_dict() for r in facts.routes if q in r.path.lower() or q in r.norm.lower()]
+        fetches = [f.to_dict() for f in facts.api_calls if q in f.raw.lower() or q in f.norm.lower()]
+
+        onclicks: dict[str, list[dict[str, Any]]] = {
+            fn: [loc.to_dict() for loc in locs]
+            for fn, locs in sorted(facts.event_refs.items())
+            if q in fn.lower()
+        }
+
+        dom_ids: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        seen_dom: set[tuple[str, str, int]] = set()
+        for source_map in (facts.dom_defs, facts.dom_refs):
+            for el_id, locs in source_map.items():
+                if q in el_id.lower():
+                    for loc in locs:
+                        sig = (el_id, loc.file, loc.line)
+                        if sig not in seen_dom:
+                            seen_dom.add(sig)
+                            dom_ids[el_id].append(loc.to_dict())
+
+        includes = [inc for inc in facts.template_includes if q in inc["name"].lower()]
+
+        py_path_refs: list[dict[str, Any]] = []
+        if query.startswith("/"):
+            route_locs = {(r["file"], r["line"]) for r in routes}
+            for fp in py_files:
+                rel = rel_path(fp, self.root)
+                for lineno, line in enumerate(self.cache.read_lines(fp), 1):
+                    if q in line.lower() and (rel, lineno) not in route_locs:
+                        py_path_refs.append({"file": rel, "line": lineno})
+
+        env_hits: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for k in sorted(set(facts.env_reads) | set(facts.env_decls) | set(facts.env_sh)):
+            if q in k.lower():
+                env_hits[k] = {
+                    "reads": [loc.to_dict() for loc in facts.env_reads.get(k, [])],
+                    "example": [loc.to_dict() for loc in facts.env_decls.get(k, [])],
+                    "sh": [loc.to_dict() for loc in facts.env_sh.get(k, [])],
+                }
+
+        sub_lim = 0 if limit <= 0 else (15 if limit == 40 else limit)
+        js_res = find_js_symbols(
+            query,
+            web_files,
+            self.root,
+            self.cache,
+            limit=limit,
+            exclude_keys=set(matched_keys) | set(dom_ids.keys()) | set(onclicks.keys()),
+        )
+        py_res = find_python_symbols(
+            query,
+            py_files,
+            self.root,
+            self.cache,
+            limit=limit,
+            exclude_dict_keys=set(matched_keys),
+        )
+        tests_list, tests_total = self._scan_tests(q, discovered.py_test_files, limit=sub_lim)
+        other_files = [fp for fp in discovered.other_files if q in self.cache.read_text(fp).lower()]
+        other_hits = self._scan_text(q, other_files, limit=sub_lim)
+
+        py_path_total = len(py_path_refs)
+        py_path_capped = py_path_refs if limit <= 0 else py_path_refs[:limit]
+
+        truncated: dict[str, int] = {}
+        if py_path_total > len(py_path_capped):
+            truncated["py_path_refs"] = py_path_total - len(py_path_capped)
+        truncated.update(js_res.get("truncated") or {})
+        truncated.update(py_res.get("truncated") or {})
+
+        res: dict[str, Any] = {
+            "query": query,
+            "py_path_refs": py_path_capped,
+            "settings_uses": settings_uses,
+            "settings_decl": dict(settings_decl),
+            "settings_web": dict(settings_web),
+            "routes": routes,
+            "fetches": fetches,
+            "onclicks": onclicks,
+            "dom_ids": dict(dom_ids),
+            "includes": includes,
+            "js": js_res,
+            "python": py_res,
+            "tests": tests_list,
+            "tests_total": tests_total,
+            "env": env_hits,
+            "other": other_hits,
+            "truncated": truncated,
+        }
+
+        res["text"] = (
+            self._scan_text(q, py_files + web_files, limit=limit)
+            if not _IDENT_QUERY_PAT.fullmatch(query) or not _has_structured(res)
+            else []
+        )
+
+        # Remove python.strings lines already explained by another section
+        if py_res.get("strings"):
+            other_locs = set(_iter_locs({k: v for k, v in res.items() if k != "python"}))
+            other_locs.update(_iter_locs({k: v for k, v in py_res.items() if k != "strings"}))
+            py_res["strings"] = [x for x in py_res["strings"] if (x["file"], x["line"]) not in other_locs]
+
+        # Dotted fallback (`obj.attr` -> `attr`)
+        m = _DOTTED_PAT.fullmatch(query)
+        if m and not _has_structured(res) and m.group(1).lower() not in _FILE_EXTS:
+            sub = self._find_inner(m.group(1), limit=limit)
+            sub["query"] = query
+            sub["note"] = (
+                f"no symbol named '{query}': showing '{m.group(1)}' "
+                f"(filter by '{query.rsplit('.', 1)[0]}' yourself)"
+            )
+            return sub
+
+        # Unclassified lines (comments, docstrings, HTML text) for 100% recall
+        if not res["text"]:
+            covered = set(_iter_locs(res))
+            unc = [
+                t
+                for t in self._scan_text(q, py_files + web_files, limit=0)
+                if (t["file"], t["line"]) not in covered
+            ]
+            res["unclassified_total"] = len(unc)
+            res["unclassified"] = unc if limit <= 0 else unc[:sub_lim]
+
+        return res

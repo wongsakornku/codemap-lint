@@ -1,0 +1,91 @@
+"""Tests for --find across Python AST, JS, HTML, SQL, Env, Tests, and fallback layers."""
+from __future__ import annotations
+
+from code_map.core.engine import CodeMapEngine
+from code_map.formatters.text import format_find
+from tests.helpers import FakeRepoTestCase
+
+
+class FindTests(FakeRepoTestCase):
+    def test_python_ast_js_props_sql_and_unclassified(self) -> None:
+        self.write(
+            "app/orders.py",
+            '''
+            """Docstring mentions order_origin_z."""
+            ORDER_LIMIT = 10
+            SYMBOLS = ("ORDER_ORIGIN_Z_A", "x")
+
+            class OrderEngine:
+                def save(self, order_origin_z=None):
+                    # comment about order_origin_z
+                    self.last_status = "ok"
+                    emit(order_origin_z=order_origin_z)
+
+            def read(row):
+                if "order_origin_z" in row:
+                    return row.get("order_origin_z")
+                return getattr(row, "last_status", "")
+
+            QUERY = """
+                SELECT id, closed_at
+                FROM orders
+                WHERE status = 'open'
+            """
+            FRAG = " AND order_origin_z LIKE ?"
+            ''',
+        )
+        self.write(
+            "static/orders.js",
+            """
+            const cfg = { order_origin_z: 1 };
+            export function showOrder(o) {
+              const t = o.closed_at || o?.closed_at;
+              return fetch('/api/orders');
+            }
+            """,
+        )
+        self.write("templates/orders.html", "<h3>รายการออเดอร์</h3>\n{% include 'part/order_origin_z.html' %}\n")
+        self.write("tests/test_orders.py", "def test_origin():\n    assert 'order_origin_z'\n")
+
+        engine = CodeMapEngine(self.root)
+        res = engine.find("order_origin_z")
+        py = res["python"]
+        self.assertEqual({d["line"] for d in py["dict_keys"]}, {12, 13})
+        self.assertIn(("order_origin_z", "param", 6), {(a["name"], a["kind"], a["line"]) for a in py["args"]})
+        self.assertIn(("order_origin_z", "kw", 9), {(a["name"], a["kind"], a["line"]) for a in py["args"]})
+        self.assertEqual({s["line"] for s in py["strings"]}, {3})
+        self.assertEqual([r["line"] for r in py["sql_refs"]], [21])
+        self.assertEqual([(k["name"], k["line"]) for k in res["js"]["obj_keys"]], [("order_origin_z", 1)])
+        self.assertEqual([i["file"] for i in res["includes"]], ["templates/orders.html"])
+        self.assertEqual(res["tests"][0]["file"], "tests/test_orders.py")
+        unc = {(u["file"], u["line"]) for u in res["unclassified"]}
+        self.assertEqual(unc, {("app/orders.py", 1), ("app/orders.py", 7)})
+
+        # SQL & JS property
+        col = engine.find("closed_at")
+        self.assertEqual([(p["name"], p["line"]) for p in col["js"]["props"]], [("closed_at", 3)])
+        self.assertEqual([r["line"] for r in col["python"]["sql_refs"]], [17])
+
+        # Unicode free-text fallback
+        th = engine.find("รายการออเดอร์")
+        self.assertEqual([(t["file"], t["line"]) for t in th["text"]], [("templates/orders.html", 1)])
+
+    def test_dotted_fallback_min_len_and_caps(self) -> None:
+        lines = "".join(f"state['risk']['streak_item_{i}'] = {i}\n" for i in range(50))
+        self.write("state.py", lines)
+        engine = CodeMapEngine(self.root)
+
+        short = engine.find("ab")
+        self.assertIn("error", short)
+
+        dotted = engine.find("risk.streak_item")
+        self.assertIn("note", dotted)
+        self.assertTrue(dotted["python"]["dict_keys"])
+
+        capped = engine.find("streak_item", limit=40)
+        self.assertEqual(len(capped["python"]["dict_keys"]), 40)
+        self.assertEqual(capped["truncated"]["py_dict_keys"], 10)
+        self.assertIn("# truncated: py_dict_keys +10", format_find(capped))
+
+        full = engine.find("streak_item", limit=0)
+        self.assertEqual(len(full["python"]["dict_keys"]), 50)

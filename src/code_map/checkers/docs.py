@@ -1,0 +1,152 @@
+"""Documentation drift checker (--check-docs) for AGENTS.md, CLAUDE.md, skills, and docs."""
+from __future__ import annotations
+
+import glob
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+from code_map.core.cache import FileCache
+from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig
+from code_map.discovery import rel_path
+from code_map.frameworks.common import normalize_api_path
+
+_DOC_TICK_PAT = re.compile(r"`([^`\n]+)`")
+_DOC_PATH_EXT = (".py", ".js", ".mjs", ".ts", ".tsx", ".html", ".htm", ".css", ".md", ".sh", ".toml", ".txt", ".json", ".yml", ".yaml", ".properties")
+_DOC_PLACEHOLDERS = frozenset({"id", "dom_id", "x", "fn", "key", "name", "query", "file", "path"})
+_DOC_SKIP_WORDS = frozenset({"true", "false", "none", "null", "and", "or", "not", "all"})
+_DEFAULT_HISTORY_RE = re.compile(r"(?i)\b(?:removed|deleted|retired|deprecated|known gap)\b")
+
+
+def _doc_corpus(discovered: DiscoveredFiles, cache: FileCache, root: Path) -> tuple[set[str], set[str], set[str]]:
+    """Return (identifier_words, rel_paths_set, basenames_set)."""
+    files = (
+        discovered.py_files
+        + discovered.py_test_files
+        + discovered.html_files
+        + discovered.js_files
+        + discovered.css_files
+        + [fp for fp in discovered.other_files if not fp.endswith(".md")]
+    )
+    words: set[str] = set()
+    for fp in files:
+        words.update(re.findall(r"[A-Za-z_$][\w$-]*", cache.read_text(fp)))
+    rel_paths = {rel_path(fp, root) for fp in discovered.all_files}
+    basenames = {r.rsplit("/", 1)[-1] for r in rel_paths}
+    return words, rel_paths, basenames
+
+
+def _doc_path_exists(tok: str, root: Path, rel_paths: set[str], basenames: set[str]) -> bool:
+    t = tok.split("#")[0].split("?")[0].split(":")[0].rstrip("/")
+    if not t:
+        return True
+    if t in rel_paths:
+        return True
+    cand = root / t
+    if cand.exists() or glob.glob(str(cand)):
+        return True
+    if "/" not in t:
+        return t in basenames
+    return False
+
+
+def _doc_candidates(tok: str, root: Path, api_prefixes: tuple[str, ...]) -> list[tuple[str, str]]:
+    t = tok.strip().rstrip(".,;")
+    if not t or " " in t or any(c in t for c in "<>{}|*…") or t.startswith(("-", "$", "http", "~")) or "..." in t:
+        return []
+    for pref in api_prefixes:
+        if t.startswith(pref):
+            return [("route", t)] if t.rstrip("/") != pref.rstrip("/") else []
+    if t.startswith("/"):
+        return []
+    if t.startswith("#") and re.fullmatch(r"#[A-Za-z][\w-]*", t):
+        return [("dom_id", t[1:])] if t[1:] not in _DOC_PLACEHOLDERS else []
+    if re.fullmatch(r"[A-Z0-9/]+", t):
+        return []
+    if "/" in t or t.endswith(_DOC_PATH_EXT) or t.startswith("."):
+        if t in _DOC_PATH_EXT:
+            return []  # bare extension mention like `.py` or `.tsx`
+        if re.fullmatch(r"\.[\w-]+", t) and not (root / t).exists() and not t.endswith(_DOC_PATH_EXT):
+            return []
+        return [("path", t)]
+    if "=" in t:
+        t = t.split("=")[0].strip()
+    t = re.sub(r"\(.*\)$", "", t)
+    if not re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", t):
+        return []
+    parts = t.split(".")
+    last = parts[-1]
+    if len(last) < 4 or last.lower() in _DOC_SKIP_WORDS:
+        return []
+    if len(parts) == 1 and not (
+        re.search(r"_", last) or re.search(r"[a-z][A-Z]", last) or re.fullmatch(r"[A-Z][a-z]+[A-Z]\w*", last)
+    ):
+        return []
+    return [("name", p) for p in parts if len(p) >= 3 and p.lower() not in _DOC_SKIP_WORDS]
+
+
+def check_docs(
+    root: Path,
+    cache: FileCache,
+    discovered: DiscoveredFiles,
+    facts: LayerFacts,
+    config: ProjectConfig,
+    doc_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Check backticked names, paths, routes, and #dom_ids in docs against the live repo."""
+    words, rel_paths, basenames = _doc_corpus(discovered, cache, root)
+    route_norms = {r.norm for r in facts.routes}
+    dom_defined = set(facts.dom_defs.keys())
+    ignore_tokens = set(config.docs.ignore_tokens)
+
+    extra_hist = (
+        re.compile("|".join(config.docs.history_patterns), re.I) if config.docs.history_patterns else None
+    )
+
+    targets: list[str] = []
+    seen_fp: set[str] = set()
+    for g in (doc_files if doc_files else list(config.docs.files)):
+        matched = [g] if os.path.isabs(g) else sorted(glob.glob(str(root / g), recursive=True))
+        for fp in matched:
+            abs_fp = os.path.abspath(fp)
+            if os.path.isfile(abs_fp) and abs_fp not in seen_fp and "/.claude/worktrees/" not in abs_fp.replace("\\", "/"):
+                seen_fp.add(abs_fp)
+                targets.append(abs_fp)
+
+    missing: list[dict[str, Any]] = []
+    for fp in targets:
+        rel = rel_path(fp, root)
+        in_fence = False
+        in_gaps = False
+        for lineno, line in enumerate(cache.read_lines(fp), 1):
+            if line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if line.startswith("#") and not in_fence:
+                in_gaps = bool(re.search(r"(?i)known gaps", line))
+            if in_fence or in_gaps or _DEFAULT_HISTORY_RE.search(line):
+                continue
+            if extra_hist and extra_hist.search(line):
+                continue
+            for tok in _DOC_TICK_PAT.findall(line):
+                if tok in ignore_tokens:
+                    continue
+                for kind, val in _doc_candidates(tok, root, config.api_prefixes):
+                    if val in ignore_tokens:
+                        continue
+                    ok = (
+                        val in words
+                        if kind == "name"
+                        else _doc_path_exists(val, root, rel_paths, basenames)
+                        if kind == "path"
+                        else normalize_api_path(val) in route_norms
+                        if kind == "route"
+                        else val in dom_defined
+                    )
+                    if not ok:
+                        missing.append(
+                            {"file": rel, "line": lineno, "kind": kind, "token": tok, "missing": val}
+                        )
+
+    return {"docs_checked": [rel_path(f, root) for f in targets], "missing": missing}

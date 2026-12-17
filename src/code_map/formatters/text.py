@@ -1,0 +1,240 @@
+"""Compact, AI-friendly text formatters for --outline, --find, --check, and --check-docs."""
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Any
+
+
+def format_locs(locs: list[dict[str, Any]]) -> str:
+    """Format locations as `file:1,5,9, other.py:2` preserving first-seen file order."""
+    by_file: dict[str, list[str]] = {}
+    for x in locs:
+        by_file.setdefault(x["file"], []).append(str(x["line"]))
+    return ", ".join(f"{f}:{','.join(ls)}" for f, ls in by_file.items())
+
+
+def format_outline(res: dict[str, Any]) -> str:
+    if res.get("error"):
+        return f"{res.get('file')}: {res['error']}"
+    lines = [f"# {res['file']} ({res['total_lines']} lines)"]
+    for it in res.get("items", []):
+        suffix = f"\t{it['route']}" if it.get("route") else ""
+        lines.append(f"{it['lines']}\t{it['kind']}\t{it['name']}{suffix}")
+    return "\n".join(lines)
+
+
+def format_find(res: dict[str, Any], limit: int = 40) -> str:
+    lines = [f"# find: {res['query']}"]
+    if res.get("error"):
+        return lines[0] + "\n" + res["error"]
+    if res.get("note"):
+        lines.append(f"# note: {res['note']}")
+
+    if res.get("env"):
+        lines.append("[env]")
+        for k, d in res["env"].items():
+            parts = [
+                f"{lbl}: {format_locs(d[key])}"
+                for key, lbl in (("reads", "read"), ("example", "example"), ("sh", "sh"))
+                if d.get(key)
+            ]
+            lines.append(f"  {k}: " + " | ".join(parts or ["(declared nowhere)"]))
+
+    for sec in ("settings_uses", "settings_decl", "settings_web", "onclicks", "dom_ids"):
+        data = res.get(sec) or {}
+        if not data:
+            continue
+        lines.append(f"[{sec}]")
+        if sec == "dom_ids" and len(data) > 15 and limit > 0:
+            per_file: dict[str, list[str]] = defaultdict(list)
+            for k, locs in data.items():
+                per_file[locs[0]["file"]].append(k)
+            for f, ids in per_file.items():
+                shown = ", ".join(ids[:6]) + (f", ... +{len(ids) - 6}" if len(ids) > 6 else "")
+                lines.append(f"  {f}: {len(ids)} ids ({shown})")
+            lines.append("  (--all lists every id with its lines)")
+            continue
+        for k, locs in data.items():
+            if sec == "settings_uses":
+                reads = ", ".join(
+                    f"{x['file']}:{x['line']}" + (f" (in {x['fn']})" if x.get("fn") else "")
+                    for x in locs
+                )
+                lines.append(f"  {k}: {reads}")
+            else:
+                lines.append(f"  {k}: {format_locs(locs)}")
+
+    if res.get("routes"):
+        lines.append("[routes]")
+        for r in res["routes"]:
+            lines.append(f"  {r['method']} {r['path']} -> {r['file']}:{r['line']}")
+
+    if res.get("fetches"):
+        lines.append("[fetches]")
+        for f in res["fetches"]:
+            tag = "  (literal)" if f.get("via") == "ref" else ""
+            fn = f" (in {f['fn']})" if f.get("fn") else ""
+            lines.append(f"  {f['raw']} -> {f['file']}:{f['line']}{fn}{tag}")
+
+    if res.get("includes"):
+        lines.append("[template_includes]")
+        by_inc: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for i in res["includes"]:
+            by_inc[i["name"]].append(i)
+        for n, locs in by_inc.items():
+            lines.append(f"  {n}: {format_locs(locs)}")
+
+    if res.get("py_path_refs"):
+        lines.append("[py_path_refs]")
+        lines.append(f"  {format_locs(res['py_path_refs'])}")
+
+    js = res.get("js") or {}
+    if js.get("definitions"):
+        lines.append("[js_defs]")
+        for d in js["definitions"]:
+            lines.append(f"  {d['name']} -> {d['file']}:{d['line']}")
+    for key, title, fmt_key in (
+        ("calls", "[js_calls]", lambda n: f"{n}()"),
+        ("str_refs", "[js_str_refs]", lambda n: f"'{n}'"),
+        ("props", "[js_props]", lambda n: f".{n}"),
+        ("obj_keys", "[js_obj_keys]", lambda n: n),
+    ):
+        if js.get(key):
+            lines.append(title)
+            by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for item in js[key]:
+                by_name[item["name"]].append(item)
+            for n, locs in by_name.items():
+                lines.append(f"  {fmt_key(n)}: {format_locs(locs)}")
+
+    py = res.get("python") or {}
+    if py.get("definitions"):
+        lines.append("[py_defs]")
+        for d in py["definitions"]:
+            lines.append(f"  {d['kind']} {d['name']} -> {d['file']}:{d['line']}")
+    if py.get("calls"):
+        lines.append("[py_calls]")
+        for c in py["calls"]:
+            lines.append(f"  {c['name']}() -> {c['file']}:{c['line']}")
+    for key, title, fmt_key in (
+        ("attrs", "[py_attrs]", lambda n: f".{n}"),
+        ("const_refs", "[py_const_refs]", lambda n: n),
+        ("dict_keys", "[py_dict_keys]", lambda n: f'"{n}"'),
+        ("imports", "[py_imports]", lambda n: n),
+        ("sql_refs", "[py_sql_refs]", lambda n: n),
+    ):
+        if py.get(key):
+            lines.append(title)
+            by_name = defaultdict(list)
+            for item in py[key]:
+                by_name[item["name"]].append(item)
+            for n, locs in by_name.items():
+                lines.append(f"  {fmt_key(n)}: {format_locs(locs)}")
+
+    if py.get("args"):
+        lines.append("[py_args] (kw= in calls / def params)")
+        by_arg: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for a in py["args"]:
+            by_arg[f"{a['name']}{'=' if a['kind'] == 'kw' else ' (param)'}"].append(a)
+        for n, locs in sorted(by_arg.items()):
+            lines.append(f"  {n}: {format_locs(locs)}")
+
+    if py.get("strings"):
+        lines.append("[py_strings]")
+        for st in py["strings"]:
+            lines.append(f"  {st['file']}:{st['line']}: {st['name']!r}")
+
+    if res.get("text"):
+        lines.append("[text]")
+        for t in res["text"]:
+            lines.append(f"  {t['file']}:{t['line']}: {t['text']}")
+
+    if res.get("unclassified"):
+        total = res.get("unclassified_total", len(res["unclassified"]))
+        more = f", showing {len(res['unclassified'])} of {total}" if total > len(res["unclassified"]) else ""
+        lines.append(f"[unclassified] (comments, docstrings, HTML text{more})")
+        for t in res["unclassified"]:
+            lines.append(f"  {t['file']}:{t['line']}: {t['text']}")
+
+    trunc = res.get("truncated") or {}
+    if trunc:
+        lines.append(
+            "# truncated: " + ", ".join(f"{k} +{v}" for k, v in sorted(trunc.items())) + " (rerun with --all)"
+        )
+
+    if res.get("tests"):
+        total_t = res.get("tests_total", len(res["tests"]))
+        extra = total_t - len(res["tests"])
+        hdr = f"[tests] (top {len(res['tests'])} of {total_t} files, --all for all)" if extra > 0 else "[tests]"
+        lines.append(hdr)
+        for t in res["tests"]:
+            lines.append(f"  {t['file']}:{t['line']} ({t['hits']} hits)")
+
+    if res.get("other"):
+        lines.append("[other] (docs, scripts, configs)")
+        for t in res["other"]:
+            lines.append(f"  {t['file']}:{t['line']}: {t['text']}")
+
+    if len(lines) == 1:
+        lines.append("(no matches)")
+    return "\n".join(lines)
+
+
+def format_check(res: dict[str, Any]) -> str:
+    lines: list[str] = []
+    if res.get("unknown_setting_reads"):
+        lines.append("unknown_setting_reads: " + ", ".join(res["unknown_setting_reads"]))
+    if res.get("unmapped_fetches"):
+        lines.append("unmapped_fetches:")
+        for f in res["unmapped_fetches"]:
+            hint = "  [hint: use explicit literal '/api/...' strings instead of dynamic prefix]" if "${" in f["raw"] else ""
+            lines.append(f"  {f['raw']} -> {f['file']}:{f['line']}{hint}")
+    if res.get("method_mismatches"):
+        lines.append("method_mismatches:")
+        for f in res["method_mismatches"]:
+            lines.append(
+                f"  {f['method']} {f['raw']} (allowed: {','.join(f['allowed'])}) -> {f['file']}:{f['line']}"
+            )
+    if res.get("cross_port_fetches"):
+        lines.append("cross_port_fetches:")
+        for f in res["cross_port_fetches"]:
+            lines.append(f"  {f['raw']} (served only on {f['target_server']}) -> {f['file']}:{f['line']}")
+    if res.get("missing_onclick_handlers"):
+        lines.append("missing_onclick_handlers:")
+        for fn, locs in res["missing_onclick_handlers"].items():
+            lines.append(f"  {fn}: {format_locs(locs)}")
+    if res.get("missing_dom_ids"):
+        lines.append("missing_dom_ids:")
+        for el_id, locs in res["missing_dom_ids"].items():
+            lines.append(f"  #{el_id}: {format_locs(locs)}")
+
+    if not lines:
+        lines.append("OK (0 wiring issues)")
+
+    if res.get("unused_settings"):
+        lines.append("info unused_settings: " + ", ".join(res["unused_settings"]))
+    if res.get("unused_window_handlers"):
+        lines.append("info unused_window_handlers: " + ", ".join(res["unused_window_handlers"]))
+    if res.get("unused_env_example"):
+        lines.append("info unused_env_example: " + ", ".join(res["unused_env_example"]))
+    if res.get("suspected_setting_typos"):
+        lines.append("info suspected_setting_typos:")
+        for k, locs in res["suspected_setting_typos"].items():
+            lines.append(f"  {k}: {format_locs(locs)}")
+    if res.get("duplicate_helpers"):
+        lines.append("info duplicate_helpers (reuse canonical shared helper):")
+        for name, locs in res["duplicate_helpers"].items():
+            canon = locs[0]["canonical"]
+            lines.append(f"  {name} (use {canon}): {format_locs(locs)}")
+    return "\n".join(lines)
+
+
+def format_check_docs(res: dict[str, Any]) -> str:
+    checked = ", ".join(res.get("docs_checked") or []) or "(none)"
+    lines = [f"# check-docs: {checked}"]
+    for m in res.get("missing") or []:
+        extra = f" ({m['missing']})" if m["missing"] != m["token"] else ""
+        lines.append(f"  {m['file']}:{m['line']}  {m['kind']}  `{m['token']}`{extra}")
+    if not res.get("missing"):
+        lines.append("OK (every backticked name/path/route/#id exists)")
+    return "\n".join(lines)

@@ -1,0 +1,87 @@
+"""Command-line interface for codemap."""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+
+from code_map import __version__
+from code_map.core.engine import ERROR_KEYS, INFO_KEYS, CodeMapEngine
+from code_map.discovery import find_project_root
+from code_map.formatters.json_fmt import format_json
+from code_map.formatters.text import format_check, format_check_docs, format_find, format_outline
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="codemap",
+        description="Zero-dependency cross-layer code map & wiring linter for AI coding agents",
+    )
+    ap.add_argument("--version", action="version", version=f"codemap {__version__}")
+    ap.add_argument("--root", default="", help="Project root directory (auto-detected if omitted)")
+    ap.add_argument("--outline", default="", metavar="FILE", help="Print compact symbol/line-range outline for a file")
+    ap.add_argument(
+        "--find",
+        default="",
+        metavar="QUERY",
+        help="Trace symbols, routes, DOM ids, env vars, or settings across layers (comma-separated for multiple)",
+    )
+    ap.add_argument("--check", action="store_true", help="Check cross-layer wiring contracts (default mode)")
+    ap.add_argument(
+        "--check-docs",
+        nargs="*",
+        default=None,
+        metavar="DOC",
+        help="Check backticked names/paths/routes/#ids in docs (AGENTS.md, CLAUDE.md, docs/*.md)",
+    )
+    ap.add_argument("--limit", type=int, default=40, help="Max items per section in --find (0 = unlimited, default 40)")
+    ap.add_argument("--all", action="store_true", help="Lift per-section caps in --find (alias for --limit 0)")
+    ap.add_argument("--strict", action="store_true", help="Exit 1 on info findings as well as errors in --check")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+
+    root = Path(args.root).resolve() if args.root else find_project_root(Path.cwd())
+    engine = CodeMapEngine(root)
+    limit = 0 if args.all else args.limit
+
+    if args.check_docs is not None:
+        res = engine.check_docs(args.check_docs or None)
+        print(format_json(res) if args.as_json else format_check_docs(res))
+        return 1 if res.get("missing") else 0
+
+    if args.outline:
+        res = engine.outline(args.outline)
+        print(format_json(res) if args.as_json else format_outline(res))
+        return 1 if res.get("error") else 0
+
+    if args.find:
+        queries = [q.strip() for q in args.find.split(",") if q.strip()] or [args.find]
+        if len(queries) > 1:
+            results = [engine.find(q, limit=limit) for q in queries]
+            print(
+                format_json(results)
+                if args.as_json
+                else "\n".join(format_find(r, limit=limit) for r in results)
+            )
+            return 1 if any(r.get("error") for r in results) else 0
+        res = engine.find(queries[0], limit=limit)
+        print(format_json(res) if args.as_json else format_find(res, limit=limit))
+        return 1 if res.get("error") else 0
+
+    # Default or --check
+    res = engine.check()
+    print(format_json(res) if args.as_json else format_check(res))
+    has_errors = any(bool(res.get(k)) for k in ERROR_KEYS)
+    has_info = any(bool(res.get(k)) for k in INFO_KEYS)
+    if has_errors or (args.strict and has_info):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

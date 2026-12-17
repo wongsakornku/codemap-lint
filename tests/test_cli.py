@@ -1,0 +1,62 @@
+"""End-to-end CLI subprocess tests verifying flags, JSON output, and exit codes."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from tests.helpers import FakeRepoTestCase
+
+_SRC_DIR = str(Path(__file__).resolve().parent.parent / "src")
+
+
+class CLITests(FakeRepoTestCase):
+    def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "PYTHONPATH": _SRC_DIR}
+        return subprocess.run(
+            [sys.executable, "-m", "code_map", "--root", str(self.root), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_cli_check_exit_codes_and_json(self) -> None:
+        self.write(
+            "server.py",
+            """
+            from fastapi import FastAPI
+            app = FastAPI()
+            @app.get("/api/ping")
+            def ping(): return {}
+            """,
+        )
+        self.write("static/app.js", "fetch('/api/ping');\n")
+
+        clean = self._run_cli("--check")
+        self.assertEqual(clean.returncode, 0)
+        self.assertIn("OK (0 wiring issues)", clean.stdout)
+
+        # Add an unmapped fetch -> exit 1
+        self.write("static/app.js", "fetch('/api/ping');\nfetch('/api/broken');\n")
+        broken = self._run_cli("--check", "--json")
+        self.assertEqual(broken.returncode, 1)
+        data = json.loads(broken.stdout)
+        self.assertEqual(data["unmapped_fetches"][0]["norm"], "/api/broken")
+
+    def test_cli_outline_find_and_strict(self) -> None:
+        self.write("mod.py", "def my_helper():\n    return 1\n")
+        self.write(".env.example", "DEAD_VAR=1\n")
+
+        out = self._run_cli("--outline", "mod.py")
+        self.assertEqual(out.returncode, 0)
+        self.assertIn("my_helper", out.stdout)
+
+        fnd = self._run_cli("--find", "my_helper")
+        self.assertEqual(fnd.returncode, 0)
+        self.assertIn("my_helper -> mod.py:1", fnd.stdout)
+
+        # Info-only finding: exit 0 normally, exit 1 under --strict
+        self.assertEqual(self._run_cli("--check").returncode, 0)
+        self.assertEqual(self._run_cli("--check", "--strict").returncode, 1)

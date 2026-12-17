@@ -1,0 +1,13 @@
+[docs]
+files = ["README.md", "docs/**/*.md"]
+ignore_tokens = [
+  ".env.example",
+  ".codemap.toml",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "vendor/",
+  "route.ts",
+  "process.env.NAME",
+  "application.properties",
+  "application.yml",
+]

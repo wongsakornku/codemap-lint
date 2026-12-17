@@ -1,0 +1,237 @@
+"""Core data models and intermediate representation (LayerFacts) for codemap."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Location:
+    """Source location with optional enclosing function/method name."""
+
+    file: str
+    line: int
+    enclosing_fn: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"file": self.file, "line": self.line}
+        if self.enclosing_fn:
+            out["fn"] = self.enclosing_fn
+        return out
+
+
+@dataclass(frozen=True)
+class OutlineItem:
+    """Single symbol or structural landmark entry in --outline."""
+
+    kind: str
+    name: str
+    start_line: int
+    end_line: int
+    extra: str = ""
+
+    @property
+    def lines(self) -> str:
+        if self.end_line > self.start_line:
+            return f"{self.start_line}-{self.end_line}"
+        return str(self.start_line)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"kind": self.kind, "name": self.name, "lines": self.lines}
+        if self.extra:
+            out["route"] = self.extra
+        return out
+
+
+@dataclass(frozen=True)
+class RouteDef:
+    """Backend HTTP/WebSocket route definition."""
+
+    method: str
+    path: str
+    norm: str
+    file: str
+    line: int
+    service: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "method": self.method,
+            "path": self.path,
+            "norm": self.norm,
+            "file": self.file,
+            "line": self.line,
+        }
+        if self.service:
+            out["service"] = self.service
+        return out
+
+
+@dataclass(frozen=True)
+class ApiCall:
+    """Frontend or client API call / URL literal reference."""
+
+    raw: str
+    norm: str
+    method: str | None
+    file: str
+    line: int
+    via: str
+    enclosing_fn: str = ""
+    is_relative: bool = True
+    dynamic: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "file": self.file,
+            "line": self.line,
+            "raw": self.raw,
+            "norm": self.norm,
+            "method": self.method,
+            "via": self.via,
+            "dynamic": self.dynamic,
+        }
+        if self.enclosing_fn:
+            out["fn"] = self.enclosing_fn
+        return out
+
+
+@dataclass(frozen=True)
+class Finding:
+    """Single lint/contract check finding."""
+
+    rule_id: str
+    severity: str  # "error" | "info"
+    message: str
+    location: Location | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class LayerFacts:
+    """Language-agnostic intermediate representation shared between adapters and checkers."""
+
+    routes: list[RouteDef] = field(default_factory=list)
+    api_calls: list[ApiCall] = field(default_factory=list)
+    dom_defs: dict[str, list[Location]] = field(default_factory=dict)
+    dom_refs: dict[str, list[Location]] = field(default_factory=dict)
+    event_refs: dict[str, list[Location]] = field(default_factory=dict)
+    handler_defs: dict[str, list[Location]] = field(default_factory=dict)
+    window_defs: dict[str, list[Location]] = field(default_factory=dict)
+    window_used: set[str] = field(default_factory=set)
+    env_reads: dict[str, list[Location]] = field(default_factory=dict)
+    env_decls: dict[str, list[Location]] = field(default_factory=dict)
+    env_sh: dict[str, list[Location]] = field(default_factory=dict)
+    config_defs: set[str] = field(default_factory=set)
+    config_reads: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    config_strict_reads: set[str] = field(default_factory=set)
+    config_ui: dict[str, list[Location]] = field(default_factory=dict)
+    config_used_keys: set[str] = field(default_factory=set)
+    config_typo_candidates: dict[str, list[Location]] = field(default_factory=dict)
+    template_includes: list[dict[str, Any]] = field(default_factory=list)
+    py_top_defs: dict[str, list[Location]] = field(default_factory=dict)
+    js_defs: dict[str, list[Location]] = field(default_factory=dict)
+    py_path_refs: list[Location] = field(default_factory=list)
+
+    def merge(self, other: LayerFacts) -> None:
+        """Merge facts from another adapter into this instance."""
+        self.routes.extend(other.routes)
+        self.api_calls.extend(other.api_calls)
+        self.template_includes.extend(other.template_includes)
+        self.py_path_refs.extend(other.py_path_refs)
+        self.window_used.update(other.window_used)
+        self.config_defs.update(other.config_defs)
+        self.config_strict_reads.update(other.config_strict_reads)
+        self.config_used_keys.update(other.config_used_keys)
+        for attr in (
+            "dom_defs",
+            "dom_refs",
+            "event_refs",
+            "handler_defs",
+            "window_defs",
+            "env_reads",
+            "env_decls",
+            "env_sh",
+            "config_reads",
+            "config_ui",
+            "config_typo_candidates",
+            "py_top_defs",
+            "js_defs",
+        ):
+            target = getattr(self, attr)
+            for k, v in getattr(other, attr).items():
+                target.setdefault(k, []).extend(v)
+
+
+@dataclass(frozen=True)
+class ServiceConfig:
+    """Optional service boundary definition for cross-port / multi-server checking."""
+
+    name: str
+    route_files: tuple[str, ...] = ()
+    web_files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SettingsConfig:
+    """Opt-in static config/settings key contract settings."""
+
+    sources: tuple[str, ...] = ()
+    strict_getters: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DuplicateHelpersConfig:
+    """Opt-in canonical helper ownership mapping."""
+
+    python: dict[str, str] = field(default_factory=dict)
+    js: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DocsConfig:
+    """Configuration for --check-docs."""
+
+    files: tuple[str, ...] = (
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".cursorrules",
+        "docs/**/*.md",
+        ".claude/skills/**/*.md",
+    )
+    ignore_tokens: tuple[str, ...] = ()
+    history_patterns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ProjectConfig:
+    """Resolved codemap configuration."""
+
+    exclude: tuple[str, ...] = ()
+    api_prefixes: tuple[str, ...] = ("/api/",)
+    settings: SettingsConfig = field(default_factory=SettingsConfig)
+    services: tuple[ServiceConfig, ...] = ()
+    duplicate_helpers: DuplicateHelpersConfig = field(default_factory=DuplicateHelpersConfig)
+    docs: DocsConfig = field(default_factory=DocsConfig)
+    baseline: dict[str, set[str]] = field(default_factory=dict)
+
+
+@dataclass
+class DiscoveredFiles:
+    """Files discovered in a project root, categorized by role."""
+
+    py_files: list[str] = field(default_factory=list)
+    py_test_files: list[str] = field(default_factory=list)
+    html_files: list[str] = field(default_factory=list)
+    js_files: list[str] = field(default_factory=list)
+    js_non_vendor_files: list[str] = field(default_factory=list)
+    css_files: list[str] = field(default_factory=list)
+    env_files: list[str] = field(default_factory=list)
+    shell_files: list[str] = field(default_factory=list)
+    doc_files: list[str] = field(default_factory=list)
+    other_files: list[str] = field(default_factory=list)
+    all_files: list[str] = field(default_factory=list)
+
+    @property
+    def web_files(self) -> list[str]:
+        return self.html_files + self.js_files
