@@ -202,7 +202,9 @@ def _is_test_js_ts(rel: str) -> bool:
 
 
 def _is_test_java(rel: str, fname: str) -> bool:
-    return "/src/test/" in "/" + rel or fname.endswith(("Test.java", "Tests.java", "IT.java"))
+    return "/src/test/" in "/" + rel or fname.endswith(
+        ("Test.java", "Tests.java", "IT.java", "Test.kt", "Tests.kt", "Spec.kt", "IT.kt")
+    )
 
 
 def _is_vendor_js(rel: str) -> bool:
@@ -283,7 +285,7 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
                     out.js_files.append(abs_fp)
                     if not _is_vendor_js(f_rel):
                         out.js_non_vendor_files.append(abs_fp)
-            elif fname.endswith(".java"):
+            elif fname.endswith((".java", ".kt")):
                 if _is_test_java(f_rel, fname):
                     out.java_test_files.append(abs_fp)
                 else:

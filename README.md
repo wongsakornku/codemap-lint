@@ -7,7 +7,7 @@
 
 **Zero-Dependency Cross-Layer Code Map & Wiring Linter for AI Coding Agents**
 
-Pure Python 3.11+ standard library (uses built-in `tomllib` — no `tomli` or third-party packages). Zero database, zero cache — runs live in ~70–160 ms directly on your repository across **Python (FastAPI / Flask)**, **Next.js (TS/React)**, **Java / Spring Boot**, **HTML / Jinja2 / Thymeleaf / JSP**, and **Vanilla JS**.
+Pure Python 3.11+ standard library (uses built-in `tomllib` — no `tomli` or third-party packages). Zero database, zero cache — runs live in ~70–160 ms directly on your repository across **Python (FastAPI / Flask)**, **Next.js (TS/React)**, **Java / Kotlin (Spring Boot)**, **HTML / Jinja2 / Thymeleaf / JSP**, and **Vanilla JS**.
 
 ---
 
@@ -47,7 +47,7 @@ uvx --from git+https://github.com/wongsakornku/codemap-lint codemap --check
 
 ### 1. `--outline <file>` — Save tokens before reading large files
 
-Returns symbols and exact line ranges for Python (FastAPI/Flask route badges + constants), Next.js TS/React (`component`, `hook`, `fn`, `interface`, `type`, `route.ts` verb badges), Java/Spring Boot (`class`, `method`, `@RestController`, `@RequestMapping`/`@GetMapping` badges), HTML/Jinja2/JSP (`<style>`, `<script>`, `{% include %}`, landmark `#id`s), and Vanilla JS.
+Returns symbols and exact line ranges for Python (FastAPI/Flask route badges + constants), Next.js TS/React (`component`, `hook`, `fn`, `interface`, `type`, `route.ts` verb badges), Java/Kotlin/Spring Boot (`class`, `interface`, `object`, `method`, `fn`, `@RestController`, `@RequestMapping`/`@GetMapping` badges), HTML/Jinja2/JSP (`<style>`, `<script>`, `{% include %}`, landmark `#id`s), and Vanilla JS.
 
 ```bash
 codemap --outline app/routes.py
@@ -166,7 +166,7 @@ Need multi-service boundaries, static settings key validation, or CI baselines? 
 
 - **Python + Web:** FastAPI (`@app` / `APIRouter` / `include_router` / `add_api_route`), Flask (`Blueprint`), HTML/Jinja2, Vanilla JS, `.env.example`, `*.sh`
 - **Next.js (TS/React):** App Router `app/api/**/route.{ts,tsx,js}` ↔ `fetch('/api/...')`, `--outline` for `.tsx`/`.ts` (`component`, `hook`, `fn`, `interface`, `type`), `process.env.*` ↔ `.env.example`
-- **Java / Spring Boot:** `--outline` classes/methods/annotations, `@RequestMapping` / `@GetMapping` / `@PostMapping` ↔ Thymeleaf (`th:action` / `th:href`) / JSP / JS `fetch()`, `@Value("${...}")` ↔ `application.properties` / `application.yml`
+- **Java / Kotlin / Spring Boot:** `--outline` `.java` & `.kt` classes/methods/functions/annotations, `@RequestMapping` / `@GetMapping` / `@PostMapping` ↔ Thymeleaf (`th:action` / `th:href`) / JSP / JS `fetch()`, `@Value("${...}")` ↔ `application.properties` / `application.yml`
 
 ---
 

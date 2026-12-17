@@ -133,3 +133,113 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
         prop_find = engine.find("app.max-retries", exact=True)
         self.assertTrue(prop_find["settings_uses"]["app.max-retries"])
         self.assertEqual(prop_find["settings_decl"]["app.max-retries"][0]["file"], "src/main/resources/application.yml")
+
+    def test_mixed_java_and_kotlin_spring_boot_project(self) -> None:
+        self.write(
+            "src/main/java/com/example/OrderController.java",
+            """
+            package com.example;
+
+            import org.springframework.web.bind.annotation.*;
+
+            @RestController
+            @RequestMapping("/api/orders")
+            public class OrderController {
+                @GetMapping
+                public String listOrders() {
+                    return "orders";
+                }
+            }
+            """,
+        )
+        self.write(
+            "src/main/kotlin/com/example/CustomerController.kt",
+            """
+            package com.example
+
+            import org.springframework.beans.factory.annotation.Value
+            import org.springframework.web.bind.annotation.*
+
+            data class CustomerDto(val id: Long, val name: String)
+
+            @RestController
+            @RequestMapping("/api/customers")
+            class CustomerController(
+                @field:Value("\\${app.customer-limit}")
+                private val limit: Int,
+            ) {
+                @Value("\\${app.missing-kt-key}")
+                lateinit var missingKt: String
+
+                @GetMapping
+                fun listCustomers() = listOf(CustomerDto(1L, formatCustomerName("Ada")))
+
+                @DeleteMapping("/{id}")
+                suspend fun deleteCustomer(id: Long): String {
+                    return "deleted"
+                }
+            }
+
+            fun formatCustomerName(raw: String): String {
+                return raw.trim()
+            }
+            """,
+        )
+        self.write(
+            "src/main/resources/application.properties",
+            "server.port=8080\napp.customer-limit=50\n",
+        )
+        self.write(
+            "static/app.js",
+            """
+            fetch('/api/orders');
+            fetch('/api/customers');
+            fetch('/api/customers/7', { method: 'DELETE' });
+            fetch('/api/customers/7', { method: 'PUT' });
+            """,
+        )
+        self.write(
+            "src/test/kotlin/com/example/CustomerControllerTest.kt",
+            """
+            class CustomerControllerTest {
+                fun testCustomers(ctrl: CustomerController) {
+                    ctrl.listCustomers()
+                }
+            }
+            """,
+        )
+
+        engine = CodeMapEngine(self.root)
+
+        # --outline on .kt
+        kt_outline = engine.outline("src/main/kotlin/com/example/CustomerController.kt")
+        by_name = {it["name"]: it for it in kt_outline["items"]}
+        self.assertEqual(by_name["CustomerDto"]["kind"], "class")
+        self.assertEqual(by_name["CustomerController"]["kind"], "class")
+        self.assertIn("@RestController", by_name["CustomerController"]["route"])
+        self.assertIn("/api/customers", by_name["CustomerController"]["route"])
+        self.assertEqual(by_name["CustomerController.listCustomers"]["route"], "GET /api/customers")
+        self.assertEqual(by_name["CustomerController.deleteCustomer"]["route"], "DELETE /api/customers/{id}")
+        self.assertEqual(by_name["formatCustomerName"]["kind"], "fn")
+
+        # --check across mixed Java + Kotlin controllers + JS + application.properties
+        chk = engine.check()
+        self.assertEqual(chk["unmapped_fetches"], [])
+        self.assertEqual(len(chk["method_mismatches"]), 1)
+        self.assertEqual(chk["method_mismatches"][0]["method"], "PUT")
+        self.assertEqual(chk["method_mismatches"][0]["norm"], "/api/customers/7")
+        self.assertEqual(chk["method_mismatches"][0]["allowed"], ["DELETE"])
+        self.assertEqual(chk["unknown_setting_reads"], ["app.missing-kt-key"])
+        self.assertEqual(chk["unused_settings"], [])
+
+        # --find across Java/Kotlin symbols and application.properties
+        kt_find = engine.find("CustomerController", exact=True)
+        self.assertTrue(kt_find["java"]["definitions"])
+        self.assertEqual([t["file"] for t in kt_find["tests"]], ["src/test/kotlin/com/example/CustomerControllerTest.kt"])
+
+        prop_find = engine.find("app.customer-limit", exact=True)
+        self.assertTrue(prop_find["settings_uses"]["app.customer-limit"])
+        self.assertEqual(
+            prop_find["settings_decl"]["app.customer-limit"][0]["file"],
+            "src/main/resources/application.properties",
+        )

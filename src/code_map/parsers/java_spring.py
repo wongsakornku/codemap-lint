@@ -17,14 +17,24 @@ _JAVA_CLASS_RE = re.compile(
     r"^\s*(?:(?:public|protected|private|abstract|final|static|sealed|non-sealed)\s+)*"
     r"(class|interface|enum|record)\s+([A-Za-z_][\w$]*)\b"
 )
+_KOTLIN_CLASS_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|abstract|final|open|sealed|data|inner|enum|annotation|value|fun)\s+)*"
+    r"(class|interface|object)\s+([A-Za-z_][\w$]*)\b"
+)
 _JAVA_METHOD_RE = re.compile(
     r"^\s*(?:(?:public|protected|private|static|final|abstract|synchronized|native|strictfp|default)\s+)*"
     r"(?:<[^>]+>\s+)?(?:[A-Za-z_][\w$.<>\[\],\s?]*\s+)?([A-Za-z_][\w$]*)\s*\("
 )
+_KOTLIN_FUN_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|override|open|final|abstract|suspend|inline|tailrec|operator|infix|external)\s+)*"
+    r"fun\s+(?:<[^>]+>\s+)?(?:[A-Za-z_][\w$<>?]*\.)?([A-Za-z_][\w$]*)\s*\("
+)
 _JAVA_CONTROL = frozenset({"if", "for", "while", "switch", "catch", "try", "synchronized", "return", "new", "throw", "else"})
-_JAVA_IMPORT_RE = re.compile(r"^\s*import\s+(?:static\s+)?([A-Za-z_][\w$.*]+)\s*;")
+_JAVA_IMPORT_RE = re.compile(r"^\s*import\s+(?:static\s+)?([A-Za-z_][\w$.*]+)(?:\s+as\s+[A-Za-z_][\w$]*)?\s*;?")
 
-_VALUE_PAT = re.compile(r"""@Value\(\s*["']\$\{([A-Za-z0-9_.-]+)(?::([^}"']*))?\}["']\s*\)""")
+_VALUE_PAT = re.compile(
+    r"""@(?:[a-z]+:)?Value\(\s*(?:""" + '"""' + r"""|["'])\\?\$\{([A-Za-z0-9_.-]+)(?::([^}"']*))?\}(?:""" + '"""' + r"""|["'])\s*\)"""
+)
 _SYS_ENV_PAT = re.compile(r"""\bSystem\.getenv\(\s*["']([A-Z][A-Z0-9_]*)["']\s*\)""")
 
 _SPRING_CLASS_BADGE_ANNS = ("@RestController", "@Controller", "@Service", "@Repository", "@Component", "@Configuration")
@@ -122,20 +132,41 @@ def parse_spring_yaml(lines: list[str]) -> set[str]:
 
 
 def _java_block_end(lines: list[str], start_idx: int) -> int:
-    depth = 0
+    brace_depth = 0
+    paren_depth = 0
     seen_open = False
     for idx in range(start_idx, len(lines)):
         cleaned = _JAVA_STR_COMMENT_RE.sub("", lines[idx])
-        if not seen_open and ";" in cleaned and "{" not in cleaned:
+        for ch in cleaned:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif ch == "{":
+                brace_depth += 1
+                seen_open = True
+            elif ch == "}":
+                brace_depth -= 1
+                if seen_open and brace_depth <= 0:
+                    return idx + 1
+            elif ch == ";" and not seen_open and paren_depth <= 0:
+                return idx + 1
+        if not seen_open and paren_depth <= 0 and idx == start_idx and "=" in cleaned and "{" not in cleaned:
             return idx + 1
-        opens = cleaned.count("{")
-        closes = cleaned.count("}")
-        if opens:
-            seen_open = True
-        depth += opens - closes
-        if seen_open and depth <= 0:
-            return idx + 1
+        if not seen_open and paren_depth <= 0 and cleaned.rstrip().endswith(")") and "{" not in cleaned:
+            nxt = ""
+            for j in range(idx + 1, min(len(lines), idx + 4)):
+                s = lines[j].strip()
+                if s and not s.startswith("//"):
+                    nxt = s
+                    break
+            if not nxt.startswith(("{", ":", "=")):
+                return idx + 1
     return start_idx + 1
+
+
+def _match_jvm_class(line: str) -> re.Match[str] | None:
+    return _JAVA_CLASS_RE.match(line) or _KOTLIN_CLASS_RE.match(line)
 
 
 def iter_java_members(lines: list[str]):
@@ -147,7 +178,16 @@ def iter_java_members(lines: list[str]):
     in_ann_parens = 0
     brace_depth = 0
     class_stack: list[tuple[int, str, str]] = []  # (body_depth, class_name, req_prefix)
+    pending_class: tuple[int, str, str] | None = None  # (outer_depth, class_name, req_prefix)
     in_block_comment = False
+
+    def _advance_braces(delta: int) -> None:
+        nonlocal brace_depth, pending_class
+        prev = brace_depth
+        brace_depth += delta
+        if pending_class is not None and brace_depth > prev == pending_class[0]:
+            class_stack.append((brace_depth, pending_class[1], pending_class[2]))
+            pending_class = None
 
     for idx, raw in enumerate(lines):
         lineno = idx + 1
@@ -174,20 +214,21 @@ def iter_java_members(lines: list[str]):
             class_stack.pop()
 
         cleaned = _JAVA_STR_COMMENT_RE.sub("", line)
+        delta = cleaned.count("{") - cleaned.count("}")
         if in_ann_parens > 0 and pending_anns:
             prev_ln, prev_txt = pending_anns[-1]
             pending_anns[-1] = (prev_ln, prev_txt + " " + stripped)
             in_ann_parens += cleaned.count("(") - cleaned.count(")")
-            brace_depth += cleaned.count("{") - cleaned.count("}")
+            _advance_braces(delta)
             continue
 
-        if stripped.startswith("@") and not _JAVA_CLASS_RE.match(line) and not _JAVA_METHOD_RE.match(line):
+        if stripped.startswith("@") and not _match_jvm_class(line) and not _KOTLIN_FUN_RE.match(line) and not _JAVA_METHOD_RE.match(line):
             pending_anns.append((lineno, stripped))
             in_ann_parens = max(0, cleaned.count("(") - cleaned.count(")"))
-            brace_depth += cleaned.count("{") - cleaned.count("}")
+            _advance_braces(delta)
             continue
 
-        cm = _JAVA_CLASS_RE.match(line)
+        cm = _match_jvm_class(line)
         if cm:
             kind, name = cm.group(1), cm.group(2)
             end = _java_block_end(lines, idx)
@@ -196,9 +237,29 @@ def iter_java_members(lines: list[str]):
             class_prefix = class_specs[0][1] if class_specs else ""
             yield (lineno, kind, name, class_prefix, end, list(pending_anns))
             pending_anns.clear()
-            brace_depth += cleaned.count("{") - cleaned.count("}")
+            pending_class = None
+            outer = brace_depth
+            _advance_braces(delta)
             if "{" in cleaned:
                 class_stack.append((brace_depth, name, class_prefix))
+            elif ";" not in cleaned:
+                pending_class = (outer, name, class_prefix)
+            continue
+
+        kfm = _KOTLIN_FUN_RE.match(line)
+        if kfm and (brace_depth == 0 or (class_stack and brace_depth == class_stack[-1][0])):
+            if pending_class is not None and brace_depth == pending_class[0]:
+                pending_class = None
+            mname = kfm.group(1)
+            end = _java_block_end(lines, idx)
+            if class_stack and brace_depth == class_stack[-1][0]:
+                cls_name = class_stack[-1][1]
+                cls_prefix = class_stack[-1][2]
+                yield (lineno, "method", f"{cls_name}.{mname}", cls_prefix, end, list(pending_anns))
+            else:
+                yield (lineno, "fn", mname, "", end, list(pending_anns))
+            pending_anns.clear()
+            _advance_braces(delta)
             continue
 
         in_class_body = bool(class_stack and brace_depth == class_stack[-1][0])
@@ -211,11 +272,11 @@ def iter_java_members(lines: list[str]):
                 end = _java_block_end(lines, idx)
                 yield (lineno, "method", f"{cls_name}.{mname}", cls_prefix, end, list(pending_anns))
                 pending_anns.clear()
-                brace_depth += cleaned.count("{") - cleaned.count("}")
+                _advance_braces(delta)
                 continue
 
         pending_anns.clear()
-        brace_depth += cleaned.count("{") - cleaned.count("}")
+        _advance_braces(delta)
 
 
 def outline_java(lines: list[str]) -> list[OutlineItem]:
@@ -330,12 +391,12 @@ def extract_java_facts(
     for fp in java_files:
         rel = rel_path(fp, root)
         src = cache.read_text(fp)
-        has_val = "@Value" in src
+        has_val = "Value(" in src
         has_env = "System.getenv" in src
         if not has_val and not has_env:
             continue
         for lineno, line in enumerate(cache.read_lines(fp), 1):
-            if has_val and "@Value" in line:
+            if has_val and "Value(" in line:
                 for m in _VALUE_PAT.finditer(line):
                     key = m.group(1)
                     has_default = m.group(2) is not None

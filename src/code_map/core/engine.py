@@ -159,7 +159,7 @@ class CodeMapEngine:
         elif rel.endswith((".ts", ".tsx", ".jsx")):
             rpath = nextjs_route_path(rel, self.config.api_prefixes) or ""
             items = outline_ts_react(lines, route_path=rpath)
-        elif rel.endswith(".java"):
+        elif rel.endswith((".java", ".kt")):
             items = outline_java(lines)
         else:
             rpath = nextjs_route_path(rel, self.config.api_prefixes) or ""
