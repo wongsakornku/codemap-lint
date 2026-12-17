@@ -1,6 +1,7 @@
 """Spring Boot & WebFlux framework adapter (annotations + RouterFunctions / coRouter)."""
 from __future__ import annotations
 
+import fnmatch
 from pathlib import Path
 import re
 
@@ -12,6 +13,7 @@ from code_map.parsers.java_spring import (
     extract_spring_mapping_specs,
     iter_java_members,
     join_spring_paths,
+    mask_jvm_comments_and_strings,
 )
 
 _WEBFLUX_ROUTER_HINT_TOKENS = (
@@ -42,66 +44,12 @@ _WEBFLUX_VERB_RE = re.compile(
 )
 
 
-def _mask_comments_and_strings(line: str, in_block_comment: bool) -> tuple[str, str, bool]:
-    """Return length-preserving (code_line_no_comments, bracket_line_no_str_or_comments, in_block)."""
-    n = len(line)
-    code_chars: list[str] = []
-    bracket_chars: list[str] = []
-    in_sq = False
-    in_dq = False
-    i = 0
-    while i < n:
-        ch = line[i]
-        if in_block_comment:
-            if ch == "*" and i + 1 < n and line[i + 1] == "/":
-                code_chars.extend((" ", " "))
-                bracket_chars.extend((" ", " "))
-                in_block_comment = False
-                i += 2
-                continue
-            code_chars.append(" ")
-            bracket_chars.append(" ")
-            i += 1
-            continue
-        if in_dq or in_sq:
-            if ch == "\\" and i + 1 < n:
-                code_chars.extend((ch, line[i + 1]))
-                bracket_chars.extend((" ", " "))
-                i += 2
-                continue
-            code_chars.append(ch)
-            bracket_chars.append(" ")
-            if (in_dq and ch == '"') or (in_sq and ch == "'"):
-                in_dq = False
-                in_sq = False
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n:
-            nxt = line[i + 1]
-            if nxt == "*":
-                code_chars.extend((" ", " "))
-                bracket_chars.extend((" ", " "))
-                in_block_comment = True
-                i += 2
-                continue
-            if nxt == "/":
-                rest = n - i
-                code_chars.extend(" " * rest)
-                bracket_chars.extend(" " * rest)
-                break
-        if ch == '"':
-            in_dq = True
-            code_chars.append(ch)
-            bracket_chars.append(" ")
-        elif ch == "'":
-            in_sq = True
-            code_chars.append(ch)
-            bracket_chars.append(" ")
-        else:
-            code_chars.append(ch)
-            bracket_chars.append(ch)
-        i += 1
-    return "".join(code_chars), "".join(bracket_chars), in_block_comment
+def _service_for(rel: str, config: ProjectConfig) -> str:
+    for svc in config.services:
+        for pat in svc.route_files:
+            if rel == pat or fnmatch.fnmatch(rel, pat):
+                return svc.name
+    return ""
 
 
 def extract_webflux_functional_routes(lines: list[str]) -> list[tuple[int, str, str]]:
@@ -113,7 +61,7 @@ def extract_webflux_functional_routes(lines: list[str]) -> list[tuple[int, str, 
     in_block_comment = False
 
     for lineno, raw in enumerate(lines, 1):
-        code_line, bracket_line, in_block_comment = _mask_comments_and_strings(raw, in_block_comment)
+        code_line, bracket_line, in_block_comment = mask_jvm_comments_and_strings(raw, in_block_comment)
         if not code_line.strip():
             continue
 
@@ -203,9 +151,10 @@ class SpringBootAdapter:
             if not has_mapping and not has_functional:
                 continue
             rel = rel_path(fp, root)
+            svc = _service_for(rel, config)
             lines = cache.read_lines(fp)
             if has_mapping:
-                for _lineno, kind, _name, cls_prefix, _end, ann_entries in iter_java_members(lines):
+                for _lineno, kind, _name, cls_prefix, _end, ann_entries in iter_java_members(lines, include_end=False):
                     if kind != "method" or not ann_entries:
                         continue
                     for ann_lineno, ann_text in ann_entries:
@@ -218,6 +167,7 @@ class SpringBootAdapter:
                                     norm=normalize_api_path(full_path),
                                     file=rel,
                                     line=ann_lineno,
+                                    service=svc,
                                 )
                             )
             if has_functional:
@@ -229,6 +179,7 @@ class SpringBootAdapter:
                             norm=normalize_api_path(full_path),
                             file=rel,
                             line=rlineno,
+                            service=svc,
                         )
                     )
         return facts

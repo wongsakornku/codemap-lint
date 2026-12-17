@@ -113,3 +113,51 @@ class NextJSIntegrationTests(FakeRepoTestCase):
         self.assertTrue(fnd["env"]["STRIPE_KEY"]["reads"])
         self.assertTrue(fnd["env"]["STRIPE_KEY"]["example"])
         self.assertEqual([t["file"] for t in fnd["tests"]], ["src/components/__tests__/OrdersPanel.test.tsx"])
+
+    def test_concat_fetch_window_fetch_comments_multiline_arrow_and_env(self) -> None:
+        self.write(
+            "app/api/orders/[id]/route.ts",
+            """
+            export async function GET() {
+              return Response.json({});
+            }
+            """,
+        )
+        self.write(
+            "src/components/MultiModal.tsx",
+            """
+            const {
+              MULTILINE_KEY_A,
+              MULTILINE_KEY_B = "default",
+            } = process.env;
+
+            export const MultiModal = (
+              { id }: { id: string }
+            ) => (
+              <section>
+                <span>{MULTILINE_KEY_A}:{MULTILINE_KEY_B}:{id}</span>
+              </section>
+            );
+
+            export function loadOrder(id: string) {
+              // fetch('/api/commented-out-single');
+              /*
+                fetch('/api/commented-out-block');
+              */
+              window.fetch('/api/orders/' + id);
+            }
+            """,
+        )
+        self.write(".env.example", "MULTILINE_KEY_A=\nMULTILINE_KEY_B=\n")
+
+        engine = CodeMapEngine(self.root)
+        outline = engine.outline("src/components/MultiModal.tsx")
+        by_name = {it["name"]: it for it in outline["items"]}
+        self.assertEqual(by_name["MultiModal"]["kind"], "component")
+        self.assertEqual(by_name["MultiModal"]["lines"], "6-12")
+
+        chk = engine.check()
+        self.assertEqual(chk["unmapped_fetches"], [])
+        self.assertEqual(chk["method_mismatches"], [])
+        self.assertEqual(chk["unused_env_example"], [])
+        self.assertEqual(chk["undeclared_env_reads"], [])

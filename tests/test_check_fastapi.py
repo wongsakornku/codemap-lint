@@ -132,3 +132,79 @@ class FastAPICheckTests(FakeRepoTestCase):
         found = CodeMapEngine(self.root).find("/api/restart_headless_mt5")
         self.assertEqual(len(found["routes"]), 1)
         self.assertEqual(found["routes"][0]["path"], "/api/restart_headless_mt5")
+
+    def test_prefix_collision_relative_import_nested_router_and_wildcard_cross_port(self) -> None:
+        self.write(
+            ".codemap.toml",
+            """
+            [[services]]
+            name = "main"
+            route_files = ["app/main.py", "app/routers/v1.py", "app/routers/items.py"]
+            web_files = ["static/main.js"]
+
+            [[services]]
+            name = "admin"
+            route_files = ["app/admin.py"]
+            web_files = ["static/admin.js"]
+            """,
+        )
+        self.write("app/__init__.py", "")
+        self.write("app/routers/__init__.py", "")
+        self.write(
+            "app/routers/items.py",
+            """
+            from fastapi import APIRouter
+            router = APIRouter(prefix="/items")
+
+            @router.get("/api-keys")
+            def list_keys():
+                return []
+            """,
+        )
+        self.write(
+            "app/routers/v1.py",
+            """
+            from fastapi import APIRouter
+            from . import items
+
+            v1_router = APIRouter(prefix="/v1")
+            v1_router.include_router(items.router)
+            """,
+        )
+        self.write(
+            "app/main.py",
+            """
+            from fastapi import FastAPI
+            from .routers import v1
+
+            app = FastAPI()
+            app.include_router(v1.v1_router, prefix="/api")
+            """,
+        )
+        self.write(
+            "app/admin.py",
+            """
+            from fastapi import FastAPI
+            app = FastAPI()
+            @app.delete("/api/admin/users/{user_id}")
+            def del_user(user_id: int):
+                return {}
+            """,
+        )
+        self.write(
+            "static/main.js",
+            """
+            fetch('/api/v1/items/api-keys');
+            fetch('/api/admin/users/42', { method: 'DELETE' });
+            """,
+        )
+        self.write(
+            "static/admin.js",
+            "fetch('/api/admin/users/42', { method: 'DELETE' });\n",
+        )
+
+        res = CodeMapEngine(self.root).check()
+        self.assertEqual(res["unmapped_fetches"], [])
+        self.assertEqual(len(res["cross_port_fetches"]), 1)
+        self.assertEqual(res["cross_port_fetches"][0]["file"], "static/main.js")
+        self.assertEqual(res["cross_port_fetches"][0]["norm"], "/api/admin/users/42")

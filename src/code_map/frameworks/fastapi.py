@@ -2,35 +2,26 @@
 from __future__ import annotations
 
 import ast
+from collections import deque
 from pathlib import Path
 import re
 
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
-from code_map.frameworks.common import iter_func_defs, normalize_api_path
+from code_map.frameworks.common import (
+    build_module_map,
+    collect_py_imports,
+    iter_func_defs,
+    join_route_path,
+    join_url_prefix,
+    normalize_api_path,
+)
 
 _FASTAPI_VERBS = frozenset({"get", "post", "put", "delete", "patch", "websocket", "options", "head"})
 _FASTAPI_DEC_RE = re.compile(r"@\s*[\w.]+\.(?:get|post|put|delete|patch|websocket|options|head|api_route)\s*\(", re.I)
 _ADD_ROUTE_LIT = re.compile(r"""add_api_route\(\s*["']([^"']+)["'](.*)""")
 _ADD_ROUTE_LOOP = re.compile(r"""^\s*for\s+(\w+)\s+in\s+[\(\[](.*)[\)\]]\s*:""")
-
-
-def _join_prefix(p1: str, p2: str) -> str:
-    a = p1.rstrip("/")
-    b = p2.rstrip("/")
-    if a and b:
-        if not b.startswith("/"):
-            b = "/" + b
-        return a + b
-    return a or b
-
-
-def _join_path(prefix: str, path: str) -> str:
-    if not prefix:
-        return path
-    p = path if path.startswith("/") else "/" + path
-    return prefix.rstrip("/") + p
 
 
 def _service_for(rel: str, config: ProjectConfig) -> str:
@@ -150,15 +141,9 @@ class FastAPIAdapter:
 
         # Map (rel_file, router_var_name) -> router_prefix
         file_routers: dict[str, dict[str, str]] = {}
+        flat_routers: dict[tuple[str, str], str] = {}
         # Map module stem/dotted name -> rel_file for resolving imports in include_router
-        module_to_rel: dict[str, str] = {}
-        for fp in files.py_files:
-            rel = rel_path(fp, root)
-            mod = rel[:-3].replace("/", ".")
-            if mod.endswith(".__init__"):
-                mod = mod[: -len(".__init__")]
-            module_to_rel[mod] = rel
-            module_to_rel[rel.rsplit("/", 1)[-1][:-3]] = rel
+        module_to_rel = build_module_map(files.py_files, root, rel_path)
 
         # Pass 1: find APIRouter(...) definitions per file
         for fp in files.py_files:
@@ -175,16 +160,19 @@ class FastAPIAdapter:
                     if (isinstance(func, ast.Name) and func.id == "APIRouter") or (
                         isinstance(func, ast.Attribute) and func.attr == "APIRouter"
                     ):
-                        pref = _kw_str(node.value, "prefix") or ""
+                        pref = (_kw_str(node.value, "prefix") or "").rstrip("/")
                         for t in node.targets:
                             if isinstance(t, ast.Name):
-                                routers[t.id] = pref.rstrip("/")
+                                routers[t.id] = pref
+                                flat_routers[(rel, t.id)] = pref
             if routers:
                 file_routers[rel] = routers
 
         # Pass 2: collect include_router(target, prefix=...) mounts across files
         # mounted_prefixes[(target_rel, target_router_var)] -> list[include_prefix]
         mounted_prefixes: dict[tuple[str, str], list[str]] = {}
+        nested_edges: dict[tuple[str, str], list[tuple[tuple[str, str], str]]] = {}
+        child_nodes: set[tuple[str, str]] = set()
         for fp in files.py_files:
             if "include_router" not in cache.read_text(fp):
                 continue
@@ -192,27 +180,7 @@ class FastAPIAdapter:
             tree = cache.parse_ast(fp)
             if not isinstance(tree, ast.Module):
                 continue
-            # Track imported symbols in this file: local_name -> (target_rel, remote_sym)
-            imports: dict[str, tuple[str, str]] = {}
-            mod_aliases: dict[str, str] = {}
-            for node in tree.body:
-                if isinstance(node, ast.ImportFrom) and node.module:
-                    target_rel = module_to_rel.get(node.module)
-                    if not target_rel:
-                        # Try suffix match (e.g. `from . import items` or `from routers import items`)
-                        for alias in node.names:
-                            cand_mod = f"{node.module}.{alias.name}" if node.module else alias.name
-                            trel = module_to_rel.get(cand_mod) or module_to_rel.get(alias.name)
-                            if trel:
-                                mod_aliases[alias.asname or alias.name] = trel
-                    else:
-                        for alias in node.names:
-                            imports[alias.asname or alias.name] = (target_rel, alias.name)
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        trel = module_to_rel.get(alias.name)
-                        if trel:
-                            mod_aliases[alias.asname or alias.name.split(".")[-1]] = trel
+            imports, mod_aliases = collect_py_imports(tree, rel, module_to_rel)
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "include_router":
@@ -220,16 +188,52 @@ class FastAPIAdapter:
                         continue
                     inc_pref = (_kw_str(node, "prefix") or "").rstrip("/")
                     arg = node.args[0]
+                    target: tuple[str, str] | None = None
                     if isinstance(arg, ast.Name):
                         if arg.id in imports:
-                            trel, rsym = imports[arg.id]
-                            mounted_prefixes.setdefault((trel, rsym), []).append(inc_pref)
+                            target = imports[arg.id]
                         elif arg.id in file_routers.get(rel, {}):
-                            mounted_prefixes.setdefault((rel, arg.id), []).append(inc_pref)
+                            target = (rel, arg.id)
                     elif isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name):
                         trel = mod_aliases.get(arg.value.id)
                         if trel:
-                            mounted_prefixes.setdefault((trel, arg.attr), []).append(inc_pref)
+                            target = (trel, arg.attr)
+                    if target is None:
+                        continue
+                    owner_name = node.func.value.id if isinstance(node.func.value, ast.Name) else ""
+                    if owner_name and (rel, owner_name) in flat_routers:
+                        nested_edges.setdefault((rel, owner_name), []).append((target, inc_pref))
+                        child_nodes.add(target)
+                    else:
+                        mounted_prefixes.setdefault(target, []).append(inc_pref)
+
+        # Propagate prefixes through nested include_router chains
+        if nested_edges:
+            queue: deque[tuple[tuple[str, str], str]] = deque()
+            seen_states: set[tuple[tuple[str, str], str]] = set()
+            for rkey, mps in mounted_prefixes.items():
+                if rkey in nested_edges:
+                    r_pref = flat_routers.get(rkey, "")
+                    for mp in mps:
+                        eff = join_url_prefix(mp, r_pref)
+                        if (rkey, eff) not in seen_states:
+                            seen_states.add((rkey, eff))
+                            queue.append((rkey, eff))
+            for rkey in nested_edges:
+                if rkey not in child_nodes and rkey not in mounted_prefixes:
+                    eff = flat_routers.get(rkey, "")
+                    if (rkey, eff) not in seen_states:
+                        seen_states.add((rkey, eff))
+                        queue.append((rkey, eff))
+            while queue:
+                parent, parent_eff = queue.popleft()
+                for child, edge_pref in nested_edges.get(parent, ()):
+                    child_mount = join_url_prefix(parent_eff, edge_pref)
+                    mounted_prefixes.setdefault(child, []).append(child_mount)
+                    next_eff = join_url_prefix(child_mount, flat_routers.get(child, ""))
+                    if (child, next_eff) not in seen_states:
+                        seen_states.add((child, next_eff))
+                        queue.append((child, next_eff))
 
         # Pass 3: extract routes from decorators and add_api_route
         for fp in files.py_files:
@@ -260,12 +264,12 @@ class FastAPIAdapter:
                             if owner in routers:
                                 r_pref = routers[owner]
                                 mounts = mounted_prefixes.get((rel, owner))
-                                prefixes = [_join_prefix(mp, r_pref) for mp in mounts] if mounts else [r_pref]
+                                prefixes = [join_url_prefix(mp, r_pref) for mp in mounts] if mounts else [r_pref]
                             else:
                                 prefixes = [""]
 
                             for pref in prefixes:
-                                full_path = _join_path(pref, raw_path) if pref and not raw_path.startswith(pref) else raw_path
+                                full_path = join_route_path(pref, raw_path)
                                 facts.routes.append(
                                     RouteDef(
                                         method=method,

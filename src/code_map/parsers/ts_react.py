@@ -18,6 +18,10 @@ _TS_CONST_FN_PAT = re.compile(
     r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)"
     r"(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s+)?(?:function\b|(?:<[^>]*>\s*)?\([^)]*\)\s*(?::\s*[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)"
 )
+_TS_CONST_HEAD_PAT = re.compile(
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)"
+    r"(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s+)?(?:<[^>]*>\s*)?\("
+)
 _TS_CLASS_PAT = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)\b")
 _TS_IFACE_PAT = re.compile(r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)\b")
 _TS_TYPE_PAT = re.compile(r"^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*=")
@@ -25,7 +29,81 @@ _TS_CONST_PAT = re.compile(r"^\s*(?:export\s+)?const\s+([A-Z][A-Z0-9_]{1,})\b(?:
 
 _ENV_DOT_PAT = re.compile(r"\bprocess\.env\.([A-Z][A-Z0-9_]*)\b")
 _ENV_BRACKET_PAT = re.compile(r"""\bprocess\.env\[["']([A-Z][A-Z0-9_]*)["']\]""")
-_ENV_DESTRUCT_PAT = re.compile(r"""\b(?:const|let|var)\s*\{([^}]+)\}\s*=\s*process\.env\b""")
+_ENV_MULTI_DESTRUCT_PAT = re.compile(r"\b(?:const|let|var)\s*\{([^}]+)\}\s*=\s*process\.env\b", re.S)
+
+
+def ts_def(line: str) -> str:
+    """Return the defined TypeScript/React symbol name on a single line, or ''."""
+    s = line.lstrip()
+    if not s or not (s[0].isalpha() or s[0] in "_$"):
+        return ""
+    for pat in (_TS_FN_PAT, _TS_CONST_FN_PAT, _TS_CLASS_PAT, _TS_IFACE_PAT, _TS_TYPE_PAT):
+        m = pat.match(line)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _paren_expr_end(lines: list[str], start_idx: int, col_after_arrow: int) -> int:
+    depth = 0
+    seen_open = False
+    for idx in range(start_idx, len(lines)):
+        segment = lines[idx][col_after_arrow:] if idx == start_idx else lines[idx]
+        for ch in segment:
+            if ch == "(":
+                depth += 1
+                seen_open = True
+            elif ch == ")":
+                depth -= 1
+                if seen_open and depth <= 0:
+                    return idx + 1
+    return start_idx + 1
+
+
+def match_multiline_ts_arrow(lines: list[str], start_idx: int) -> tuple[str, int] | None:
+    """Match a multi-line arrow function/component declaration starting at start_idx."""
+    m = _TS_CONST_HEAD_PAT.match(lines[start_idx])
+    if not m:
+        return None
+    depth = 0
+    end_param_idx = -1
+    close_col = -1
+    max_j = min(len(lines), start_idx + 15)
+    for j in range(start_idx, max_j):
+        seg = lines[j][m.end() - 1 :] if j == start_idx else lines[j]
+        offset = m.end() - 1 if j == start_idx else 0
+        for col, ch in enumerate(seg):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end_param_idx = j
+                    close_col = offset + col
+                    break
+        if end_param_idx >= 0:
+            break
+    if end_param_idx < 0:
+        return None
+    after = lines[end_param_idx][close_col + 1 :]
+    if "=>" in after:
+        arrow_idx = end_param_idx
+        arrow_pos = close_col + 1 + after.find("=>")
+    elif end_param_idx + 1 < len(lines) and "=>" in lines[end_param_idx + 1]:
+        # Guard against next-line code unrelated to return type
+        if lines[end_param_idx + 1].lstrip().startswith(("=>", ":")):
+            arrow_idx = end_param_idx + 1
+            arrow_pos = lines[arrow_idx].find("=>")
+        else:
+            return None
+    else:
+        return None
+    post_arrow = lines[arrow_idx][arrow_pos + 2 :].lstrip()
+    if post_arrow.startswith("("):
+        end_line = _paren_expr_end(lines, arrow_idx, arrow_pos + 2)
+    else:
+        end_line = js_block_end(lines, arrow_idx)
+    return m.group(1), end_line
 
 
 def _classify_ts_callable(name: str) -> str:
@@ -92,6 +170,13 @@ def outline_ts_react(lines: list[str], route_path: str = "") -> list[OutlineItem
             extra = f"{name} {route_path}" if route_path and name in _HTTP_VERBS else ""
             items.append(OutlineItem(kind, name, idx + 1, _ts_callable_end(lines, idx), extra=extra))
             continue
+        ml = match_multiline_ts_arrow(lines, idx)
+        if ml:
+            name, end_line = ml
+            kind = _classify_ts_callable(name)
+            extra = f"{name} {route_path}" if route_path and name in _HTTP_VERBS else ""
+            items.append(OutlineItem(kind, name, idx + 1, end_line, extra=extra))
+            continue
         m = _TS_CONST_PAT.match(line)
         if m:
             items.append(OutlineItem("const", m.group(1), idx + 1, idx + 1))
@@ -131,23 +216,22 @@ def extract_ts_facts(
             )
         if not has_env and not collect_defs:
             continue
+        if has_env:
+            for dm in _ENV_MULTI_DESTRUCT_PAT.finditer(src):
+                block_start = src.count("\n", 0, dm.start(1)) + 1
+                for offset, subline in enumerate(dm.group(1).splitlines()):
+                    for part in subline.split(","):
+                        ident = part.strip().split(":", 1)[0].split("=", 1)[0].strip()
+                        if ident.isupper() and any(c.isalpha() for c in ident):
+                            facts.env_reads.setdefault(ident, []).append(Location(rel, block_start + offset))
         for lineno, line in enumerate(lines, 1):
             if has_env and "process.env" in line:
                 keys: set[str] = set(_ENV_DOT_PAT.findall(line))
                 keys.update(_ENV_BRACKET_PAT.findall(line))
-                for block in _ENV_DESTRUCT_PAT.findall(line):
-                    for part in block.split(","):
-                        ident = part.strip().split(":", 1)[0].split("=", 1)[0].strip()
-                        if ident.isupper() and any(c.isalpha() for c in ident):
-                            keys.add(ident)
                 for k in sorted(keys):
                     facts.env_reads.setdefault(k, []).append(Location(rel, lineno))
             if collect_defs:
-                name = js_def(line)
-                if not name:
-                    m = _TS_FN_PAT.match(line) or _TS_CONST_FN_PAT.match(line)
-                    if m:
-                        name = m.group(1)
+                name = ts_def(line) or js_def(line)
                 if name:
                     facts.js_defs.setdefault(name, []).append(Location(rel, lineno))
     return facts

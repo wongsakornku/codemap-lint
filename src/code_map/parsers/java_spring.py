@@ -66,7 +66,7 @@ def extract_spring_mapping_specs(ann_text: str, default_method: str | None = Non
         kind = m.group(1).upper()
         args = (m.group(2) or "").strip()
         if kind == "REQUEST":
-            methods = _REQ_METHOD_RE.findall(args) or ([default_method] if default_method else ["GET"])
+            methods = _REQ_METHOD_RE.findall(args) or ([default_method] if default_method else ["ANY"])
         else:
             methods = [kind]
         paths = _QUOTED_STR_RE.findall(args) if args else [""]
@@ -76,6 +76,110 @@ def extract_spring_mapping_specs(ann_text: str, default_method: str | None = Non
             for verb in methods:
                 out.append((verb, path))
     return out
+
+
+def mask_jvm_comments_and_strings(line: str, in_block_comment: bool = False) -> tuple[str, str, bool]:
+    """Return length-preserving (code_line_no_comments, bracket_line_no_str_or_comments, in_block)."""
+    if not in_block_comment and "/*" not in line and "//" not in line and '"' not in line and "'" not in line:
+        return line, line, False
+    n = len(line)
+    code_chars: list[str] = []
+    bracket_chars: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < n:
+        ch = line[i]
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                code_chars.extend((" ", " "))
+                bracket_chars.extend((" ", " "))
+                in_block_comment = False
+                i += 2
+                continue
+            code_chars.append(" ")
+            bracket_chars.append(" ")
+            i += 1
+            continue
+        if in_dq or in_sq:
+            if ch == "\\" and i + 1 < n:
+                code_chars.extend((ch, line[i + 1]))
+                bracket_chars.extend((" ", " "))
+                i += 2
+                continue
+            code_chars.append(ch)
+            bracket_chars.append(" ")
+            if (in_dq and ch == '"') or (in_sq and ch == "'"):
+                in_dq = False
+                in_sq = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = line[i + 1]
+            if nxt == "*":
+                code_chars.extend((" ", " "))
+                bracket_chars.extend((" ", " "))
+                in_block_comment = True
+                i += 2
+                continue
+            if nxt == "/":
+                rest = n - i
+                code_chars.extend(" " * rest)
+                bracket_chars.extend(" " * rest)
+                break
+        if ch == '"':
+            in_dq = True
+            code_chars.append(ch)
+            bracket_chars.append(" ")
+        elif ch == "'":
+            in_sq = True
+            code_chars.append(ch)
+            bracket_chars.append(" ")
+        else:
+            code_chars.append(ch)
+            bracket_chars.append(ch)
+        i += 1
+    return "".join(code_chars), "".join(bracket_chars), in_block_comment
+
+
+def _peel_leading_annotations(code_line: str, bracket_line: str) -> tuple[list[str], str, str, int]:
+    """Peel leading `@Ann(...)` / `@Marker` annotations from code_line, returning any open paren depth."""
+    peeled: list[str] = []
+    pos = 0
+    n = len(code_line)
+    while pos < n:
+        while pos < n and code_line[pos].isspace():
+            pos += 1
+        if pos >= n or code_line[pos] != "@":
+            break
+        m = re.match(r"@(?:[a-z]+:)?([A-Za-z_][\w.]*)", code_line[pos:])
+        if not m or m.group(1) == "interface":
+            break
+        j = pos + m.end()
+        k = j
+        while k < n and code_line[k].isspace():
+            k += 1
+        if k < n and code_line[k] == "(":
+            depth = 0
+            idx = k
+            while idx < n:
+                ch = bracket_line[idx]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        peeled.append(code_line[pos : idx + 1].strip())
+                        pos = idx + 1
+                        break
+                idx += 1
+            else:
+                peeled.append(code_line[pos:].strip())
+                return peeled, "", "", depth
+        else:
+            peeled.append(code_line[pos:j].strip())
+            pos = j
+    return peeled, code_line[pos:], bracket_line[pos:], 0
 
 
 def parse_spring_properties(lines: list[str]) -> set[str]:
@@ -169,8 +273,8 @@ def _match_jvm_class(line: str) -> re.Match[str] | None:
     return _JAVA_CLASS_RE.match(line) or _KOTLIN_CLASS_RE.match(line)
 
 
-def iter_java_members(lines: list[str]):
-    """Yield (lineno, kind, name, cls_prefix, end_line, ann_entries) for Java types & methods.
+def iter_java_members(lines: list[str], *, include_end: bool = True):
+    """Yield (lineno, kind, name, cls_prefix, end_line, ann_entries) for Java/Kotlin types & methods.
 
     ``ann_entries`` is a list of ``(start_lineno, full_annotation_text)``.
     """
@@ -191,47 +295,56 @@ def iter_java_members(lines: list[str]):
 
     for idx, raw in enumerate(lines):
         lineno = idx + 1
-        line = raw
-        if in_block_comment:
-            if "*/" in line:
-                line = line.split("*/", 1)[1]
-                in_block_comment = False
-            else:
-                continue
-        if "/*" in line:
-            before, after = line.split("/*", 1)
-            if "*/" in after:
-                line = before + " " + after.split("*/", 1)[1]
-            else:
-                line = before
-                in_block_comment = True
-
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//"):
+        code_line, bracket_line, in_block_comment = mask_jvm_comments_and_strings(raw, in_block_comment)
+        stripped = code_line.strip()
+        if not stripped:
             continue
 
         while class_stack and brace_depth < class_stack[-1][0]:
             class_stack.pop()
 
-        cleaned = _JAVA_STR_COMMENT_RE.sub("", line)
-        delta = cleaned.count("{") - cleaned.count("}")
         if in_ann_parens > 0 and pending_anns:
             prev_ln, prev_txt = pending_anns[-1]
-            pending_anns[-1] = (prev_ln, prev_txt + " " + stripped)
-            in_ann_parens += cleaned.count("(") - cleaned.count(")")
-            _advance_braces(delta)
-            continue
+            in_ann_parens += bracket_line.count("(") - bracket_line.count(")")
+            if in_ann_parens <= 0:
+                close_pos = bracket_line.find(")")
+                # Accumulate full annotation line text before checking remaining inline decl
+                pending_anns[-1] = (prev_ln, prev_txt + " " + stripped)
+                in_ann_parens = 0
+                if close_pos < 0 or not code_line[close_pos + 1 :].strip():
+                    _advance_braces(bracket_line.count("{") - bracket_line.count("}"))
+                    continue
+                code_line = code_line[close_pos + 1 :]
+                bracket_line = bracket_line[close_pos + 1 :]
+                stripped = code_line.strip()
+            else:
+                pending_anns[-1] = (prev_ln, prev_txt + " " + stripped)
+                _advance_braces(bracket_line.count("{") - bracket_line.count("}"))
+                continue
 
-        if stripped.startswith("@") and not _match_jvm_class(line) and not _KOTLIN_FUN_RE.match(line) and not _JAVA_METHOD_RE.match(line):
-            pending_anns.append((lineno, stripped))
-            in_ann_parens = max(0, cleaned.count("(") - cleaned.count(")"))
-            _advance_braces(delta)
-            continue
+        if stripped.startswith("@"):
+            peeled, rem_code, rem_bracket, open_parens = _peel_leading_annotations(code_line, bracket_line)
+            for p_ann in peeled:
+                pending_anns.append((lineno, p_ann))
+            if open_parens > 0:
+                in_ann_parens = open_parens
+                _advance_braces(bracket_line.count("{") - bracket_line.count("}"))
+                continue
+            if not rem_code.strip():
+                _advance_braces(bracket_line.count("{") - bracket_line.count("}"))
+                continue
+            code_line = rem_code
+            bracket_line = rem_bracket
+            stripped = code_line.strip()
 
-        cm = _match_jvm_class(line)
+        delta = bracket_line.count("{") - bracket_line.count("}")
+        has_open_brace = "{" in bracket_line
+        has_semi = ";" in bracket_line
+
+        cm = _match_jvm_class(code_line)
         if cm:
             kind, name = cm.group(1), cm.group(2)
-            end = _java_block_end(lines, idx)
+            end = _java_block_end(lines, idx) if include_end else lineno
             ann_blob = " ".join(txt for _, txt in pending_anns)
             class_specs = extract_spring_mapping_specs(ann_blob)
             class_prefix = class_specs[0][1] if class_specs else ""
@@ -240,18 +353,18 @@ def iter_java_members(lines: list[str]):
             pending_class = None
             outer = brace_depth
             _advance_braces(delta)
-            if "{" in cleaned:
+            if has_open_brace:
                 class_stack.append((brace_depth, name, class_prefix))
-            elif ";" not in cleaned:
+            elif not has_semi:
                 pending_class = (outer, name, class_prefix)
             continue
 
-        kfm = _KOTLIN_FUN_RE.match(line)
+        kfm = _KOTLIN_FUN_RE.match(code_line)
         if kfm and (brace_depth == 0 or (class_stack and brace_depth == class_stack[-1][0])):
             if pending_class is not None and brace_depth == pending_class[0]:
                 pending_class = None
             mname = kfm.group(1)
-            end = _java_block_end(lines, idx)
+            end = _java_block_end(lines, idx) if include_end else lineno
             if class_stack and brace_depth == class_stack[-1][0]:
                 cls_name = class_stack[-1][1]
                 cls_prefix = class_stack[-1][2]
@@ -263,13 +376,13 @@ def iter_java_members(lines: list[str]):
             continue
 
         in_class_body = bool(class_stack and brace_depth == class_stack[-1][0])
-        if in_class_body and "=" not in line.split("(", 1)[0]:
-            mm = _JAVA_METHOD_RE.match(line)
+        if in_class_body and "=" not in code_line.split("(", 1)[0]:
+            mm = _JAVA_METHOD_RE.match(code_line)
             if mm and mm.group(1) not in _JAVA_CONTROL:
                 mname = mm.group(1)
                 cls_name = class_stack[-1][1]
                 cls_prefix = class_stack[-1][2]
-                end = _java_block_end(lines, idx)
+                end = _java_block_end(lines, idx) if include_end else lineno
                 yield (lineno, "method", f"{cls_name}.{mname}", cls_prefix, end, list(pending_anns))
                 pending_anns.clear()
                 _advance_braces(delta)
@@ -308,6 +421,7 @@ def find_java_symbols(
 ) -> dict[str, Any]:
     """Search Java/Kotlin files for class/method definitions, calls, and imports."""
     q = query.lower()
+    needle = query if case_sensitive else q
 
     def _match_name(cand: str) -> bool:
         if case_sensitive:
@@ -321,11 +435,13 @@ def find_java_symbols(
     for fp in files:
         rel = rel_path(fp, root)
         lines = cache.read_lines(fp)
-        for item in outline_java(lines):
-            short_name = item.name.rsplit(".", 1)[-1]
-            if _match_name(short_name) or _match_name(item.name):
-                defs.append({"name": item.name, "kind": item.kind, "file": rel, "line": item.start_line})
+        for lineno, kind, name, _cls_prefix, _end, _anns in iter_java_members(lines, include_end=False):
+            short_name = name.rsplit(".", 1)[-1]
+            if _match_name(short_name) or _match_name(name):
+                defs.append({"name": name, "kind": kind, "file": rel, "line": lineno})
         for lineno, line in enumerate(lines, 1):
+            if not (needle in line if case_sensitive else needle in line.lower()):
+                continue
             im = _JAVA_IMPORT_RE.match(line)
             if im:
                 imp = im.group(1)
@@ -344,12 +460,16 @@ def find_java_symbols(
     if call_pat is not None:
         for fp in files:
             rel = rel_path(fp, root)
-            for lineno, line in enumerate(cache.read_lines(fp), 1):
+            in_block = False
+            for lineno, raw_line in enumerate(cache.read_lines(fp), 1):
+                _code_line, bracket_line, in_block = mask_jvm_comments_and_strings(raw_line, in_block)
                 if (rel, lineno) in def_locs:
                     continue
-                if text_pat is not None and not text_pat.search(line):
+                if not (needle in bracket_line if case_sensitive else needle in bracket_line.lower()):
                     continue
-                for cname in {m.group(1) or m.group(2) for m in call_pat.finditer(line)}:
+                if text_pat is not None and not text_pat.search(bracket_line):
+                    continue
+                for cname in {m.group(1) or m.group(2) for m in call_pat.finditer(bracket_line)}:
                     if _match_name(cname):
                         calls.append({"name": cname, "file": rel, "line": lineno})
 

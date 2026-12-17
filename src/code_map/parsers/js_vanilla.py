@@ -263,11 +263,57 @@ def _infer_fetch_method(lines: list[str], idx: int, col: int = 0) -> str | None:
         return m.group(1).upper()
     if re.search(r"""\bmethod\s*:""", call_src):
         return None
-    if re.match(r"""fetch\s*\(""", chunk):
+    if re.match(r"""(?:[\w$]+\.)*fetch\s*\(""", chunk):
         return "GET"
     if "," not in call_src:
         return "GET"
     return None
+
+
+def strip_js_comments(line: str, in_block_comment: bool = False) -> tuple[str, bool]:
+    """Return (length-preserving code_line with comments replaced by spaces, in_block_comment)."""
+    if not in_block_comment and "/*" not in line and "//" not in line:
+        return line, False
+    n = len(line)
+    out: list[str] = []
+    in_str: str | None = None
+    i = 0
+    while i < n:
+        ch = line[i]
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                out.extend((" ", " "))
+                in_block_comment = False
+                i += 2
+                continue
+            out.append(" ")
+            i += 1
+            continue
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                out.extend((ch, line[i + 1]))
+                i += 2
+                continue
+            out.append(ch)
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = line[i + 1]
+            if nxt == "*":
+                out.extend((" ", " "))
+                in_block_comment = True
+                i += 2
+                continue
+            if nxt == "/":
+                out.append(" " * (n - i))
+                break
+        if ch in ("'", '"', "`"):
+            in_str = ch
+        out.append(ch)
+        i += 1
+    return "".join(out), in_block_comment
 
 
 def extract_api_calls_from_lines(
@@ -283,12 +329,19 @@ def extract_api_calls_from_lines(
     """Extract fetch/api calls and literal API URLs from a JS or HTML file."""
     call_pat, _ = _compile_api_pats(api_prefixes)
     out: list[ApiCall] = []
-    for lineno, line in enumerate(lines, 1):
+    in_block = False
+    for lineno, raw_line in enumerate(lines, 1):
+        line, in_block = strip_js_comments(raw_line, in_block)
         if not any(p in line for p in api_prefixes):
             continue
         call_matches = {m.start(): m for m in call_pat.finditer(line)}
         for path, start, via in api_refs_in_line(line, api_prefixes):
-            lit_start = start if via == "ref" else -1
+            if via == "call" and start in call_matches:
+                lit_start = call_matches[start].start(1) - 1
+            elif via == "ref":
+                lit_start = start
+            else:
+                lit_start = -1
             dyn = _concat_url(line, lit_start) if lit_start >= 0 else None
             method = _infer_fetch_method(lines, lineno - 1, start) if via == "call" else None
             vm = _VERB_PREFIX_PAT.search(line[:lit_start]) if lit_start >= 0 else None
@@ -332,7 +385,9 @@ def find_js_symbols(
     covered_locs: set[tuple[str, int]] | None = None,
     api_prefixes: tuple[str, ...] = ("/api/",),
 ) -> dict[str, Any]:
-    """Search JS/HTML files for function defs, calls, property reads, object keys, and string literals."""
+    """Search JS/TS/HTML files for function defs, calls, property reads, object keys, and string literals."""
+    from code_map.parsers.ts_react import match_multiline_ts_arrow, ts_def
+
     q = query.lower()
     needle = query if case_sensitive else q
     excl = exclude_keys or set()
@@ -347,29 +402,39 @@ def find_js_symbols(
     str_refs: list[dict[str, Any]] = []
     props: list[dict[str, Any]] = []
     obj_keys: list[dict[str, Any]] = []
+    seen_defs: set[tuple[str, str, int]] = set()
     seen_str: set[tuple[str, str, int]] = set()
     seen_prop: set[tuple[str, str, int]] = set()
 
     for fp in files:
         rel = rel_path(fp, root)
-        is_js = fp.endswith((".js", ".mjs"))
-        for lineno, line in enumerate(cache.read_lines(fp), 1):
-            if not (needle in line if case_sensitive else needle in line.lower()):
+        is_ts = fp.endswith((".ts", ".tsx", ".jsx", ".cts", ".mts"))
+        is_js_like = is_ts or fp.endswith((".js", ".mjs", ".cjs"))
+        lines = cache.read_lines(fp)
+        in_block = False
+        for lineno, raw_line in enumerate(lines, 1):
+            code_line, in_block = strip_js_comments(raw_line, in_block) if is_js_like else (raw_line, False)
+            if not (needle in raw_line if case_sensitive else needle in raw_line.lower()):
                 continue
-            if is_js:
-                for k in set(_JS_OBJ_KEY_PAT.findall(line)):
+            if is_js_like:
+                for k in set(_JS_OBJ_KEY_PAT.findall(code_line)):
                     if _match_name(k) and k not in excl:
                         obj_keys.append({"name": k, "file": rel, "line": lineno})
-            name = js_def(line)
-            if name and _match_name(name):
+            name = (ts_def(code_line) or js_def(code_line)) if is_ts else js_def(code_line)
+            if not name and is_ts and "=" in code_line and "(" in code_line:
+                ml = match_multiline_ts_arrow(lines, lineno - 1)
+                if ml:
+                    name = ml[0]
+            if name and _match_name(name) and (name, rel, lineno) not in seen_defs:
+                seen_defs.add((name, rel, lineno))
                 defs.append({"name": name, "file": rel, "line": lineno})
-            cleaned_js = _JS_LINE_STR_PAT.sub("", line)
+            cleaned_js = _JS_LINE_STR_PAT.sub("", code_line)
             for p in set(_JS_PROP_PAT.findall(cleaned_js)):
                 if _match_name(p) and p not in excl and (p, rel, lineno) not in seen_prop:
                     seen_prop.add((p, rel, lineno))
                     props.append({"name": p, "file": rel, "line": lineno})
-            if not any(pref in line for pref in api_prefixes):
-                cleaned_attr = _HTML_ATTR_STR_PAT.sub("", line)
+            if not any(pref in code_line for pref in api_prefixes):
+                cleaned_attr = _HTML_ATTR_STR_PAT.sub("", code_line)
                 for s in _JS_STR_REF_PAT.findall(cleaned_attr):
                     if _match_name(s) and s not in excl and (s, rel, lineno) not in seen_str:
                         seen_str.add((s, rel, lineno))
@@ -379,15 +444,22 @@ def find_js_symbols(
     calls: list[dict[str, Any]] = []
     if names:
         call_pat = re.compile(r"""(?<![\w$.])(""" + "|".join(re.escape(n) for n in sorted(names)) + r""")\s*\(""")
-        def_lines = {(d["file"], d["line"]) for d in defs}
+        def_names_by_loc: dict[tuple[str, int], set[str]] = defaultdict(set)
+        for d in defs:
+            def_names_by_loc[(d["file"], d["line"])].add(d["name"])
         for fp in files:
             rel = rel_path(fp, root)
-            for lineno, line in enumerate(cache.read_lines(fp), 1):
-                if not (needle in line if case_sensitive else needle in line.lower()):
+            is_js_like = fp.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".cts", ".mts"))
+            in_block = False
+            for lineno, raw_line in enumerate(cache.read_lines(fp), 1):
+                code_line, in_block = strip_js_comments(raw_line, in_block) if is_js_like else (raw_line, False)
+                if not (needle in code_line if case_sensitive else needle in code_line.lower()):
                     continue
-                if (rel, lineno) in def_lines or js_def(line):
-                    continue
-                for n in set(call_pat.findall(line)):
+                cleaned = _JS_LINE_STR_PAT.sub("", code_line)
+                def_here = def_names_by_loc.get((rel, lineno), set())
+                for n in set(call_pat.findall(cleaned)):
+                    if n in def_here:
+                        continue
                     calls.append({"name": n, "file": rel, "line": lineno})
 
     if covered_locs is not None:

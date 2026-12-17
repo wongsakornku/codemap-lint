@@ -1,6 +1,7 @@
 """Documentation drift checker (--check-docs) for AGENTS.md, CLAUDE.md, skills, and docs."""
 from __future__ import annotations
 
+from collections import defaultdict
 import glob
 import os
 from pathlib import Path
@@ -9,8 +10,8 @@ from typing import Any
 
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig
-from code_map.discovery import is_worktree_rel, rel_path
-from code_map.frameworks.common import normalize_api_path
+from code_map.discovery import GitIgnoreMatcher, _glob_to_regex, is_worktree_rel, rel_path
+from code_map.frameworks.common import match_route_methods, normalize_api_path
 
 _DOC_TICK_PAT = re.compile(r"`([^`\n]+)`")
 _DOC_PATH_EXT = (".py", ".js", ".mjs", ".ts", ".tsx", ".html", ".htm", ".css", ".md", ".sh", ".toml", ".txt", ".json", ".yml", ".yaml", ".properties")
@@ -28,7 +29,9 @@ def _doc_corpus(discovered: DiscoveredFiles, cache: FileCache, root: Path) -> tu
         + discovered.jsp_files
         + discovered.js_files
         + discovered.ts_files
+        + discovered.ts_test_files
         + discovered.java_files
+        + discovered.java_test_files
         + discovered.spring_config_files
         + discovered.css_files
         + [fp for fp in discovered.other_files if not fp.endswith(".md")]
@@ -120,7 +123,9 @@ def check_docs(
     """Check backticked names, paths, routes, and #dom_ids in docs against the live repo."""
     words, rel_paths, basenames = _doc_corpus(discovered, cache, root)
     repo_dirs: set[str] = {seg for rp in rel_paths for seg in rp.split("/")[:-1]}
-    route_norms = {r.norm for r in facts.routes}
+    route_methods: dict[str, set[str]] = defaultdict(set)
+    for r in facts.routes:
+        route_methods[r.norm].update(m.strip().upper() for m in r.method.split(",") if m.strip())
     dom_defined = set(facts.dom_defs.keys())
     ignore_tokens = set(config.docs.ignore_tokens)
 
@@ -128,13 +133,34 @@ def check_docs(
         re.compile("|".join(config.docs.history_patterns), re.I) if config.docs.history_patterns else None
     )
 
+    doc_rel_pairs = [(fp, rel_path(fp, root)) for fp in discovered.doc_files]
+    matcher: GitIgnoreMatcher | None = None
     targets: list[str] = []
     seen_fp: set[str] = set()
     for g in (doc_files if doc_files else list(config.docs.files)):
-        matched = [g] if os.path.isabs(g) else sorted(glob.glob(str(root / g), recursive=True))
+        norm_g = g.replace("\\", "/").lstrip("./")
+        if os.path.isabs(g):
+            matched = [g]
+        elif "*" not in norm_g and "?" not in norm_g and "[" not in norm_g:
+            cand = root / norm_g
+            matched = [str(cand)] if cand.is_file() else []
+        else:
+            pat = _glob_to_regex(norm_g)
+            matched = [fp for fp, r in doc_rel_pairs if pat.match(r)]
+            if not matched and doc_files:
+                matched = sorted(glob.glob(str(root / g), recursive=True))
+                if matcher is None:
+                    matcher = GitIgnoreMatcher(root, config.exclude)
+                filtered: list[str] = []
+                for fp in matched:
+                    rel_candidate = rel_path(fp, root)
+                    if not matcher.is_ignored(rel_candidate, is_dir=False):
+                        filtered.append(fp)
+                matched = filtered
         for fp in matched:
             abs_fp = os.path.abspath(fp)
-            if os.path.isfile(abs_fp) and abs_fp not in seen_fp and not is_worktree_rel(abs_fp):
+            rel_fp = rel_path(abs_fp, root)
+            if os.path.isfile(abs_fp) and abs_fp not in seen_fp and not is_worktree_rel(rel_fp):
                 seen_fp.add(abs_fp)
                 targets.append(abs_fp)
 
@@ -165,7 +191,7 @@ def check_docs(
                         else _doc_path_exists(val, root, rel_paths, basenames)
                         or _is_non_repo_slash_token(val, root, words, repo_dirs)
                         if kind == "path"
-                        else normalize_api_path(val) in route_norms
+                        else match_route_methods(normalize_api_path(val), route_methods) is not None
                         if kind == "route"
                         else val in dom_defined
                     )

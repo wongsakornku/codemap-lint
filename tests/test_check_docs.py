@@ -88,3 +88,21 @@ class CheckDocsTests(FakeRepoTestCase):
                 ("path", "missing_dir/"),
             },
         )
+
+    def test_wildcard_routes_ts_java_test_corpus_and_inside_worktree_root(self) -> None:
+        wt_root = self.root / ".worktrees" / "feature-x"
+        wt_root.mkdir(parents=True)
+        (wt_root / "app.py").write_text(
+            "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/api/users/{id}')\ndef get_user(id: int):\n    return {}\n",
+            encoding="utf-8",
+        )
+        (wt_root / "src").mkdir()
+        (wt_root / "src" / "helper.test.ts").write_text("export function tsTestSymbol() {}\n", encoding="utf-8")
+        (wt_root / "AGENTS.md").write_text(
+            "Example call `/api/users/123` uses `get_user` and `tsTestSymbol`.\n",
+            encoding="utf-8",
+        )
+
+        res = CodeMapEngine(wt_root).check_docs()
+        self.assertEqual(res["docs_checked"], ["AGENTS.md"])
+        self.assertEqual(res["missing"], [])

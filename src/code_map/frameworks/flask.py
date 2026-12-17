@@ -8,7 +8,13 @@ import re
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
-from code_map.frameworks.common import iter_func_defs, normalize_api_path
+from code_map.frameworks.common import (
+    build_module_map,
+    collect_py_imports,
+    iter_func_defs,
+    join_route_path,
+    normalize_api_path,
+)
 
 _FLASK_VERBS = frozenset({"get", "post", "put", "delete", "patch"})
 _FLASK_DEC_RE = re.compile(r"@\s*[\w.]+\.(?:route|get|post|put|delete|patch)\s*\(", re.I)
@@ -34,13 +40,6 @@ def _extract_methods(call: ast.Call, default: str = "GET") -> str:
             if ms:
                 return ",".join(ms)
     return default
-
-
-def _join_path(prefix: str, path: str) -> str:
-    if not prefix:
-        return path
-    p = path if path.startswith("/") else "/" + path
-    return prefix.rstrip("/") + p
 
 
 def _service_for(rel: str, config: ProjectConfig) -> str:
@@ -90,14 +89,7 @@ class FlaskAdapter:
             return facts
 
         file_bps: dict[str, dict[str, str]] = {}
-        module_to_rel: dict[str, str] = {}
-        for fp in files.py_files:
-            rel = rel_path(fp, root)
-            mod = rel[:-3].replace("/", ".")
-            if mod.endswith(".__init__"):
-                mod = mod[: -len(".__init__")]
-            module_to_rel[mod] = rel
-            module_to_rel[rel.rsplit("/", 1)[-1][:-3]] = rel
+        module_to_rel = build_module_map(files.py_files, root, rel_path)
 
         # Pass 1: Blueprint definitions
         for fp in files.py_files:
@@ -130,25 +122,7 @@ class FlaskAdapter:
             tree = cache.parse_ast(fp)
             if not isinstance(tree, ast.Module):
                 continue
-            imports: dict[str, tuple[str, str]] = {}
-            mod_aliases: dict[str, str] = {}
-            for node in tree.body:
-                if isinstance(node, ast.ImportFrom) and node.module:
-                    target_rel = module_to_rel.get(node.module)
-                    if not target_rel:
-                        for alias in node.names:
-                            cand = f"{node.module}.{alias.name}"
-                            trel = module_to_rel.get(cand) or module_to_rel.get(alias.name)
-                            if trel:
-                                mod_aliases[alias.asname or alias.name] = trel
-                    else:
-                        for alias in node.names:
-                            imports[alias.asname or alias.name] = (target_rel, alias.name)
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        trel = module_to_rel.get(alias.name)
-                        if trel:
-                            mod_aliases[alias.asname or alias.name.split(".")[-1]] = trel
+            imports, mod_aliases = collect_py_imports(tree, rel, module_to_rel)
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "register_blueprint":
@@ -203,7 +177,7 @@ class FlaskAdapter:
                         prefixes = [""]
 
                     for pref in prefixes:
-                        full_path = _join_path(pref, raw_path) if pref and not raw_path.startswith(pref) else raw_path
+                        full_path = join_route_path(pref, raw_path)
                         facts.routes.append(
                             RouteDef(
                                 method=method,

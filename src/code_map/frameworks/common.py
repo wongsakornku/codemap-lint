@@ -82,3 +82,76 @@ def iter_func_defs(stmts: list[ast.stmt]) -> Iterator[ast.FunctionDef | ast.Asyn
                 for h in handlers:
                     if h.body:
                         stack.append(h.body)
+
+
+def join_url_prefix(p1: str, p2: str) -> str:
+    """Join two router/mount URL prefixes cleanly."""
+    a = p1.rstrip("/")
+    b = p2.rstrip("/")
+    if a and b:
+        if not b.startswith("/"):
+            b = "/" + b
+        return a + b
+    return a or b
+
+
+def join_route_path(prefix: str, path: str) -> str:
+    """Join a resolved router prefix with an endpoint path without prefix collisions."""
+    if not prefix:
+        return path
+    if path == prefix or path.startswith(prefix + "/"):
+        return path
+    p = path if path.startswith("/") else "/" + path
+    return prefix.rstrip("/") + p
+
+
+def build_module_map(py_files: list[str], root: Any, rel_fn: Any) -> dict[str, str]:
+    """Build dotted-module and stem lookup map -> relative POSIX path."""
+    module_to_rel: dict[str, str] = {}
+    for fp in py_files:
+        rel = rel_fn(fp, root)
+        mod = rel[:-3].replace("/", ".")
+        if mod.endswith(".__init__"):
+            mod = mod[: -len(".__init__")]
+        module_to_rel[mod] = rel
+        module_to_rel.setdefault(rel.rsplit("/", 1)[-1][:-3], rel)
+    return module_to_rel
+
+
+def collect_py_imports(
+    tree: ast.Module,
+    cur_rel: str,
+    module_to_rel: dict[str, str],
+) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+    """Resolve `from ... import ...` (including relative imports) and `import ...` for one file."""
+    imports: dict[str, tuple[str, str]] = {}
+    mod_aliases: dict[str, str] = {}
+    pkg_parts = cur_rel[:-3].split("/")[:-1]
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            mod_name = node.module or ""
+            if node.level > 0:
+                up = node.level - 1
+                if up > len(pkg_parts):
+                    continue
+                base = pkg_parts[:-up] if up > 0 else pkg_parts
+                mod_name = ".".join([*base, *([mod_name] if mod_name else [])])
+            target_rel = module_to_rel.get(mod_name) if mod_name else None
+            for alias in node.names:
+                local = alias.asname or alias.name
+                cand = f"{mod_name}.{alias.name}" if mod_name else alias.name
+                sub_rel = module_to_rel.get(cand)
+                if sub_rel and sub_rel != target_rel:
+                    mod_aliases[local] = sub_rel
+                elif target_rel:
+                    imports[local] = (target_rel, alias.name)
+                else:
+                    fallback_rel = module_to_rel.get(alias.name)
+                    if fallback_rel:
+                        mod_aliases[local] = fallback_rel
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                trel = module_to_rel.get(alias.name)
+                if trel:
+                    mod_aliases[alias.asname or alias.name.split(".")[-1]] = trel
+    return imports, mod_aliases

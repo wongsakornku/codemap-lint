@@ -384,3 +384,69 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
             [c["file"] for c in handler_find["java"]["calls"]],
             ["src/main/java/com/example/OrderRouter.java"],
         )
+
+    def test_spring_inline_annotation_requestmapping_any_string_comment_and_services(self) -> None:
+        self.write(
+            ".codemap.toml",
+            """
+            [[services]]
+            name = "core"
+            route_files = ["src/main/java/com/example/AnyController.java"]
+            web_files = ["static/core.js"]
+
+            [[services]]
+            name = "billing"
+            route_files = ["src/main/java/com/example/BillingController.java"]
+            web_files = ["static/billing.js"]
+            """,
+        )
+        self.write(
+            "src/main/java/com/example/AnyController.java",
+            """
+            package com.example;
+            import org.springframework.web.bind.annotation.*;
+
+            @RestController
+            public class AnyController {
+                private static final String GLOB = "/*";
+
+                @RequestMapping("/api/any")
+                public String handleAny() { return GLOB; }
+
+                @GetMapping("/api/inline") public String handleInline() { return "ok"; }
+            }
+            """,
+        )
+        self.write(
+            "src/main/java/com/example/BillingController.java",
+            """
+            package com.example;
+            import org.springframework.web.bind.annotation.*;
+
+            @RestController
+            public class BillingController {
+                @PostMapping("/api/billing/charge")
+                public String charge() { return "ok"; }
+            }
+            """,
+        )
+        self.write(
+            "static/core.js",
+            """
+            fetch('/api/any', { method: 'POST' });
+            fetch('/api/inline');
+            fetch('/api/billing/charge', { method: 'POST' });
+            """,
+        )
+        self.write("static/billing.js", "fetch('/api/billing/charge', { method: 'POST' });\n")
+
+        engine = CodeMapEngine(self.root)
+        out = engine.outline("src/main/java/com/example/AnyController.java")
+        by_name = {it["name"]: it for it in out["items"]}
+        self.assertEqual(by_name["AnyController.handleInline"]["route"], "GET /api/inline")
+
+        chk = engine.check()
+        self.assertEqual(chk["unmapped_fetches"], [])
+        self.assertEqual(chk["method_mismatches"], [])
+        self.assertEqual(len(chk["cross_port_fetches"]), 1)
+        self.assertEqual(chk["cross_port_fetches"][0]["target_server"], "billing")

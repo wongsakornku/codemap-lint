@@ -17,6 +17,23 @@ def _web_service(file_rel: str, config: ProjectConfig) -> str:
     return ""
 
 
+def _match_route_services(norm: str, route_services: dict[str, set[str]]) -> set[str]:
+    """Return serving service names for a normalized fetch path, supporting `{}` wildcards."""
+    if norm in route_services:
+        return route_services[norm]
+    if "{}" not in norm and not any("{}" in k for k in route_services):
+        return set()
+    segs = norm.split("/")
+    found: set[str] = set()
+    for rn, svcs in route_services.items():
+        if "{}" not in norm and "{}" not in rn:
+            continue
+        rs = rn.split("/")
+        if len(rs) == len(segs) and all(a == b or a == "{}" or b == "{}" for a, b in zip(segs, rs, strict=True)):
+            found.update(svcs)
+    return found
+
+
 def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
     """Run route/fetch, cross-service, event handler, DOM ID, and unused window checks."""
     route_methods: dict[str, set[str]] = defaultdict(set)
@@ -40,12 +57,12 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
             if f.norm not in base_unmapped and f.raw not in base_unmapped:
                 unmapped_fetches.append(f.to_dict())
             continue
-        if f.method and f.method not in allowed:
+        if f.method and "ANY" not in allowed and f.method not in allowed:
             sig = f"{f.method} {f.norm}"
             if sig not in base_method and f.norm not in base_method:
                 method_mismatches.append({**f.to_dict(), "allowed": sorted(allowed)})
         if config.services and f.is_relative:
-            svcs = route_services.get(f.norm, set())
+            svcs = _match_route_services(f.norm, route_services)
             if len(svcs) == 1:
                 target_svc = next(iter(svcs))
                 caller_svc = _web_service(f.file, config)

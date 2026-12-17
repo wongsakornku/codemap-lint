@@ -232,3 +232,35 @@ class FindTests(FakeRepoTestCase):
         self.assertEqual(many[1]["env"], {})
         java_rendered = format_find(many[2])
         self.assertIn("run_many(): Foo.java:3", java_rendered)
+
+    def test_typescript_find_symbols_obj_keys_and_single_line_arrow_calls(self) -> None:
+        self.write(
+            "src/types.ts",
+            """
+            export interface WidgetState {
+              widgetPayload: string;
+            }
+            export type WidgetConfig = {
+              widgetPayload: number;
+            };
+            export function formatWidget(x: string) {
+              return x;
+            }
+            export const runWidget = (s: string) => formatWidget(s);
+            // formatWidget("commented out")
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+
+        iface_res = engine.find("WidgetState", exact=True)
+        self.assertEqual([d["name"] for d in iface_res["js"]["definitions"]], ["WidgetState"])
+
+        type_res = engine.find("WidgetConfig", exact=True)
+        self.assertEqual([d["name"] for d in type_res["js"]["definitions"]], ["WidgetConfig"])
+
+        key_res = engine.find("widgetPayload", exact=True)
+        self.assertEqual([k["line"] for k in key_res["js"]["obj_keys"]], [2, 5])
+
+        fn_res = engine.find("formatWidget", exact=True)
+        self.assertEqual([d["name"] for d in fn_res["js"]["definitions"]], ["formatWidget"])
+        self.assertEqual([(c["file"], c["line"]) for c in fn_res["js"]["calls"]], [("src/types.ts", 10)])
