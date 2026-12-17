@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from code_map.parsers.go_lang import GoSource
+    from code_map.parsers.js_source import JSSource
 
 
 class FileCache:
@@ -16,6 +17,7 @@ class FileCache:
         self._lines: dict[str, list[str]] = {}
         self._ast: dict[str, Optional[ast.AST]] = {}
         self._go: dict[str, GoSource] = {}
+        self._js: dict[str, JSSource] = {}
         self._js_spans: dict[str, list[tuple[int, int, str]]] = {}
 
     def clear(self) -> None:
@@ -24,6 +26,7 @@ class FileCache:
         self._ast.clear()
         self._js_spans.clear()
         self._go.clear()
+        self._js.clear()
 
     def read_text(self, fp: str) -> str:
         if fp not in self._text:
@@ -60,3 +63,10 @@ class FileCache:
         if fp not in self._go:
             self._go[fp] = GoSource(self.read_text(fp))
         return self._go[fp]
+
+    def read_js(self, fp: str) -> JSSource:
+        from code_map.parsers.js_source import JSSource
+
+        if fp not in self._js:
+            self._js[fp] = JSSource(self.read_text(fp))
+        return self._js[fp]

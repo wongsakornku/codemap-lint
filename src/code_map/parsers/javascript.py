@@ -630,6 +630,15 @@ def _module_literals(js: JSSource) -> LiteralPositions:
     return out
 
 
+def has_js_api_signal(src: str, api_prefixes: tuple[str, ...]) -> bool:
+    """Cheap file-level check for any API prefix, Axios usage, or class fetch wrapper."""
+    return (
+        any(p in src for p in api_prefixes)
+        or "axios" in src
+        or ("class " in src and "fetch" in src and "${this." in src)
+    )
+
+
 def extract_api_calls_from_lines(
     lines: list[str],
     rel: str,
@@ -647,12 +656,16 @@ def extract_api_calls_from_lines(
     client_literals: LiteralPositions = {}
     module_literals: LiteralPositions = {}
     if is_js_file:
-        src = "\n".join(lines) if rel.endswith(".vue") else cache.read_text(fp)
+        is_vue = rel.endswith(".vue")
+        src = "\n".join(lines) if is_vue else cache.read_text(fp)
+        has_prefix = any(p in src for p in api_prefixes)
         has_axios = "axios" in src
         has_wrappers = "class " in src and "fetch" in src and "${this." in src
-        has_modules = "./" in src and any(word in src for word in ("import", "export", "require"))
+        has_modules = has_prefix and "./" in src and any(word in src for word in ("import", "export", "require"))
+        if not has_prefix and not has_axios and not has_wrappers:
+            return out
         if has_axios or has_modules or has_wrappers:
-            js = JSSource(src)
+            js = JSSource(src) if is_vue else cache.read_js(fp)
             if has_modules:
                 module_literals = _module_literals(js)
             calls = []
@@ -680,6 +693,8 @@ def extract_api_calls_from_lines(
                     host=_api_host(raw),
                     origin_dynamic=raw.startswith("${"),
                 ))
+        if not has_prefix:
+            return out
     in_block = False
     for lineno, raw_line in enumerate(lines, 1):
         line, in_block = strip_js_comments(raw_line, in_block)
@@ -903,13 +918,14 @@ def extract_js_facts(
 
     for fp in js_files:
         rel = rel_path(fp, root)
+        src = cache.read_text(fp)
         lines = cache.read_lines(fp)
         if fp in env_files:
             for key, locs in extract_js_env_reads(
-                cache.read_text(fp), rel, include_hono_c_env=hono_files is not None and rel in hono_files,
+                src, rel, include_hono_c_env=hono_files is not None and rel in hono_files,
             ).items():
                 facts.env_reads.setdefault(key, []).extend(locs)
-        if need_find_or_check:
+        if need_find_or_check and has_js_api_signal(src, config.api_prefixes):
             facts.api_calls.extend(
                 extract_api_calls_from_lines(
                     lines,

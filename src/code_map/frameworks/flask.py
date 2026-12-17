@@ -55,12 +55,12 @@ def flask_route_label(node: ast.AST) -> str:
     for dec in getattr(node, "decorator_list", ()):
         if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute):
             attr = dec.func.attr.lower()
-            if attr == "route" and dec.args:
-                p = _const_str(dec.args[0])
+            if attr == "route":
+                p = _const_str(dec.args[0]) if dec.args else _kw_str(dec, "rule")
                 if p is not None:
                     return f"{_extract_methods(dec)} {p}"
-            if attr in _FLASK_VERBS and dec.args:
-                p = _const_str(dec.args[0])
+            if attr in _FLASK_VERBS:
+                p = _const_str(dec.args[0]) if dec.args else _kw_str(dec, "rule")
                 if p is not None:
                     return f"{attr.upper()} {p}"
     return ""

@@ -16,8 +16,26 @@ from code_map.frameworks.common import join_url_prefix, normalize_api_path, rout
 from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier
 
 _PACKAGES = ("express", "fastify", "hono")
+_QUOTED_PACKAGES = tuple(f"{q}{p}{q}" for p in _PACKAGES for q in ("'", '"', "`"))
 _EXTENSIONS = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
 _METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "all"}
+
+
+def _maybe_imports_framework(src: str) -> bool:
+    return ("import" in src or "require" in src) and any(q in src for q in _QUOTED_PACKAGES)
+
+
+def _has_framework_import(js: JSSource) -> bool:
+    if any(binding.module in _PACKAGES for binding in js.bindings()):
+        return True
+    for i, token in enumerate(js.tokens):
+        if token.text == "import" and (module := js.literal((i + 1, i + 2))) and module.literal() in _PACKAGES:
+            return True
+        if token.text == "require" and js.text(i + 1) == "(":
+            args = js.parts(i + 1)
+            if args and (package := js.literal(args[0])) and package.literal() in _PACKAGES:
+                return True
+    return False
 
 Owner = tuple[str, str]
 
@@ -393,18 +411,8 @@ class NodeWebAdapter:
             if Path(fp).name == "package.json" and _manifest_detected(cache.read_text(fp)):
                 return True
         for fp in files.js_non_vendor_files + files.ts_files:
-            src = cache.read_text(fp)
-            if any(package in src for package in _PACKAGES):
-                js = JSSource(src)
-                if any(binding.module in _PACKAGES for binding in js.bindings()):
-                    return True
-                for i, token in enumerate(js.tokens):
-                    if token.text == "import" and (module := js.literal((i + 1, i + 2))) and module.literal() in _PACKAGES:
-                        return True
-                    if token.text == "require" and js.text(i + 1) == "(":
-                        args = js.parts(i + 1)
-                        if args and (package := js.literal(args[0])) and package.literal() in _PACKAGES:
-                            return True
+            if _maybe_imports_framework(cache.read_text(fp)) and _has_framework_import(cache.read_js(fp)):
+                return True
         return False
 
     def extract_facts(
@@ -418,21 +426,27 @@ class NodeWebAdapter:
         hono_files: set[str] | None = None,
     ) -> LayerFacts:
         facts = LayerFacts()
-        sources = {rel_path(fp, root): cache.read_text(fp) for fp in files.js_non_vendor_files + files.ts_files}
+        file_paths = {rel_path(fp, root): fp for fp in files.js_non_vendor_files + files.ts_files}
+        if not file_paths:
+            return facts
         entries = set()
         package_dirs = set()
         for fp in files.all_files:
             if Path(fp).name == "package.json":
                 manifest = rel_path(fp, root)
                 package_dirs.add(posixpath.dirname(manifest))
-                entries.update(_fastify_entries(manifest, cache.read_text(fp), sources))
+                entries.update(_fastify_entries(manifest, cache.read_text(fp), file_paths))
         # Relative imports may lead to plugin modules which have no framework import of their own.
-        if not entries and not any(any(package in src for package in _PACKAGES) for src in sources.values()):
+        if not entries and not any(
+            _has_framework_import(cache.read_js(fp))
+            for fp in file_paths.values()
+            if _maybe_imports_framework(cache.read_text(fp))
+        ):
             return facts
         modules = {
-            rel: NodeModule(rel, JSSource(src), sources)
-            for rel, src in sources.items()
-            if any(hint in src for hint in ("import", "require", "export", "register"))
+            rel: NodeModule(rel, cache.read_js(fp), file_paths)
+            for rel, fp in file_paths.items()
+            if any(hint in cache.read_text(fp) for hint in ("import", "require", "export", "register"))
         }
         if not entries and not any(module.receivers for module in modules.values()):
             return facts

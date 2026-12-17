@@ -194,7 +194,7 @@ class ViteAdapter:
             has_proxy = "proxy" in src
             if not has_hooks and not has_proxy:
                 continue
-            js = JSSource(src)
+            js = cache.read_js(fp)
             if has_hooks and any(binding.module == "vite" for binding in js.bindings()):
                 targets.update(_mounted_helpers(NodeModule(rel, js, sources)))
             if has_proxy:
@@ -206,7 +206,7 @@ class ViteAdapter:
                         file_lits.setdefault(tok.line, set()).add(tok.column)
         for rel, exported in sorted(targets):
             if rel not in modules:
-                modules[rel] = NodeModule(rel, JSSource(cache.read_text(sources[rel])), sources)
+                modules[rel] = NodeModule(rel, cache.read_js(sources[rel]), sources)
             for token, method in _helper_routes(modules[rel], exported):
                 path = token.literal() or ""
                 facts.routes.append(RouteDef(

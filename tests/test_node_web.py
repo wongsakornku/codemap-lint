@@ -1,8 +1,11 @@
 """Synthetic Node.js route, client, and environment wiring integration tests."""
 from __future__ import annotations
 
+from unittest.mock import patch
+
 from code_map.core.engine import CodeMapEngine
 from code_map.frameworks.node_web import NodeWebAdapter
+from code_map.parsers import js_source as js_source_mod
 from tests.helpers import FakeRepoTestCase
 
 
@@ -620,3 +623,65 @@ class NodeWebIntegrationTests(FakeRepoTestCase):
             [(c["method"], c["norm"]) for c in check["method_mismatches"]],
             [("POST", "/api/status")],
         )
+
+    def test_js_source_is_cached_across_node_adapter_and_api_extractor(self) -> None:
+        self.write(
+            "server.js",
+            """
+            const express = require('express');
+            const axios = require('axios');
+            const app = express();
+            app.get('/api/health', handler);
+            axios.get('/api/health');
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        real_js_source = js_source_mod.JSSource
+        init_sources: list[str] = []
+
+        def _counting_js_source(src: str) -> js_source_mod.JSSource:
+            init_sources.append(src)
+            return real_js_source(src)
+
+        with patch.object(js_source_mod, "JSSource", side_effect=_counting_js_source):
+            check = engine.check()
+
+        self.assertEqual(check["unmapped_fetches"], [])
+        self.assertEqual(check["method_mismatches"], [])
+        self.assertEqual(len(init_sources), 1)
+        fp = str(self.root / "server.js")
+        self.assertIs(engine.cache.read_js(fp), engine.cache.read_js(fp))
+
+    def test_unrelated_js_ts_files_with_expression_substring_skip_tokenization(self) -> None:
+        self.write(
+            "src/helper.ts",
+            """
+            // regular expression utilities
+            export const cronExpression = '* * * * *';
+            export function formatLabel(name: string): string {
+                return name.trim();
+            }
+            """,
+        )
+        self.write(
+            "src/main.js",
+            """
+            import { formatLabel } from './helper';
+            // expression parser helper without web routes or API prefixes
+            export const label = formatLabel('status');
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        real_js_source = js_source_mod.JSSource
+        init_count = 0
+
+        def _counting_js_source(src: str) -> js_source_mod.JSSource:
+            nonlocal init_count
+            init_count += 1
+            return real_js_source(src)
+
+        with patch.object(js_source_mod, "JSSource", side_effect=_counting_js_source):
+            check = engine.check()
+
+        self.assertEqual(init_count, 0)
+        self.assertEqual(check["unmapped_fetches"], [])

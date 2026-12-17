@@ -7,7 +7,7 @@
 
 **Zero-Dependency Cross-Layer Code Map & Wiring Linter for AI Coding Agents**
 
-Pure Python 3.11+ standard library (uses built-in `tomllib` — no `tomli` or third-party packages). Zero database, zero cache — runs live in ~70–160 ms directly on your repository across **Python (FastAPI / Flask)**, **Node.js (Express / Fastify / Hono)**, **Next.js (TS/React)**, **Go (Gin / Echo / Chi / Fiber / net/http)**, **Java / Kotlin (Spring Boot)**, and **HTML templates with HTMX**.
+Pure Python 3.11+ standard library (uses built-in `tomllib` — no `tomli` or third-party packages). Zero database, zero cache — runs live in ~70–160 ms directly on your repository across **Python (FastAPI / Flask)**, **Node.js (Express / Fastify / Hono / Vite)**, **Next.js (TS/React)**, **Vue**, **Go (Gin / Echo / Chi / Fiber / net/http)**, **Java / Kotlin (Spring Boot & WebFlux)**, and **HTML templates with HTMX**.
 
 ---
 
@@ -17,8 +17,9 @@ Traditional Repo Maps and Knowledge Graphs (Aider Repo Map, Tree-sitter call gra
 
 | Capability | Repo Map / Tree-sitter / Graph | `codemap` |
 |---|---|---|
-| **Cross-layer string bridges** (`fetch('/api/orders/' + id)` ↔ `@router.post("/{id}")`) | Misses string-literal URLs & template concatenations | First-class route ↔ fetch & HTTP method verification |
-| **HTML ↔ JS wiring** (`onclick="save()"` ↔ `window.save`, `getElementById('x')` ↔ `id="x"`) | Separate parsers, unlinked | Flags broken handlers & missing DOM IDs |
+| **Cross-layer string bridges** (`fetch` / Axios / HTMX / Thymeleaf ↔ FastAPI, Flask, Express/Fastify/Hono, Next.js App Router, Go, Spring Boot & WebFlux) | Misses string-literal URLs & template concatenations | First-class polyglot route ↔ request & HTTP method verification |
+| **Templates, DOM & Proxy wiring** (HTML / Vue / HTMX `onclick`, `#id`, `hx-target` + Vite `server.proxy`) | Separate parsers, unlinked | Flags broken handlers & missing DOM IDs; safely downgrades frontend-only proxied calls without masking local backend routes |
+| **Env & Config contracts** (`process.env` / `os.Getenv` / `@Value` ↔ `.env.example`, `application.properties` / `application.yml`) | Text search only | Flags undeclared env reads, unused examples, and missing config keys in the same live scan |
 | **Cache / DB / Index warm-up** | Requires cache or graph rebuilds that go stale mid-edit | **Zero cache** — always reflects live files on disk |
 | **Dependencies** | Tree-sitter grammars, embeddings, or Node/JVM runtimes | **Pure Python 3.11+ stdlib** (`uvx` / `pip` in <1s) |
 | **Wiring & Docs Linter** | Navigation only | `--check` & `--check-docs` fail CI on broken links or stale agent docs |
@@ -55,7 +56,7 @@ uvx --from git+https://github.com/wongsakornku/codemap-lint codemap --check
 
 ### 1. `--outline <file>` — Save tokens before reading large files
 
-Returns symbols and exact line ranges for Python (FastAPI/Flask route badges + constants), Next.js TS/React (`component`, `hook`, `fn`, `interface`, `type`, `route.ts` verb badges), Java/Kotlin/Spring Boot (`class`, `interface`, `object`, `method`, `fn`, `@RestController`, `@RequestMapping`/`@GetMapping` badges), Go (types, structs, interfaces, functions, and receiver methods), HTML and templates (script blocks, template references, and landmark IDs), and JavaScript.
+Returns symbols and exact line ranges for Python (FastAPI/Flask route badges + constants), Next.js TS/React (`component`, `hook`, `fn`, `interface`, `type`, `route.ts` verb badges), Vue (`.vue` `<script>` blocks), Java/Kotlin/Spring Boot (`class`, `interface`, `object`, `method`, `fn`, `@RestController`, `@RequestMapping`/`@GetMapping` badges), Go (types, structs, interfaces, functions, and receiver methods), HTML and templates (script blocks, template references, and landmark IDs), and JavaScript.
 
 ```bash
 codemap --outline app/routes.py
@@ -106,6 +107,8 @@ Catches broken cross-layer contracts before they ship (exits `1` on errors):
 - **Missing event handlers:** `onclick` / `onchange` / `oninput` / `onsubmit` calling undefined JS functions
 - **Missing DOM IDs.** Checks JS ID lookups and HTMX `hx-target` values that use a single ID selector.
 - **Env and config contracts.** Checks `.env.example` against environment reads in Python, JS/TS (including Hono bindings), Go, and Java/Kotlin. Spring configuration references are checked against `application.properties` or `application.yml`.
+- **Vite proxy awareness (`proxied_fetches`).** Frontend-only Vite repos using `server.proxy` or `preview.proxy` downgrade matching relative fetches to info findings, while fullstack repos with local backend routes under that prefix still enforce `unmapped_fetches` and `method_mismatches`.
+- **Multi-repo root hint (`nested_git_repos`).** Warns when run on a parent directory containing multiple git repositories without `.git`, `.codemap.toml`, or `pyproject.toml`, advising `--root <repo>`.
 - **Opt-in contracts (`.codemap.toml`):** multi-service cross-port checks, static AST settings validation + Levenshtein-1 typo detection, and canonical helper duplicate checks
 
 ```bash
@@ -163,7 +166,7 @@ See [docs/agent-templates.md](docs/agent-templates.md) for the full template.
 
 ## Zero Config by Default (Optional `.codemap.toml`)
 
-`codemap` auto-discovers your repository layout from the project root while respecting `.gitignore` (plus `.venv`, `node_modules`, `__pycache__`, `dist`, `build`, vendored Go files, AI/Git worktree directories like `.worktrees` and `.<tool>/worktrees`, and generated minified/HTML bundles).
+`codemap` auto-discovers your repository layout from the project root while respecting `.gitignore` (plus `.venv`, `node_modules`, `__pycache__`, `dist`, `build`, standard ecosystem caches like `.cache`/`.vite`/`.output`/`.astro`, vendored Go files, AI/Git worktree directories like `.worktrees` and `.<tool>/worktrees`, and generated minified/HTML bundles).
 
 Need multi-service boundaries, static settings key validation, or CI baselines? Add `.codemap.toml` or `[tool.codemap]` in `pyproject.toml`. See [docs/configuration.md](docs/configuration.md).
 
@@ -181,7 +184,7 @@ Need multi-service boundaries, static settings key validation, or CI baselines? 
 
 - **Python + Web:** FastAPI (`@app` / `APIRouter` / `include_router` / `add_api_route`), Flask (`Blueprint`), HTML/Jinja2, Vanilla JS, `.env.example`, `*.sh`
 - **Next.js (TS/React):** App Router `app/api/**/route.{ts,tsx,js}` ↔ `fetch('/api/...')`, `--outline` for `.tsx`/`.ts` (`component`, `hook`, `fn`, `interface`, `type`), `process.env.*` ↔ `.env.example`
-- **Node.js.** Express routers, Fastify plugins, and Hono sub-apps with static mount prefixes. CodeMap traces Vite Connect middleware registered by dev and preview hooks when the mount, path guard, and HTTP methods are visible in source. Client extraction includes generic Axios calls and same-class fetch wrappers with a literal base path.
+- **Node.js.** Express routers, Fastify plugins, and Hono sub-apps with static mount prefixes. CodeMap traces Vite Connect middleware registered by dev and preview hooks when the mount, path guard, and HTTP methods are visible in source, and recognizes Vite `server.proxy` / `preview.proxy` prefixes for safe info-downgrade on frontend-only repos. Client extraction includes generic Axios calls and same-class fetch wrappers with a literal base path.
 - **Go.** Gin and Echo route groups, Chi scoped routes and mounts to routers in the same package, Fiber route groups, and Go 1.22 method patterns in net/http. Outline and find cover Go symbols, test files, and environment reads.
 - **Vue.** Outline and find JavaScript or TypeScript symbols in inline script blocks. Wiring checks include API calls and DOM IDs.
 - **HTMX.** Checks root-relative request URLs in HTML and Go templates. In templ components it follows static format strings passed to fmt.Sprintf and reports the component in the outline.

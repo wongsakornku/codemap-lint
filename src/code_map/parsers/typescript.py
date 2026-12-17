@@ -11,6 +11,7 @@ from code_map.parsers.javascript import (
     _JS_LINE_STR_PAT,
     extract_api_calls_from_lines,
     extract_js_env_reads,
+    has_js_api_signal,
     js_block_end,
     js_def,
     strip_js_comments,
@@ -236,7 +237,7 @@ def extract_ts_facts(
     for fp in ts_files:
         rel = rel_path(fp, root)
         src = cache.read_text(fp)
-        has_api = any(p in src for p in config.api_prefixes) or "axios" in src or ("fetch" in src and "${this." in src)
+        has_api = has_js_api_signal(src, config.api_prefixes)
         for key, locs in extract_js_env_reads(
             src, rel, include_hono_c_env=hono_files is not None and rel in hono_files,
         ).items():
