@@ -7,6 +7,63 @@ from tests.helpers import FakeRepoTestCase
 
 
 class NodeWebIntegrationTests(FakeRepoTestCase):
+    def test_regex_literals_preserve_following_routes_and_requests(self) -> None:
+        self.write("server.js", r"""
+            const express = require('express');
+            const app = express();
+            const stripTrailing = value => value.replace(/\/*$/, '');
+            app.get('/api/ready', handler);
+            app.get('/api/characters', (req, res) => res.send(/[)]/.test(req.url)));
+            """)
+        self.write("client.js", r"""
+            const trim = value => value.replace(/\/*$/, ''); // fetch('/api/commented');
+            const ratio = hits / total;
+            fetch('/api/ready#details');
+            fetch('/api/characters');
+            fetch('/api/unknown');
+            """)
+        engine = CodeMapEngine(self.root)
+        self.assertEqual([f["norm"] for f in engine.check()["unmapped_fetches"]], ["/api/unknown"])
+        ready = engine.find("/api/ready", exact=True)
+        self.assertEqual(ready["routes"][0]["line"], 4)
+        self.assertEqual(ready["fetches"][0]["line"], 3)
+
+    def test_axios_base_urls_inherit_and_override_per_request(self) -> None:
+        self.write("client.ts", """
+            import axios from 'axios';
+            const remote = axios.create({ baseURL: settings.origin });
+            remote.get('/api/uncertain');
+            remote.get('/api/local', { baseURL: '' });
+            remote.get('https://remote.example/api/absolute');
+            axios.get('/api/read', { baseURL: 'https://remote.example' });
+            axios.post('/api/write', {}, { baseURL: 'https://remote.example/api/' });
+            axios.request({ url: '/api/config', baseURL: settings.origin });
+            """)
+        engine = CodeMapEngine(self.root)
+        result = engine.check()
+        self.assertEqual([f["norm"] for f in result["unmapped_fetches"]], ["/api/local"])
+        self.assertEqual([f["norm"] for f in result["unresolved_api_origins"]], ["/api/uncertain", "/api/config"])
+        self.assertEqual(engine.find("/api/api/write", exact=True)["fetches"][0]["host"], "remote.example")
+
+    def test_express_router_without_a_mount_cannot_satisfy_a_request(self) -> None:
+        self.write("server.js", """
+            const express = require('express');
+            const app = express();
+            const detached = express.Router();
+            const live = express.Router();
+            detached.use('/private', live);
+            live.get('/item', handler);
+            app.get('/api/status', handler);
+            """)
+        self.write("client.js", "fetch('/api/status'); fetch('/api/item');\n")
+        self.write("routes.js", """
+            import { Router } from 'express';
+            export default Router().get('/api/item', handler);
+            """)
+        engine = CodeMapEngine(self.root)
+        self.assertEqual([f["norm"] for f in engine.check()["unmapped_fetches"]], ["/api/item"])
+        self.assertTrue(engine.find("/api/item", exact=True)["routes"][0]["mount_unresolved"])
+        self.assertTrue(engine.find("/private/item", exact=True)["routes"][0]["mount_unresolved"])
     def test_express_nested_routers_and_client_calls_on_same_line(self) -> None:
         self.write("package.json", '{"dependencies":{"express":"*","axios":"*"}}')
         self.write(
@@ -428,3 +485,34 @@ class NodeWebIntegrationTests(FakeRepoTestCase):
         self.assertFalse(engine.find("/api/detached", exact=True).get("routes"))
         self.assertFalse(engine.check()["method_mismatches"])
         self.assertFalse(engine.check()["unmapped_fetches"])
+
+    def test_root_mount_and_typed_commonjs_require(self) -> None:
+        self.write(
+            "server.ts",
+            """
+            const express = require('express');
+            const rootRouter: Router = require('./routes/root');
+            const app = express();
+            app.use('/', rootRouter);
+            """,
+        )
+        self.write(
+            "routes/root.ts",
+            """
+            const { Router } = require('express');
+            const router = Router();
+            router.get('/', handler);
+            router.post('/ping', handler);
+            module.exports = router;
+            """,
+        )
+        self.write("client.js", "fetch('/ping', { method: 'POST' });")
+        engine = CodeMapEngine(self.root)
+        self.assertEqual(engine.check()["unmapped_fetches"], [])
+        routes = {(r["method"], r["path"], r["norm"]) for r in engine.find("/ping", exact=True)["routes"]}
+        self.assertEqual(routes, {("POST", "/ping", "/ping")})
+        facts = engine._collect_facts(engine._discover())
+        self.assertEqual(
+            {(r.method, r.path, r.norm) for r in facts.routes},
+            {("GET", "/", "/"), ("POST", "/ping", "/ping")},
+        )

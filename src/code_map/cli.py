@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from tomllib import TOMLDecodeError
+from typing import NoReturn
 
 from code_map import __version__
 from code_map.config import load_config
@@ -46,27 +48,41 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _input_error(message: str, as_json: bool) -> int:
+    if as_json:
+        print(format_json({"error": message}))
+    else:
+        print(f"codemap: {message}", file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
 
     root = Path(args.root).resolve() if args.root else find_project_root(Path.cwd())
-    config = None
+    if not root.is_dir():
+        return _input_error(f"project root is not a directory: {root}", args.as_json)
+    cfg_cand = None
     if args.config:
         cfg_cand = Path(args.config)
         if not cfg_cand.is_absolute():
             cwd_cand = Path.cwd() / cfg_cand
             cfg_cand = cwd_cand if cwd_cand.is_file() else root / cfg_cand
         if not cfg_cand.is_file():
-            print(f"codemap: config file not found: {args.config}", file=sys.stderr)
-            return 2
-        config = load_config(root, config_path=cfg_cand.resolve())
+            return _input_error(f"config file not found: {args.config}", args.as_json)
+    try:
+        config = load_config(root, config_path=cfg_cand)
+    except (TOMLDecodeError, UnicodeError, OSError, AttributeError, TypeError) as exc:
+        return _input_error(f"invalid configuration in {cfg_cand or root}: {exc}", args.as_json)
     engine = CodeMapEngine(root, config=config)
     limit = 0 if args.all else args.limit
 
     if args.check_docs is not None:
         res = engine.check_docs(args.check_docs or None)
         print(format_json(res) if args.as_json else format_check_docs(res))
+        if res.get("missing_docs"):
+            return 2
         return 1 if res.get("missing") else 0
 
     if args.outline:
@@ -99,5 +115,10 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def run() -> NoReturn:
+    """Run the CLI and propagate its status from launchers such as zipapp."""
+    raise SystemExit(main())
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    run()

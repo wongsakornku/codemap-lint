@@ -45,7 +45,7 @@ uvx --from git+https://github.com/wongsakornku/codemap-lint codemap --check
 > ```bash
 > git clone https://github.com/wongsakornku/codemap-lint.git
 > mkdir -p ~/.local/bin
-> python3 -m zipapp codemap-lint/src -p "/usr/bin/env python3" -m "code_map.cli:main" -c -o ~/.local/bin/codemap
+> python3 -m zipapp codemap-lint/src -p "/usr/bin/env python3" -m "code_map.cli:run" -c -o ~/.local/bin/codemap
 > chmod +x ~/.local/bin/codemap
 > ```
 

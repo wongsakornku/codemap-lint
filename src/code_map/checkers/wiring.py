@@ -7,7 +7,7 @@ from ipaddress import ip_address
 from typing import Any
 
 from code_map.core.models import LayerFacts, ProjectConfig
-from code_map.frameworks.common import match_route_methods
+from code_map.frameworks.common import match_route_methods, route_match_key
 
 
 def _web_service(file_rel: str, config: ProjectConfig) -> str:
@@ -16,23 +16,6 @@ def _web_service(file_rel: str, config: ProjectConfig) -> str:
             if file_rel == pat or fnmatch.fnmatch(file_rel, pat):
                 return svc.name
     return ""
-
-
-def _match_route_services(norm: str, route_services: dict[str, set[str]]) -> set[str]:
-    """Return serving service names for a normalized fetch path, supporting `{}` wildcards."""
-    if norm in route_services:
-        return route_services[norm]
-    if "{}" not in norm and not any("{}" in k for k in route_services):
-        return set()
-    segs = norm.split("/")
-    found: set[str] = set()
-    for rn, svcs in route_services.items():
-        if "{}" not in norm and "{}" not in rn:
-            continue
-        rs = rn.split("/")
-        if len(rs) == len(segs) and all(a == b or a == "{}" or b == "{}" for a, b in zip(segs, rs, strict=True)):
-            found.update(svcs)
-    return found
 
 
 def _is_public_host(host: str) -> bool:
@@ -50,9 +33,12 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
     route_methods: dict[str, set[str]] = defaultdict(set)
     route_services: dict[str, set[str]] = defaultdict(set)
     for r in facts.routes:
-        route_methods[r.norm].update(m.strip().upper() for m in r.method.split(",") if m.strip())
+        if r.mount_unresolved:
+            continue
+        key = route_match_key(r.path, r.norm)
+        route_methods[key].update(m.strip().upper() for m in r.method.split(",") if m.strip())
         if r.service:
-            route_services[r.norm].add(r.service)
+            route_services[key].add(r.service)
 
     unmapped_fetches: list[dict[str, Any]] = []
     method_mismatches: list[dict[str, Any]] = []
@@ -81,8 +67,8 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
             if sig not in base_method and f.norm not in base_method:
                 method_mismatches.append({**f.to_dict(), "allowed": sorted(allowed)})
         if config.services and f.is_relative:
-            svcs = _match_route_services(f.norm, route_services)
-            if len(svcs) == 1:
+            svcs = match_route_methods(f.norm, route_services)
+            if svcs is not None and len(svcs) == 1:
                 target_svc = next(iter(svcs))
                 caller_svc = _web_service(f.file, config)
                 if caller_svc != target_svc:

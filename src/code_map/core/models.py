@@ -53,6 +53,7 @@ class RouteDef:
     file: str
     line: int
     service: str = ""
+    mount_unresolved: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -64,6 +65,8 @@ class RouteDef:
         }
         if self.service:
             out["service"] = self.service
+        if self.mount_unresolved:
+            out["mount_unresolved"] = True
         return out
 
 

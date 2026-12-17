@@ -12,7 +12,7 @@ from code_map.core.cache import FileCache
 from code_map.core.models import ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
 from code_map.frameworks.common import join_url_prefix, normalize_api_path
-from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier
+from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier, regex_literal_end
 from code_map.parsers.python_ast import enclosing_fn
 from code_map.parsers.vue_sfc import vue_script_lines
 
@@ -314,6 +314,9 @@ def _infer_fetch_method(lines: list[str], idx: int, col: int = 0) -> str | None:
     return None
 
 
+_JS_PRECEDING_TOKEN = re.compile(r"(?:[\w$]+|=>|\S)\s*$")
+
+
 def strip_js_comments(line: str, in_block_comment: bool = False) -> tuple[str, bool]:
     """Return (length-preserving code_line with comments replaced by spaces, in_block_comment)."""
     if not in_block_comment and "/*" not in line and "//" not in line:
@@ -353,6 +356,12 @@ def strip_js_comments(line: str, in_block_comment: bool = False) -> tuple[str, b
             if nxt == "/":
                 out.append(" " * (n - i))
                 break
+            preceding = _JS_PRECEDING_TOKEN.search("".join(out))
+            end = regex_literal_end(line, i, preceding[0].rstrip() if preceding else "")
+            if end > i:
+                out.append(" " * (end - i - 1) + "/")
+                i = end
+                continue
         if ch in ("'", '"', "`"):
             in_str = ch
         out.append(ch)
@@ -424,6 +433,14 @@ _AXIOS_METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
 _ABSOLUTE_URL = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:)?//")
 
 
+def _axios_base(js: JSSource, fields: dict[str, tuple[int, int]], literals: LiteralPositions) -> str | None:
+    span = fields["baseURL"]
+    if base := js.literal(span, template=True):
+        literals.setdefault(base.line, set()).add(base.column)
+        return base.literal(template=True)
+    return None
+
+
 def _axios_calls(
     js: JSSource, route_literals: LiteralPositions | None,
 ) -> tuple[list[tuple[Token, str, str | None]], LiteralPositions]:
@@ -438,7 +455,7 @@ def _axios_calls(
     if "axios" not in declared:
         libraries.add("axios")
 
-    clients = dict.fromkeys(libraries, "")
+    clients: dict[str, str | None] = dict.fromkeys(libraries, "")
     literals: LiteralPositions = {}
     for i, token in enumerate(js.tokens):
         if token.text not in ("const", "let", "var") or not is_identifier(js.text(i + 1)):
@@ -448,10 +465,8 @@ def _axios_calls(
         if js.words(i + 4, i + 7) != (".", "create", "("):
             continue
         options = js.parts(i + 6)
-        base = js.literal(js.properties(options[0][0]).get("baseURL", (0, 0))) if options else None
-        clients[js.text(i + 1)] = (base.literal() or "") if base else ""
-        if base:
-            literals.setdefault(base.line, set()).add(base.column)
+        fields = js.properties(options[0][0]) if options else {}
+        clients[js.text(i + 1)] = _axios_base(js, fields, literals) if "baseURL" in fields else ""
 
     calls: list[tuple[Token, str, str | None]] = []
     for i, token in enumerate(js.tokens):
@@ -468,10 +483,12 @@ def _axios_calls(
         base = clients[token.text]
         if member in _AXIOS_METHODS or (not member and js.text(args[0][0]) != "{"):
             url = js.literal(args[0], template=True)
-            if not member and len(args) > 1:
-                fields = js.properties(args[1][0])
+            options_index = 2 if member in ("post", "put", "patch") else 1
+            fields = js.properties(args[options_index][0]) if len(args) > options_index else {}
         else:
             url = js.literal(fields.get("url", (0, 0)), template=True)
+        if "baseURL" in fields:
+            base = _axios_base(js, fields, literals)
         if member not in _AXIOS_METHODS and "method" in fields:
             value = js.literal(fields["method"])
             method = (value.literal() or "").upper() if value else None
@@ -479,8 +496,11 @@ def _axios_calls(
             continue
         path = url.literal(template=True) or ""
         literals.setdefault(url.line, set()).add(url.column)
-        if base and not _ABSOLUTE_URL.match(path):
-            path = join_url_prefix(base, "/" + path.lstrip("/"))
+        if path and not _ABSOLUTE_URL.match(path) and not path.startswith("${"):
+            if base is None:
+                path = "${baseURL}/" + path.lstrip("/")
+            elif base:
+                path = join_url_prefix(base, "/" + path.lstrip("/"))
         if path:
             calls.append((token, path, method))
     return calls, literals
@@ -550,6 +570,8 @@ def _class_request_calls(js: JSSource) -> list[tuple[Token, Token, str, str | No
                 continue
             base = base_fields.get(methods[name], "")
             opening = js.call_opening(j + 3)
+            if opening < 0:
+                continue
             args = js.parts(opening)
             url = js.literal(args[0], template=True) if args else None
             if not base.startswith("/") or not url or not (path := url.literal(template=True)) or not path.startswith("/"):
@@ -786,9 +808,11 @@ def find_js_symbols(
             def_names_by_loc[(d["file"], d["line"])].add(d["name"])
         for fp in files:
             rel = rel_path(fp, root)
-            is_js_like = fp.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".cts", ".mts"))
+            is_vue = fp.endswith(".vue")
+            is_js_like = is_vue or fp.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".cts", ".mts"))
             in_block = False
-            for lineno, raw_line in enumerate(cache.read_lines(fp), 1):
+            scan_lines = vue_script_lines(cache.read_text(fp)) if is_vue else cache.read_lines(fp)
+            for lineno, raw_line in enumerate(scan_lines, 1):
                 code_line, in_block = strip_js_comments(raw_line, in_block) if is_js_like else (raw_line, False)
                 if not (needle in code_line if case_sensitive else needle in code_line.lower()):
                     continue

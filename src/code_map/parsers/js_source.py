@@ -14,6 +14,16 @@ _TOKEN = re.compile(
 )
 _IDENTIFIER = re.compile(IDENT)
 _CLOSERS = {"(": ")", "[": "]", "{": "}"}
+_REGEX_LITERAL = re.compile(r"/(?![/*])(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\[\n])+/[A-Za-z]*")
+_REGEX_KEYWORDS = frozenset(("return", "throw", "case", "yield", "await", "typeof", "void", "delete"))
+_REGEX_PREFIX_CHARS = frozenset("([{:;,=!?&|+-*%^~")
+
+
+def regex_literal_end(src: str, start: int, previous: str) -> int:
+    if previous and previous not in _REGEX_KEYWORDS and previous not in _REGEX_PREFIX_CHARS and previous != "=>":
+        return start
+    match = _REGEX_LITERAL.match(src, start)
+    return match.end() if match else start
 
 
 class Token(NamedTuple):
@@ -45,9 +55,10 @@ class JSSource:
         self.tokens: list[Token] = []
         self.closes: dict[int, int] = {}
         stack: list[tuple[str, int]] = []
-        line, offset, line_start = 1, 0, 0
-        for match in _TOKEN.finditer(src):
+        line, offset, line_start, cursor = 1, 0, 0, 0
+        while match := _TOKEN.search(src, cursor):
             start = match.start()
+            cursor = match.end()
             line += src.count("\n", offset, start)
             last_newline = src.rfind("\n", offset, start)
             if last_newline >= 0:
@@ -56,6 +67,11 @@ class JSSource:
             if match["comment"]:
                 continue
             value = match[0]
+            if value == "/":
+                end = regex_literal_end(src, start, self.tokens[-1].text if self.tokens else "")
+                if end > start:
+                    value = src[start:end]
+                    cursor = end
             index = len(self.tokens)
             self.tokens.append(Token(value, line, start - line_start))
             if value in _CLOSERS:
@@ -139,10 +155,19 @@ class JSSource:
             elif token.text in ("const", "let", "var"):
                 start = index + 1
                 end = self.closes.get(start, start) + 1
-                if self.words(end, end + 3) == ("=", "require", "("):
-                    args = self.parts(end + 2)
+                assign = end
+                if self.text(assign) == ":":
+                    line = token.line
+                    while (
+                        assign < len(self.tokens)
+                        and self.tokens[assign].line == line
+                        and self.text(assign) not in ("=", ";")
+                    ):
+                        assign += 1
+                if self.words(assign, assign + 3) == ("=", "require", "("):
+                    args = self.parts(assign + 2)
                     if len(args) == 1 and (module := self.literal(args[0])):
-                        close = self.closes[end + 2]
+                        close = self.closes[assign + 2]
                         member = self.text(close + 2) if self.text(close + 1) == "." else "default"
                         yield from self._bindings(start, end, module.literal() or "", ":", member)
 

@@ -11,6 +11,22 @@ from tests.helpers import FakeRepoTestCase
 
 
 class GoIntegrationTests(FakeRepoTestCase):
+    def test_unused_go_registration_does_not_satisfy_a_request(self) -> None:
+        self.write("main.go", """
+            package main
+            import "github.com/gin-gonic/gin"
+            func main() {
+                app := gin.New()
+                app.GET("/api/status", handler)
+                attach(app)
+            }
+            func attach(r *gin.Engine) { r.GET("/api/ready", handler) }
+            func unused(r *gin.Engine) { r.GET("/api/detached", handler) }
+            """)
+        self.write("client.js", "fetch('/api/ready'); fetch('/api/detached');\n")
+        engine = CodeMapEngine(self.root)
+        self.assertEqual([f["norm"] for f in engine.check()["unmapped_fetches"]], ["/api/detached"])
+        self.assertTrue(engine.find("/api/detached", exact=True)["routes"][0]["mount_unresolved"])
     def test_outline_masks_raw_strings_and_supports_generics_and_grouped_types(self) -> None:
         source = """
             package service

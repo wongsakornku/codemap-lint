@@ -127,7 +127,8 @@ class GoWebFile:
                 package = packages[item.path]
                 alias = item.alias if item.explicit_alias else package_names.get(package, item.alias)
                 self.local_imports[alias] = package
-        self.routers: set[RouterId] = set()
+        self.routers: dict[RouterId, str] = {}
+        self.entry_frameworks: set[str] = set()
         self.routes: dict[RouterId, list[Endpoint]] = defaultdict(list)
         self.mounts: list[Mount] = []
         self.factories: dict[GoFunction, set[RouterId]] = defaultdict(set)
@@ -141,7 +142,9 @@ class GoWebFile:
 
     def _new_router(self, index: int, framework: str) -> Router:
         owner = (self.rel, index)
-        self.routers.add(owner)
+        self.routers[owner] = framework
+        if self.go.text(1) == "main" and self._functions and self._functions[-1][1] == GoFunction(self.package, "main"):
+            self.entry_frameworks.add(framework)
         return Router(owner, framework)
 
     def _lookup(self, name: str) -> Binding:
@@ -483,7 +486,7 @@ class GoWebAdapter:
         seen: set[tuple[RouterId, str]] = set()
         services: dict[str, str] = {}
 
-        def walk(start: RouterId) -> None:
+        def walk(start: RouterId, *, mount_unresolved: bool = False) -> None:
             stack = [(start, "", frozenset())]
             while stack:
                 owner, prefix, ancestors = stack.pop()
@@ -496,15 +499,26 @@ class GoWebAdapter:
                     services[rel] = route_service_for(rel, config)
                 for route in routes.get(owner, ()):
                     path = _with_prefix(prefix, route.path)
-                    facts.routes.append(RouteDef(route.method, path, normalize_api_path(path), rel, route.line, services[rel]))
+                    facts.routes.append(RouteDef(
+                        route.method, path, normalize_api_path(path), rel, route.line, services[rel], mount_unresolved,
+                    ))
                 stack.extend(
                     (child, join_url_prefix(prefix, subpath), ancestors | {owner})
                     for child, subpath in reversed(children.get(owner, ()))
                 )
 
-        for owner in sorted(owners - incoming):
+        entry_frameworks = {framework for module in modules for framework in module.entry_frameworks}
+        detached = {router.owner for router in parameters.values() if router.framework in entry_frameworks}
+        factory_owners = {owner for targets in factories.values() for owner in targets}
+        detached.update(
+            owner for module in modules for owner, framework in module.routers.items()
+            if owner in factory_owners and framework in entry_frameworks
+        )
+        for owner in sorted(owners - incoming - detached):
             walk(owner)
+        for owner in sorted(owners - incoming - visited):
+            walk(owner, mount_unresolved=owner in detached)
         for owner in sorted(owners - visited):
             if owner not in visited:
-                walk(owner)
+                walk(owner, mount_unresolved=owner in detached)
         return facts

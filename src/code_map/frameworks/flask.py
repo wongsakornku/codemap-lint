@@ -11,6 +11,7 @@ from code_map.discovery import rel_path
 from code_map.frameworks.common import (
     build_module_map,
     collect_py_imports,
+    constructor_receivers,
     iter_func_defs,
     join_route_path,
     normalize_api_path,
@@ -157,6 +158,7 @@ class FlaskAdapter:
             if not isinstance(tree, ast.Module):
                 continue
             bps = file_bps.get(rel, {})
+            fastapi_owners = constructor_receivers(tree, ("FastAPI", "APIRouter"))
             for node in iter_func_defs(tree.body):
                 for dec in node.decorator_list:
                     if not (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)):
@@ -169,6 +171,8 @@ class FlaskAdapter:
                         continue
                     method = _extract_methods(dec) if attr == "route" else attr.upper()
                     owner = dec.func.value.id if isinstance(dec.func.value, ast.Name) else ""
+                    if owner in fastapi_owners:
+                        continue
 
                     if owner in bps:
                         overrides = reg_prefixes.get((rel, owner))

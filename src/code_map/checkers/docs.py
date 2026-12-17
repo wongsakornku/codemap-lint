@@ -11,7 +11,7 @@ from typing import Any
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig
 from code_map.discovery import GitIgnoreMatcher, _glob_to_regex, is_worktree_rel, rel_path
-from code_map.frameworks.common import match_route_methods, normalize_api_path
+from code_map.frameworks.common import match_route_methods, normalize_api_path, route_match_key
 
 _DOC_TICK_PAT = re.compile(r"`([^`\n]+)`")
 _DOC_PATH_EXT = (".py", ".js", ".mjs", ".ts", ".tsx", ".vue", ".html", ".htm", ".css", ".md", ".sh", ".toml", ".txt", ".json", ".yml", ".yaml", ".properties", ".go", ".gohtml", ".tmpl", ".templ")
@@ -127,7 +127,9 @@ def check_docs(
     repo_dirs: set[str] = {seg for rp in rel_paths for seg in rp.split("/")[:-1]}
     route_methods: dict[str, set[str]] = defaultdict(set)
     for r in facts.routes:
-        route_methods[r.norm].update(m.strip().upper() for m in r.method.split(",") if m.strip())
+        if not r.mount_unresolved:
+            key = route_match_key(r.path, r.norm)
+            route_methods[key].update(m.strip().upper() for m in r.method.split(",") if m.strip())
     dom_defined = set(facts.dom_defs.keys())
     ignore_tokens = set(config.docs.ignore_tokens)
 
@@ -138,9 +140,12 @@ def check_docs(
     doc_rel_pairs = [(fp, rel_path(fp, root)) for fp in discovered.doc_files]
     matcher: GitIgnoreMatcher | None = None
     targets: list[str] = []
+    missing_docs: list[str] = []
     seen_fp: set[str] = set()
     for g in (doc_files if doc_files else list(config.docs.files)):
-        norm_g = g.replace("\\", "/").lstrip("./")
+        norm_g = g.replace("\\", "/")
+        while norm_g.startswith("./"):
+            norm_g = norm_g[2:]
         if os.path.isabs(g):
             matched = [g]
         elif "*" not in norm_g and "?" not in norm_g and "[" not in norm_g:
@@ -159,12 +164,17 @@ def check_docs(
                     if not matcher.is_ignored(rel_candidate, is_dir=False):
                         filtered.append(fp)
                 matched = filtered
+        found = False
         for fp in matched:
             abs_fp = os.path.abspath(fp)
             rel_fp = rel_path(abs_fp, root)
-            if os.path.isfile(abs_fp) and abs_fp not in seen_fp and not is_worktree_rel(rel_fp):
-                seen_fp.add(abs_fp)
-                targets.append(abs_fp)
+            if os.path.isfile(abs_fp) and not is_worktree_rel(rel_fp):
+                found = True
+                if abs_fp not in seen_fp:
+                    seen_fp.add(abs_fp)
+                    targets.append(abs_fp)
+        if doc_files and not found:
+            missing_docs.append(g)
 
     missing: list[dict[str, Any]] = []
     for fp in targets:
@@ -202,4 +212,7 @@ def check_docs(
                             {"file": rel, "line": lineno, "kind": kind, "token": tok, "missing": val}
                         )
 
-    return {"docs_checked": [rel_path(f, root) for f in targets], "missing": missing}
+    result = {"docs_checked": [rel_path(f, root) for f in targets], "missing": missing}
+    if missing_docs:
+        result["missing_docs"] = missing_docs
+    return result

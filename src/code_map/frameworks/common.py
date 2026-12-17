@@ -12,6 +12,7 @@ from code_map.core.models import ProjectConfig
 _COLON_PARAM_PAT = re.compile(r"(?<=/):[A-Za-z_][\w-]*(?:\?(?=/|\?|$))?(?=/|\?|$)")
 _STAR_PARAM_PAT = re.compile(r"(?<=/)\*(?:[A-Za-z_][\w-]*)?(?=/|$)")
 _GO_TEMPLATE_PARAM_PAT = re.compile(r"\{\{.*?\}\}")
+_CATCH_ALL = re.compile(r"/(\[\[\.\.\.[^/]+\]\]|\[\.\.\.[^/]+\]|\*[\w-]*|\{[^/]+:path\}|\{[^/]+\.\.\.\}|<path:[^/]+>)/*$")
 
 
 def normalize_api_path(path: str) -> str:
@@ -22,7 +23,7 @@ def normalize_api_path(path: str) -> str:
         p = _COLON_PARAM_PAT.sub("{}", p)
     if "{{" in p:
         p = _GO_TEMPLATE_PARAM_PAT.sub("{}", p)
-    p = p.partition("?")[0].rstrip()
+    p = p.partition("?")[0].partition("#")[0].rstrip()
     if "*" in p:
         p = _STAR_PARAM_PAT.sub("{}", p)
     # Strip trailing template query-string interpolations like /api/items${qs}
@@ -38,19 +39,31 @@ def normalize_api_path(path: str) -> str:
     return p.rstrip("/") or "/"
 
 
+def route_match_key(path: str, norm: str) -> str:
+    """Retain trailing catch-all semantics in the matcher while keeping normalized output stable."""
+    match = _CATCH_ALL.search(path)
+    if not match:
+        return norm
+    optional = match[1].startswith("[[") or match[1] == "*"
+    return norm.rpartition("/")[0] + ("/{**}" if optional else "/{*}")
+
+
 def match_route_methods(norm: str, route_methods: dict[str, set[str]]) -> set[str] | None:
-    """Return allowed HTTP verbs for a normalized fetch path, supporting `{}` segment wildcards."""
+    """Look up normalized routes with single-segment parameters and trailing catch-alls."""
     if norm in route_methods:
         return route_methods[norm]
-    if "{}" not in norm and not any("{}" in k for k in route_methods):
-        return None
     segs = norm.split("/")
     found: set[str] | None = None
     for rn, ms in route_methods.items():
-        if "{}" not in norm and "{}" not in rn:
-            continue
         rs = rn.split("/")
-        if len(rs) == len(segs) and all(a == b or a == "{}" or b == "{}" for a, b in zip(segs, rs, strict=True)):
+        if rs[-1] in ("{*}", "{**}"):
+            minimum = len(rs) - (rs[-1] == "{**}")
+            if len(segs) < minimum:
+                continue
+            rs.pop()
+        elif len(rs) != len(segs) or ("{}" not in norm and "{}" not in rn):
+            continue
+        if all(a == b or a == "{}" or b == "{}" for a, b in zip(segs, rs, strict=False)):
             found = (found or set()) | ms
     return found
 
@@ -100,6 +113,20 @@ def iter_func_defs(stmts: list[ast.stmt]) -> Iterator[ast.FunctionDef | ast.Asyn
                         stack.append(h.body)
 
 
+def constructor_receivers(tree: ast.Module, names: tuple[str, ...]) -> set[str]:
+    """Find local names assigned an instance of one of the given constructors."""
+    receivers = set()
+    for node in tree.body:
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or not isinstance(node.value, ast.Call):
+            continue
+        func = node.value.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        if name in names:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            receivers.update(target.id for target in targets if isinstance(target, ast.Name))
+    return receivers
+
+
 def join_url_prefix(p1: str, p2: str) -> str:
     """Join two router/mount URL prefixes cleanly."""
     a = p1.rstrip("/")
@@ -112,10 +139,8 @@ def join_url_prefix(p1: str, p2: str) -> str:
 
 
 def join_route_path(prefix: str, path: str) -> str:
-    """Join a resolved router prefix with an endpoint path without prefix collisions."""
+    """Append an endpoint path to its resolved router prefix."""
     if not prefix:
-        return path
-    if path == prefix or path.startswith(prefix + "/"):
         return path
     p = path if path.startswith("/") else "/" + path
     return prefix.rstrip("/") + p

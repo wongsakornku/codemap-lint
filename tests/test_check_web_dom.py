@@ -6,6 +6,27 @@ from tests.helpers import FakeRepoTestCase
 
 
 class WebDomCheckTests(FakeRepoTestCase):
+    def test_form_requests_use_their_own_method_and_default_to_get(self) -> None:
+        self.write("page.html", """
+            <form action="/api/search"></form><form action="/api/save" method="post"></form>
+            <form method = "post"
+                  action = "/api/save"></form>
+            <form action="/api/dialog" method="dialog"></form>
+            <!-- <form action="/api/hidden" method="post"></form> -->
+            """)
+        self.write("server.py", """
+            from flask import Flask
+            app = Flask(__name__)
+            @app.get("/api/search")
+            def search(): pass
+            @app.post("/api/save")
+            def save(): pass
+            """)
+        engine = CodeMapEngine(self.root)
+        result = engine.check()
+        self.assertEqual(result["unmapped_fetches"], [])
+        self.assertEqual(result["method_mismatches"], [])
+        self.assertEqual([f["line"] for f in engine.find("/api/save", exact=True)["fetches"]], [1, 2])
     def test_events_dom_ids_and_unused_window_handlers(self) -> None:
         self.write(
             "templates/index.html",
@@ -62,6 +83,7 @@ class WebDomCheckTests(FakeRepoTestCase):
             <template><main id="main-panel"></main></template>
             <script setup lang="ts">
             const loadCredits = (): void => {
+                // loadCredits();
                 fetch('/api/missing');
                 document.getElementById('main-panel');
             };
@@ -82,4 +104,5 @@ class WebDomCheckTests(FakeRepoTestCase):
         self.assertEqual([c["norm"] for c in check["unmapped_fetches"]], ["/api/missing"])
         result = engine.find("loadCredits", exact=True)
         self.assertEqual(result["js"]["definitions"][0]["line"], 3)
+        self.assertEqual(result["js"]["calls"], [])
         self.assertEqual(engine.outline("Dashboard.vue")["items"][0]["name"], "loadCredits")

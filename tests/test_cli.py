@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import zipapp
 from pathlib import Path
 
 from tests.helpers import FakeRepoTestCase
@@ -44,6 +45,45 @@ class CLITests(FakeRepoTestCase):
         self.assertEqual(broken.returncode, 1)
         data = json.loads(broken.stdout)
         self.assertEqual(data["unmapped_fetches"][0]["norm"], "/api/broken")
+
+    def test_cli_reports_invalid_root_and_config(self) -> None:
+        root_error = self._run_cli("--root", str(self.root / "absent"), "--check", "--json")
+        self.assertEqual(root_error.returncode, 2)
+        self.assertIn("project root", json.loads(root_error.stdout)["error"])
+
+        config = self.write(".codemap.toml", "[project\n")
+        for args in ((), ("--config", str(config))):
+            with self.subTest(args=args):
+                invalid = self._run_cli(*args, "--check", "--json")
+                self.assertEqual(invalid.returncode, 2)
+                self.assertIn("invalid configuration", json.loads(invalid.stdout)["error"])
+                self.assertEqual(invalid.stderr, "")
+
+    def test_zipapp_propagates_cli_exit_status(self) -> None:
+        bundle = self.root / "codemap.pyz"
+        zipapp.create_archive(_SRC_DIR, bundle, main="code_map.cli:run", compressed=True)
+        self.write("client.js", "fetch('/api/unknown');")
+        for args, code in ((("--check",), 1), (("--check-docs", "missing.md"), 2)):
+            with self.subTest(args=args):
+                proc = subprocess.run(
+                    [sys.executable, str(bundle), "--root", str(self.root), *args, "--json"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, code)
+                self.assertTrue(json.loads(proc.stdout))
+
+    def test_cli_checks_the_requested_hidden_doc_and_reports_missing_docs(self) -> None:
+        self.write(".notes.md", "Call `missing_helper`.\n")
+        self.write("notes.md", "Regular notes.\n")
+        checked = self._run_cli("--check-docs", "./.notes.md", "--json")
+        self.assertEqual(checked.returncode, 1)
+        self.assertEqual(json.loads(checked.stdout)["docs_checked"], [".notes.md"])
+
+        missing = self._run_cli("--check-docs", "notes.md", "missing.md", "*.txt", "--json")
+        self.assertEqual(missing.returncode, 2)
+        self.assertEqual(json.loads(missing.stdout), {
+            "docs_checked": ["notes.md"], "missing_docs": ["missing.md", "*.txt"],
+        })
 
     def test_cli_outline_find_and_strict(self) -> None:
         self.write("mod.py", "def my_helper():\n    return 1\n")

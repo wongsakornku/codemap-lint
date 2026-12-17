@@ -12,7 +12,7 @@ from typing import Iterator, NamedTuple
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
-from code_map.frameworks.common import join_route_path, join_url_prefix, normalize_api_path, route_service_for
+from code_map.frameworks.common import join_url_prefix, normalize_api_path, route_service_for
 from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier
 
 _PACKAGES = ("express", "fastify", "hono")
@@ -126,6 +126,7 @@ class NodeModule:
         self.imports: dict[str, Owner] = {}
         self.exports: dict[str, str] = {}
         self.receivers: dict[str, str] = {}
+        self.express_routers: set[str] = set()
         self.base_paths: dict[str, Token] = {}
         self.functions: dict[str, tuple[str, int, int]] = {}
         self.packages: dict[str, tuple[str, str]] = {}
@@ -236,6 +237,8 @@ class NodeModule:
                                  ("fastify", "default"), ("fastify", "fastify"), ("hono", "Hono"),
                                  ("hono", "default")):
             self.receivers[name] = package
+            if (package, member) == ("express", "Router"):
+                self.express_routers.add(name)
             tail = js.closes[after] + 1
             self.chains[tail] = name
             if package == "hono" and js.words(tail, tail + 3) == (".", "basePath", "("):
@@ -417,9 +420,12 @@ class NodeWebAdapter:
         facts = LayerFacts()
         sources = {rel_path(fp, root): cache.read_text(fp) for fp in files.js_non_vendor_files + files.ts_files}
         entries = set()
+        package_dirs = set()
         for fp in files.all_files:
             if Path(fp).name == "package.json":
-                entries.update(_fastify_entries(rel_path(fp, root), cache.read_text(fp), sources))
+                manifest = rel_path(fp, root)
+                package_dirs.add(posixpath.dirname(manifest))
+                entries.update(_fastify_entries(manifest, cache.read_text(fp), sources))
         # Relative imports may lead to plugin modules which have no framework import of their own.
         if not entries and not any(any(package in src for package in _PACKAGES) for src in sources.values()):
             return facts
@@ -486,7 +492,7 @@ class NodeWebAdapter:
         seen: set[tuple[Owner, str]] = set()
         visited: set[Owner] = set()
 
-        def walk(start: Owner) -> None:
+        def walk(start: Owner, *, mount_unresolved: bool = False) -> None:
             stack = [(start, "", frozenset())]
             while stack:
                 owner, prefix, ancestors = stack.pop()
@@ -501,19 +507,35 @@ class NodeWebAdapter:
                 for route in routes.get(owner, ()):
                     # Node mounts concatenate even when both parts happen to have the same prefix.
                     local_path = route.path if route.path.startswith("/") else "/" + route.path
-                    path = join_route_path(prefix, local_path)
-                    if prefix and path == local_path:
-                        path = join_url_prefix(prefix, local_path)
-                    facts.routes.append(RouteDef(route.method, path, normalize_api_path(path), rel, route.line, service=service))
+                    path = (prefix.rstrip("/") + local_path) if prefix else local_path
+                    facts.routes.append(RouteDef(
+                        route.method, path, normalize_api_path(path), rel, route.line, service, mount_unresolved,
+                    ))
                 stack.extend(
                     (child, join_url_prefix(prefix, part), ancestors | {owner})
                     for child, part in reversed(children.get(owner, ()))
                 )
 
-        for owner in sorted(owners - incoming):
+        express_routers = {(rel, name) for rel, module in modules.items() for name in module.express_routers}
+        express_apps = {
+            (rel, name) for rel, module in modules.items()
+            for name, package in module.receivers.items() if package == "express"
+        } - express_routers
+
+        def package_dir(rel: str) -> str:
+            directory = posixpath.dirname(rel)
+            while directory and directory not in package_dirs:
+                directory = posixpath.dirname(directory)
+            return directory
+
+        app_packages = {package_dir(rel) for rel, _ in express_apps}
+        detached_candidates = {owner for owner in express_routers if package_dir(owner[0]) in app_packages}
+        for owner in sorted(owners - incoming - detached_candidates):
             walk(owner)
+        for owner in sorted(owners - incoming - visited):
+            walk(owner, mount_unresolved=owner in detached_candidates)
         for owner in sorted(owners - visited):
             if owner not in visited:
-                walk(owner)
+                walk(owner, mount_unresolved=owner in detached_candidates)
         return facts
 

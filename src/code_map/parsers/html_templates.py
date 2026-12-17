@@ -99,9 +99,7 @@ def outline_html(lines: list[str], *, templ: bool = False) -> list[OutlineItem]:
 
 
 _INLINE_CALL_RE = re.compile(r"\b(?:fetch|api|EventSource)\s*\(")
-_THYMELEAF_URL_RE = re.compile(r"""\bth:(action|href)\s*=\s*["']@\{([^"'\n]+)\}["']""", re.I)
-_JSP_ACTION_RE = re.compile(r"""\baction\s*=\s*["'](?:\$\{pageContext\.request\.contextPath\})?([^"']+)["']""", re.I)
-_FORM_METHOD_RE = re.compile(r"""\bmethod\s*=\s*["'](GET|POST|PUT|DELETE|PATCH)["']""", re.I)
+_JSP_CONTEXT = "${pageContext.request.contextPath}"
 
 
 _HTML_ATTR_RE = re.compile(r"""([^\s=/"'<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""")
@@ -129,15 +127,18 @@ _HTMX_VERBS = {"hx-get": "GET", "hx-post": "POST", "hx-put": "PUT", "hx-patch": 
 _HTMX_ID = re.compile(r"#[A-Za-z][\w-]*")
 
 
-class _HTMXParser(HTMLParser):
-    def __init__(self, rel: str, facts: LayerFacts) -> None:
+class _HTMLRequestParser(HTMLParser):
+    def __init__(self, rel: str, facts: LayerFacts, api_prefixes: tuple[str, ...]) -> None:
         super().__init__()
         self.rel = rel
         self.templ = rel.endswith(".templ")
         self.facts = facts
+        self.api_prefixes = api_prefixes or ("/api/",)
         self.request_spans: dict[int, list[tuple[int, int]]] = defaultdict(list)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if any(name in ("action", "th:action", "th:href") for name, _ in attrs):
+            self._form_and_link_requests(tag, dict(attrs))
         if not any(name.removeprefix("data-").startswith("hx-") for name, _ in attrs):
             return
         raw_tag = self.get_starttag_text()
@@ -175,57 +176,29 @@ class _HTMXParser(HTMLParser):
                     via=attr,
                 ))
 
-
-def _html_template_api_calls(
-    lines: list[str],
-    rel: str,
-    api_prefixes: tuple[str, ...],
-) -> list[ApiCall]:
-    """Extract Thymeleaf th:action/th:href @{...} and JSP/HTML form action API calls."""
-    out: list[ApiCall] = []
-    prefixes = api_prefixes or ("/api/",)
-    for lineno, line in enumerate(lines, 1):
-        if "th:" not in line and "action=" not in line.lower():
-            continue
-        for attr_kind, raw_url in _THYMELEAF_URL_RE.findall(line):
-            clean = re.sub(r"\([^)]*\)$", "", raw_url).strip()
-            if not any(clean.startswith(p) for p in prefixes):
-                continue
-            mm = _FORM_METHOD_RE.search(line)
-            if mm:
-                method = mm.group(1).upper()
-            elif attr_kind.lower() == "href":
-                method = "GET"
-            else:
-                method = "POST"
-            out.append(
-                ApiCall(
-                    raw=clean,
-                    norm=normalize_api_path(clean),
-                    method=method,
-                    file=rel,
-                    line=lineno,
-                    via=f"th:{attr_kind.lower()}",
-                )
-            )
-        if "th:action" not in line.lower():
-            for raw_url in _JSP_ACTION_RE.findall(line):
-                clean = raw_url.strip()
-                if not any(clean.startswith(p) for p in prefixes):
+    def _form_and_link_requests(self, tag: str, attrs: dict[str, str | None]) -> None:
+        method = (attrs.get("th:method") or attrs.get("method") or "").strip().upper()
+        for name in ("th:href", "th:action", "action"):
+            value = (attrs.get(name) or "").strip()
+            if name == "action":
+                if "th:action" in attrs or tag.rsplit(":", 1)[-1] != "form":
                     continue
-                mm = _FORM_METHOD_RE.search(line)
-                method = mm.group(1).upper() if mm else "POST"
-                out.append(
-                    ApiCall(
-                        raw=clean,
-                        norm=normalize_api_path(clean),
-                        method=method,
-                        file=rel,
-                        line=lineno,
-                        via="action",
-                    )
-                )
-    return out
+                path = value.removeprefix(_JSP_CONTEXT)
+            elif value.startswith("@{") and value.endswith("}"):
+                path = re.sub(r"\([^)]*\)$", "", value[2:-1]).strip()
+            else:
+                continue
+            if not any(path.startswith(prefix) for prefix in self.api_prefixes):
+                continue
+            if name != "th:href" and method == "DIALOG":
+                continue
+            verb = "GET"
+            if name != "th:href" and method in ("GET", "POST", "PUT", "DELETE", "PATCH"):
+                verb = method
+            self.facts.api_calls.append(ApiCall(
+                raw=path, norm=normalize_api_path(path), method=verb,
+                file=self.rel, line=self.getpos()[0], via=name,
+            ))
 
 
 def _html_script_lines(
@@ -281,11 +254,12 @@ def extract_html_facts(
         if need_find_or_check:
             src = cache.read_text(fp)
             request_spans: dict[int, list[tuple[int, int]]] = {}
-            if "hx-" in src.lower():
-                htmx = _HTMXParser(rel, facts)
-                htmx.feed(src)
-                htmx.close()
-                request_spans = htmx.request_spans
+            lower = src.lower()
+            if any(hint in lower for hint in ("hx-", "action", "th:href")):
+                requests = _HTMLRequestParser(rel, facts, config.api_prefixes)
+                requests.feed(src)
+                requests.close()
+                request_spans = requests.request_spans
             facts.template_includes.extend(
                 {"name": target, "file": rel, "line": lineno}
                 for _, target, lineno in _go_template_includes(src)
@@ -306,7 +280,6 @@ def extract_html_facts(
                     include_enclosing_fn=False,
                 )
             )
-            facts.api_calls.extend(_html_template_api_calls(lines, rel, config.api_prefixes))
         for lineno, line in enumerate(lines, 1):
             if "id" in line:
                 for pat in DOM_DEF_PATS:

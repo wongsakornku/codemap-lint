@@ -67,7 +67,8 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
     if res.get("routes"):
         lines.append("[routes]")
         for r in res["routes"]:
-            lines.append(f"  {r['method']} {r['path']} -> {r['file']}:{r['line']}")
+            status = " (mount unresolved)" if r.get("mount_unresolved") else ""
+            lines.append(f"  {r['method']} {r['path']} -> {r['file']}:{r['line']}{status}")
 
     if res.get("fetches"):
         lines.append("[fetches]")
@@ -260,14 +261,14 @@ def format_check(res: dict[str, Any]) -> str:
 
 def format_check_docs(res: dict[str, Any]) -> str:
     checked = res.get("docs_checked") or []
-    if not checked:
-        return "# check-docs (0 files)"
     count = len(checked)
     label = "file" if count == 1 else "files"
-    lines = [f"# check-docs ({count} {label}): {', '.join(checked)}"]
+    lines = [f"# check-docs ({count} {label})" + (f": {', '.join(checked)}" if checked else "")]
+    for doc in res.get("missing_docs", []):
+        lines.append(f"  document not found: {doc}")
     for m in res.get("missing") or []:
         extra = f" ({m['missing']})" if m["missing"] != m["token"] else ""
         lines.append(f"  {m['file']}:{m['line']}  {m['kind']}  `{m['token']}`{extra}")
-    if not res.get("missing"):
+    if checked and not (res.get("missing") or res.get("missing_docs")):
         lines.append("OK (every backticked name/path/route/#id exists)")
     return "\n".join(lines)
