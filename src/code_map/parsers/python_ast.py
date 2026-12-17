@@ -75,12 +75,19 @@ def _cap(
     q: str = "",
     raw_query: str = "",
 ) -> list[dict[str, Any]]:
+    def _rank(item: dict[str, Any]) -> int:
+        full = str(item.get("name", ""))
+        short = full.rsplit(".", 1)[-1]
+        if raw_query and (full == raw_query or short == raw_query):
+            return 0
+        if q and (full.lower() == q or short.lower() == q):
+            return 1
+        return 2
+
     ordered = sorted(
         items,
         key=lambda x: (
-            0
-            if raw_query and str(x.get("name", "")) == raw_query
-            else (1 if q and str(x.get("name", "")).lower() == q else 2),
+            _rank(x),
             x["file"],
             x.get("line", 0),
         ),
@@ -89,6 +96,32 @@ def _cap(
         return ordered
     trunc[label] = len(ordered) - limit
     return ordered[:limit]
+
+
+def _strip_py_comment(line: str) -> str:
+    """Strip an unquoted trailing `# ...` Python comment from a single line."""
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_sq or in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if (in_sq and ch == "'") or (in_dq and ch == '"'):
+                in_sq = False
+                in_dq = False
+        else:
+            if ch == "'":
+                in_sq = True
+            elif ch == '"':
+                in_dq = True
+            elif ch == "#":
+                return line[:i]
+        i += 1
+    return line
 
 
 def outline_python(
@@ -132,6 +165,7 @@ def find_python_symbols(
     exclude_dict_keys: set[str] | None = None,
     exact: bool = False,
     case_sensitive: bool = False,
+    covered_locs: set[tuple[str, int]] | None = None,
 ) -> dict[str, Any]:
     """Search Python AST for definitions, calls, attrs, constants, dict keys, args, SQL refs, imports, and strings."""
     q = query.lower()
@@ -143,6 +177,7 @@ def find_python_symbols(
             return cand == query if exact else query in cand
         cl = cand.lower()
         return cl == q if exact else q in cl
+
     defs: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
     attrs: list[dict[str, Any]] = []
@@ -153,9 +188,12 @@ def find_python_symbols(
     args: list[dict[str, Any]] = []
     strs: list[dict[str, Any]] = []
 
+    seen_defs: set[tuple[str, int, str]] = set()
+    seen_calls: set[tuple[str, int, str]] = set()
     seen_consts: set[tuple[str, int, str]] = set()
     seen_attrs: set[tuple[str, int, str]] = set()
     seen_dkeys: set[tuple[str, int, str]] = set()
+    seen_imports: set[tuple[str, int, str]] = set()
     seen_sql: set[tuple[str, int, str]] = set()
     seen_strs: set[tuple[str, int]] = set()
 
@@ -168,6 +206,8 @@ def find_python_symbols(
         )
     else:
         word_pat = None
+
+    iter_children = ast.iter_child_nodes
 
     for fp in files:
         tree = cache.parse_ast(fp)
@@ -185,17 +225,16 @@ def find_python_symbols(
                 targets = [(top.target.id, top.lineno)]
             for cname, clino in targets:
                 if is_const_name(cname) and _match_name(cname):
-                    defs.append({"name": cname, "kind": "Const", "file": rel, "line": clino})
+                    sig = (rel, clino, cname)
+                    if sig not in seen_defs:
+                        seen_defs.add(sig)
+                        defs.append({"name": cname, "kind": "Const", "file": rel, "line": clino})
                     const_def_lines.add((clino, cname))
 
         call_attr_locs: set[tuple[str, int, str]] = set()
         raw_attrs: list[tuple[str, int]] = []
         consumed: set[int] = set()
-
-        for holder in [tree] + [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]:
-            body = getattr(holder, "body", [])
-            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
-                consumed.add(id(body[0].value))
+        str_candidates: list[ast.JoinedStr | ast.Constant] = []
 
         def _dkey(cnode: Any, lineno: int) -> None:
             consumed.add(id(cnode))
@@ -206,83 +245,125 @@ def find_python_symbols(
                     seen_dkeys.add(sig)
                     dict_keys.append({"name": kv, "file": rel, "line": lineno})
 
-        for node in ast.walk(tree):
-            if isinstance(node, ast.arg) and _match_name(node.arg):
-                args.append({"name": node.arg, "file": rel, "line": node.lineno, "kind": "param"})
-            elif isinstance(node, ast.keyword) and node.arg and _match_name(node.arg):
-                args.append({"name": node.arg, "file": rel, "line": getattr(node, "lineno", 0) or 0, "kind": "kw"})
-            elif isinstance(node, ast.Compare) and _is_str(node.left) and any(isinstance(o, (ast.In, ast.NotIn)) for o in node.ops):
-                _dkey(node.left, node.lineno)
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in ("get", "pop", "setdefault")
-                and node.args
-                and _is_str(node.args[0])
-            ):
-                _dkey(node.args[0], node.lineno)
+        stack: list[tuple[ast.AST, str]] = [(tree, "")]
+        while stack:
+            node, cls_ctx = stack.pop()
+            cls = node.__class__
+            child_cls = cls_ctx
 
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if _match_name(node.name):
-                    defs.append({"name": node.name, "kind": type(node).__name__, "file": rel, "line": node.lineno})
-            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                if len(node.id) >= 3 and is_const_name(node.id) and _match_name(node.id) and (node.lineno, node.id) not in const_def_lines:
-                    sig = (rel, node.lineno, node.id)
-                    if sig not in seen_consts:
-                        seen_consts.add(sig)
-                        const_refs.append({"name": node.id, "file": rel, "line": node.lineno})
-            elif isinstance(node, ast.Call):
-                cname = None
-                if isinstance(node.func, ast.Name):
-                    cname = node.func.id
-                elif isinstance(node.func, ast.Attribute):
-                    cname = node.func.attr
-                    call_attr_locs.add((rel, node.lineno, cname))
+            if cls in (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
+                body = node.body  # type: ignore[attr-defined]
+                if body and body[0].__class__ is ast.Expr and body[0].value.__class__ is ast.Constant:
+                    consumed.add(id(body[0].value))
+                if cls is ast.ClassDef:
+                    full_name = f"{cls_ctx}.{node.name}" if cls_ctx else node.name  # type: ignore[attr-defined]
+                    if _match_name(node.name) or _match_name(full_name):  # type: ignore[attr-defined]
+                        sig = (rel, node.lineno, full_name)  # type: ignore[attr-defined]
+                        if sig not in seen_defs:
+                            seen_defs.add(sig)
+                            defs.append({"name": full_name, "kind": "ClassDef", "file": rel, "line": node.lineno})  # type: ignore[attr-defined]
+                    child_cls = full_name
+                elif cls is not ast.Module:
+                    raw_name = node.name  # type: ignore[attr-defined]
+                    full_name = f"{cls_ctx}.{raw_name}" if cls_ctx else raw_name
+                    if _match_name(raw_name) or _match_name(full_name):
+                        sig = (rel, node.lineno, full_name)  # type: ignore[attr-defined]
+                        if sig not in seen_defs:
+                            seen_defs.add(sig)
+                            defs.append({"name": full_name, "kind": cls.__name__, "file": rel, "line": node.lineno})  # type: ignore[attr-defined]
+                    child_cls = ""
+            elif cls is ast.arg:
+                if _match_name(node.arg):  # type: ignore[attr-defined]
+                    args.append({"name": node.arg, "file": rel, "line": node.lineno, "kind": "param"})  # type: ignore[attr-defined]
+            elif cls is ast.keyword:
+                kw_arg = node.arg  # type: ignore[attr-defined]
+                if kw_arg and _match_name(kw_arg):
+                    args.append({"name": kw_arg, "file": rel, "line": getattr(node, "lineno", 0) or 0, "kind": "kw"})
+            elif cls is ast.Call:
+                cnode = node  # type: ignore[assignment]
+                cname: str | None = None
+                fcls = cnode.func.__class__  # type: ignore[attr-defined]
+                if fcls is ast.Name:
+                    cname = cnode.func.id  # type: ignore[attr-defined]
+                    if cname in _ATTR_FUNCS and len(cnode.args) >= 2 and _is_str(cnode.args[1]) and _match_name(cnode.args[1].value):  # type: ignore[attr-defined]
+                        consumed.add(id(cnode.args[1]))  # type: ignore[attr-defined]
+                        raw_attrs.append((cnode.args[1].value, cnode.lineno))  # type: ignore[attr-defined]
+                elif fcls is ast.Attribute:
+                    cname = cnode.func.attr  # type: ignore[attr-defined]
+                    call_attr_locs.add((rel, cnode.lineno, cname))  # type: ignore[attr-defined]
+                    if cname in ("get", "pop", "setdefault") and cnode.args and _is_str(cnode.args[0]):  # type: ignore[attr-defined]
+                        _dkey(cnode.args[0], cnode.lineno)  # type: ignore[attr-defined]
                 if cname and _match_name(cname):
-                    calls.append({"name": cname, "file": rel, "line": node.lineno})
-                if (
-                    isinstance(node.func, ast.Name)
-                    and node.func.id in _ATTR_FUNCS
-                    and len(node.args) >= 2
-                    and _is_str(node.args[1])
-                    and _match_name(node.args[1].value)
-                ):
-                    consumed.add(id(node.args[1]))
-                    raw_attrs.append((node.args[1].value, node.lineno))
-            elif isinstance(node, ast.Attribute):
-                if _match_name(node.attr):
-                    if len(node.attr) >= 3 and is_const_name(node.attr) and isinstance(node.ctx, ast.Load):
-                        sig = (rel, node.lineno, node.attr)
+                    csig = (rel, cnode.lineno, cname)  # type: ignore[attr-defined]
+                    if csig not in seen_calls:
+                        seen_calls.add(csig)
+                        calls.append({"name": cname, "file": rel, "line": cnode.lineno})  # type: ignore[attr-defined]
+            elif cls is ast.Name:
+                if node.ctx.__class__ is ast.Load and len(node.id) >= 3 and is_const_name(node.id) and _match_name(node.id):  # type: ignore[attr-defined]
+                    if (node.lineno, node.id) not in const_def_lines:  # type: ignore[attr-defined]
+                        sig = (rel, node.lineno, node.id)  # type: ignore[attr-defined]
                         if sig not in seen_consts:
                             seen_consts.add(sig)
-                            const_refs.append({"name": node.attr, "file": rel, "line": node.lineno})
+                            const_refs.append({"name": node.id, "file": rel, "line": node.lineno})  # type: ignore[attr-defined]
+            elif cls is ast.Attribute:
+                attr_name = node.attr  # type: ignore[attr-defined]
+                if _match_name(attr_name):
+                    if len(attr_name) >= 3 and is_const_name(attr_name) and node.ctx.__class__ is ast.Load:  # type: ignore[attr-defined]
+                        sig = (rel, node.lineno, attr_name)  # type: ignore[attr-defined]
+                        if sig not in seen_consts:
+                            seen_consts.add(sig)
+                            const_refs.append({"name": attr_name, "file": rel, "line": node.lineno})  # type: ignore[attr-defined]
                     else:
-                        raw_attrs.append((node.attr, node.lineno))
-            elif isinstance(node, ast.Dict):
-                for k in node.keys:
+                        raw_attrs.append((attr_name, node.lineno))  # type: ignore[attr-defined]
+            elif cls is ast.Compare:
+                if _is_str(node.left) and any(o.__class__ in (ast.In, ast.NotIn) for o in node.ops):  # type: ignore[attr-defined]
+                    _dkey(node.left, node.lineno)  # type: ignore[attr-defined]
+            elif cls is ast.Dict:
+                for k in node.keys:  # type: ignore[attr-defined]
                     if _is_str(k):
-                        _dkey(k, k.lineno)
-            elif isinstance(node, ast.Subscript):
-                if _is_str(node.slice):
-                    _dkey(node.slice, node.lineno)
-            elif word_pat and isinstance(node, (ast.Constant, ast.JoinedStr)) and _is_sql_text(node):
-                consumed.add(id(node))
-                consumed.update(id(v) for v in getattr(node, "values", []))
-                last = getattr(node, "end_lineno", node.lineno) or node.lineno
-                for lineno in range(node.lineno, last + 1):
-                    text = src_lines[lineno - 1] if lineno <= len(src_lines) else ""
-                    if lineno == last and getattr(node, "end_col_offset", None) is not None:
-                        text = text[: node.end_col_offset]
-                    if lineno == node.lineno:
-                        text = text[node.col_offset :]
-                    for m in word_pat.finditer(text):
-                        sig = (rel, lineno, m.group(0))
-                        if sig not in seen_sql:
-                            seen_sql.add(sig)
-                            sql_refs.append({"name": m.group(0), "file": rel, "line": lineno})
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
+                        _dkey(k, k.lineno)  # type: ignore[union-attr]
+            elif cls is ast.Subscript:
+                if _is_str(node.slice):  # type: ignore[attr-defined]
+                    _dkey(node.slice, node.lineno)  # type: ignore[attr-defined]
+            elif cls is ast.JoinedStr:
+                for v in node.values:  # type: ignore[attr-defined]
+                    if _is_str(v):
+                        consumed.add(id(v))
+                if word_pat and _is_sql_text(node):
+                    consumed.add(id(node))
+                    last = getattr(node, "end_lineno", node.lineno) or node.lineno  # type: ignore[attr-defined]
+                    for lineno in range(node.lineno, last + 1):  # type: ignore[attr-defined]
+                        text = src_lines[lineno - 1] if lineno <= len(src_lines) else ""
+                        if lineno == last and getattr(node, "end_col_offset", None) is not None:
+                            text = text[: node.end_col_offset]  # type: ignore[attr-defined]
+                        if lineno == node.lineno:  # type: ignore[attr-defined]
+                            text = text[node.col_offset :]  # type: ignore[attr-defined]
+                        for m in word_pat.finditer(text):
+                            sig = (rel, lineno, m.group(0))
+                            if sig not in seen_sql:
+                                seen_sql.add(sig)
+                                sql_refs.append({"name": m.group(0), "file": rel, "line": lineno})
+                else:
+                    str_candidates.append(node)  # type: ignore[arg-type]
+            elif cls is ast.Constant and isinstance(node.value, str):  # type: ignore[attr-defined]
+                if word_pat and _is_sql_text(node):
+                    consumed.add(id(node))
+                    last = getattr(node, "end_lineno", node.lineno) or node.lineno  # type: ignore[attr-defined]
+                    for lineno in range(node.lineno, last + 1):  # type: ignore[attr-defined]
+                        text = src_lines[lineno - 1] if lineno <= len(src_lines) else ""
+                        if lineno == last and getattr(node, "end_col_offset", None) is not None:
+                            text = text[: node.end_col_offset]  # type: ignore[attr-defined]
+                        if lineno == node.lineno:  # type: ignore[attr-defined]
+                            text = text[node.col_offset :]  # type: ignore[attr-defined]
+                        for m in word_pat.finditer(text):
+                            sig = (rel, lineno, m.group(0))
+                            if sig not in seen_sql:
+                                seen_sql.add(sig)
+                                sql_refs.append({"name": m.group(0), "file": rel, "line": lineno})
+                else:
+                    str_candidates.append(node)  # type: ignore[arg-type]
+            elif cls is ast.Import:
+                for alias in node.names:  # type: ignore[attr-defined]
                     short_alias = alias.name.rsplit(".", 1)[-1]
                     short_match = (short_alias == query) if case_sensitive else (short_alias.lower() == q)
                     matched = (
@@ -291,47 +372,63 @@ def find_python_symbols(
                         or (alias.asname and _match_name(alias.asname))
                     )
                     if matched:
-                        imports.append({"name": alias.name, "file": rel, "line": node.lineno})
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
+                        isig = (rel, node.lineno, alias.name)  # type: ignore[attr-defined]
+                        if isig not in seen_imports:
+                            seen_imports.add(isig)
+                            imports.append({"name": alias.name, "file": rel, "line": node.lineno})  # type: ignore[attr-defined]
+            elif cls is ast.ImportFrom:
+                mod = node.module or ""  # type: ignore[attr-defined]
                 matched_names = [
-                    a.name for a in node.names if _match_name(a.name) or (a.asname and _match_name(a.asname))
+                    a.name for a in node.names if _match_name(a.name) or (a.asname and _match_name(a.asname))  # type: ignore[attr-defined]
                 ]
                 short_mod = mod.rsplit(".", 1)[-1]
                 mod_short_match = (short_mod == query) if case_sensitive else (short_mod.lower() == q)
                 mod_hit = bool(mod) and (_match_name(mod) or (exact and mod_short_match))
                 if mod_hit or matched_names:
                     label = mod if mod_hit else f"{mod}.{','.join(matched_names)}"
-                    imports.append({"name": label, "file": rel, "line": node.lineno})
+                    isig = (rel, node.lineno, label)  # type: ignore[attr-defined]
+                    if isig not in seen_imports:
+                        seen_imports.add(isig)
+                        imports.append({"name": label, "file": rel, "line": node.lineno})  # type: ignore[attr-defined]
 
-        for node in ast.walk(tree):
-            if isinstance(node, ast.JoinedStr):
-                parts = [v for v in node.values if _is_str(v)]
-                consumed.update(id(v) for v in parts)
+            for child in iter_children(node):
+                stack.append((child, child_cls))
+
+        for snode in str_candidates:
+            if id(snode) in consumed:
+                continue
+            if snode.__class__ is ast.JoinedStr:
+                parts = [v for v in snode.values if _is_str(v)]  # type: ignore[attr-defined]
                 hit = (
-                    any(text_pat.search(v.value) for v in parts)
+                    any(text_pat.search(v.value) for v in parts)  # type: ignore[attr-defined]
                     if text_pat is not None
-                    else any((query in v.value) if case_sensitive else (q in v.value.lower()) for v in parts)
+                    else any((query in v.value) if case_sensitive else (q in v.value.lower()) for v in parts)  # type: ignore[attr-defined]
                 )
-                if id(node) not in consumed and hit:
-                    text = "".join(v.value if _is_str(v) else "{}" for v in node.values)
-                    if (rel, node.lineno) not in seen_strs:
-                        seen_strs.add((rel, node.lineno))
-                        strs.append({"name": text[:60], "file": rel, "line": node.lineno})
-            elif _is_str(node) and id(node) not in consumed and (
-                bool(text_pat.search(node.value))
-                if text_pat is not None
-                else ((query in node.value) if case_sensitive else (q in node.value.lower()))
-            ):
-                if (rel, node.lineno) not in seen_strs:
-                    seen_strs.add((rel, node.lineno))
-                    strs.append({"name": node.value[:60], "file": rel, "line": node.lineno})
+                if hit and (rel, snode.lineno) not in seen_strs:
+                    seen_strs.add((rel, snode.lineno))
+                    text = "".join(v.value if _is_str(v) else "{}" for v in snode.values)  # type: ignore[attr-defined]
+                    strs.append({"name": text[:60], "file": rel, "line": snode.lineno})
+            else:
+                val = snode.value  # type: ignore[attr-defined]
+                hit = (
+                    bool(text_pat.search(val))
+                    if text_pat is not None
+                    else ((query in val) if case_sensitive else (q in val.lower()))
+                )
+                if hit and (rel, snode.lineno) not in seen_strs:
+                    seen_strs.add((rel, snode.lineno))
+                    strs.append({"name": val[:60], "file": rel, "line": snode.lineno})
 
         for aname, alino in raw_attrs:
             sig = (rel, alino, aname)
             if sig not in call_attr_locs and sig not in seen_attrs:
                 seen_attrs.add(sig)
                 attrs.append({"name": aname, "file": rel, "line": alino})
+
+    if covered_locs is not None:
+        for bucket in (defs, calls, attrs, const_refs, dict_keys, args, strs, imports, sql_refs):
+            for item in bucket:
+                covered_locs.add((item["file"], item["line"]))
 
     calls_lim = 0 if limit <= 0 else (60 if limit == 40 else limit)
     const_lim = 0 if limit <= 0 else (60 if limit == 40 else limit)
@@ -434,7 +531,8 @@ def extract_python_facts(
     for fp in files:
         rel = rel_path(fp, root)
         src = cache.read_text(fp)
-        prefix_texts.append(src)
+        if known_keys:
+            prefix_texts.append(src)
 
         has_env_hint = "environ" in src or "getenv" in src or "ENV_VARS" in src or "_env_" in src
         need_lines = has_env_hint or collect_top_defs or bool(known_keys or strict_pat)
@@ -443,7 +541,8 @@ def extract_python_facts(
         if has_env_hint:
             for lineno, line in enumerate(lines, 1):
                 if "environ" in line or "getenv" in line or "ENV_VARS" in line or "_env_" in line:
-                    for k in set(_ENV_READ_PAT.findall(line)):
+                    code_line = _strip_py_comment(line)
+                    for k in set(_ENV_READ_PAT.findall(code_line)):
                         facts.env_reads.setdefault(k, []).append(Location(rel, lineno))
 
         if collect_top_defs:

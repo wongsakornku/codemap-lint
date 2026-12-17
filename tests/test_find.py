@@ -189,3 +189,46 @@ class FindTests(FakeRepoTestCase):
         self.assertEqual(sensitive["js"]["obj_keys"], [])
         self.assertEqual(sensitive["unclassified"], [])
         self.assertIn("PORT", sensitive["env"])
+
+    def test_truncated_hits_not_in_unclassified_class_methods_dedup_and_grouped_text(self) -> None:
+        calls = "\n".join(f"                helper_item({i})" for i in range(10))
+        self.write(
+            "service.py",
+            f"""
+            import os
+            # os.environ.get("IGNORED_COMMENT_ENV")
+            class ItemWorker:
+                def helper_item(self, x):
+                    return x
+
+            def run_many():
+{calls}
+                helper_item(helper_item(99))
+            """,
+        )
+        self.write("Foo.java", "class Foo {\n    void run_many() {}\n    void callIt() { run_many(); run_many(); }\n}\n")
+        self.write("notes.md", "\n".join(f"helper_item mention {i}" for i in range(5)))
+
+        engine = CodeMapEngine(self.root)
+
+        # Truncated calls must NOT leak into unclassified
+        limited = engine.find("helper_item", limit=3)
+        self.assertEqual(len(limited["python"]["calls"]), 3)
+        self.assertGreater(limited["truncated"].get("py_calls", 0), 0)
+        self.assertEqual(limited["unclassified"], [])
+
+        # Python Class.method defs, deduped calls on same line, and grouped [py_calls] + [other] collapsing
+        full = engine.find("helper_item", limit=0)
+        self.assertEqual([d["name"] for d in full["python"]["definitions"]], ["ItemWorker.helper_item"])
+        same_line_calls = [c for c in full["python"]["calls"] if c["line"] == 18]
+        self.assertEqual(len(same_line_calls), 1)
+        rendered = format_find(full, limit=0)
+        self.assertIn("helper_item(): service.py:", rendered)
+        self.assertIn("notes.md: (+3 more hits)", rendered)
+
+        # find_many shares cache/facts and skips commented env read
+        many = engine.find_many(["helper_item", "IGNORED_COMMENT_ENV", "run_many"], exact=True)
+        self.assertEqual(len(many), 3)
+        self.assertEqual(many[1]["env"], {})
+        java_rendered = format_find(many[2])
+        self.assertIn("run_many(): Foo.java:3", java_rendered)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 import re
 from typing import Any
@@ -70,6 +71,7 @@ _CONCAT_PART_PAT = re.compile(
 )
 
 
+@lru_cache(maxsize=32)
 def _compile_api_pats(prefixes: tuple[str, ...]) -> tuple[re.Pattern[str], re.Pattern[str]]:
     escaped = "|".join(re.escape(p) for p in (prefixes or ("/api/",)))
     call_pat = re.compile(
@@ -88,15 +90,41 @@ def _find_prefix_idx(raw: str, prefixes: tuple[str, ...]) -> int:
     return best
 
 
+_JS_SKIP_PREFIXES = (
+    "return ",
+    "return;",
+    "import ",
+    "if ",
+    "if(",
+    "for ",
+    "for(",
+    "while ",
+    "while(",
+    "throw ",
+    "await ",
+    "else ",
+    "else{",
+    "case ",
+)
+
+
 def js_def(line: str) -> str:
     """Return the defined function/class/variable name on a JS line, or ''."""
+    s = line.lstrip()
+    if not s or not (s[0].isalpha() or s[0] in "_$"):
+        return ""
+    if s.startswith(_JS_SKIP_PREFIXES):
+        return ""
+    if "(" not in s and "=" not in s and "class" not in s:
+        return ""
     for pat in _JS_DEF_PATS:
         m = pat.match(line)
         if m:
             return m.group(1)
-    m = _JS_METHOD_PAT.match(line)
-    if m and m.group(1) not in JS_CONTROL_KEYWORDS:
-        return m.group(1)
+    if "{" in s:
+        m = _JS_METHOD_PAT.match(line)
+        if m and m.group(1) not in JS_CONTROL_KEYWORDS:
+            return m.group(1)
     return ""
 
 
@@ -249,6 +277,8 @@ def extract_api_calls_from_lines(
     cache: FileCache,
     api_prefixes: tuple[str, ...],
     is_js_file: bool,
+    *,
+    include_enclosing_fn: bool = True,
 ) -> list[ApiCall]:
     """Extract fetch/api calls and literal API URLs from a JS or HTML file."""
     call_pat, _ = _compile_api_pats(api_prefixes)
@@ -282,7 +312,7 @@ def extract_api_calls_from_lines(
                     file=rel,
                     line=lineno,
                     via=via,
-                    enclosing_fn=js_fn_at(fp, lineno, cache) if is_js_file else "",
+                    enclosing_fn=js_fn_at(fp, lineno, cache) if (is_js_file and include_enclosing_fn) else "",
                     is_relative=is_rel,
                     dynamic=dyn is not None,
                 )
@@ -299,9 +329,12 @@ def find_js_symbols(
     exclude_keys: set[str] | None = None,
     exact: bool = False,
     case_sensitive: bool = False,
+    covered_locs: set[tuple[str, int]] | None = None,
+    api_prefixes: tuple[str, ...] = ("/api/",),
 ) -> dict[str, Any]:
     """Search JS/HTML files for function defs, calls, property reads, object keys, and string literals."""
     q = query.lower()
+    needle = query if case_sensitive else q
     excl = exclude_keys or set()
 
     def _match_name(cand: str) -> bool:
@@ -321,6 +354,8 @@ def find_js_symbols(
         rel = rel_path(fp, root)
         is_js = fp.endswith((".js", ".mjs"))
         for lineno, line in enumerate(cache.read_lines(fp), 1):
+            if not (needle in line if case_sensitive else needle in line.lower()):
+                continue
             if is_js:
                 for k in set(_JS_OBJ_KEY_PAT.findall(line)):
                     if _match_name(k) and k not in excl:
@@ -333,7 +368,7 @@ def find_js_symbols(
                 if _match_name(p) and p not in excl and (p, rel, lineno) not in seen_prop:
                     seen_prop.add((p, rel, lineno))
                     props.append({"name": p, "file": rel, "line": lineno})
-            if "/api/" not in line:
+            if not any(pref in line for pref in api_prefixes):
                 cleaned_attr = _HTML_ATTR_STR_PAT.sub("", line)
                 for s in _JS_STR_REF_PAT.findall(cleaned_attr):
                     if _match_name(s) and s not in excl and (s, rel, lineno) not in seen_str:
@@ -348,10 +383,17 @@ def find_js_symbols(
         for fp in files:
             rel = rel_path(fp, root)
             for lineno, line in enumerate(cache.read_lines(fp), 1):
+                if not (needle in line if case_sensitive else needle in line.lower()):
+                    continue
                 if (rel, lineno) in def_lines or js_def(line):
                     continue
                 for n in set(call_pat.findall(line)):
                     calls.append({"name": n, "file": rel, "line": lineno})
+
+    if covered_locs is not None:
+        for bucket in (defs, calls, str_refs, props, obj_keys):
+            for item in bucket:
+                covered_locs.add((item["file"], item["line"]))
 
     def _cap(items: list[dict[str, Any]], lim: int, label: str, trunc: dict[str, int]) -> list[dict[str, Any]]:
         ordered = sorted(
@@ -386,39 +428,71 @@ def extract_js_facts(
     root: Path,
     cache: FileCache,
     config: ProjectConfig,
+    *,
+    mode: str = "check",
+    include_enclosing_fn: bool = False,
 ) -> LayerFacts:
     """Extract JS API calls, DOM defs/refs, handler defs, and window global usage."""
     facts = LayerFacts()
-    def_pats = [
-        re.compile(r"""window\.([a-zA-Z_][a-zA-Z0-9_]*)\s*="""),
-        re.compile(r"""(?:async\s+)?function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\("""),
-    ]
+    need_full = mode == "check"
+    need_find_or_check = mode in ("check", "find")
+    collect_js_defs = bool(config.duplicate_helpers.js) and need_full
+    def_pats = (
+        [
+            re.compile(r"""window\.([a-zA-Z_][a-zA-Z0-9_]*)\s*="""),
+            re.compile(r"""(?:async\s+)?function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\("""),
+        ]
+        if need_full
+        else ()
+    )
     assign_pat = re.compile(r"""\bwindow\.([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)""")
 
     for fp in js_files:
         rel = rel_path(fp, root)
         lines = cache.read_lines(fp)
-        facts.api_calls.extend(extract_api_calls_from_lines(lines, rel, fp, cache, config.api_prefixes, is_js_file=True))
+        if need_find_or_check:
+            facts.api_calls.extend(
+                extract_api_calls_from_lines(
+                    lines,
+                    rel,
+                    fp,
+                    cache,
+                    config.api_prefixes,
+                    is_js_file=True,
+                    include_enclosing_fn=include_enclosing_fn,
+                )
+            )
         for lineno, line in enumerate(lines, 1):
-            for pat in DOM_DEF_PATS:
-                for el_id in pat.findall(line):
-                    facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
-            for pat in DOM_REF_PATS:
-                for el_id in pat.findall(line):
-                    facts.dom_refs.setdefault(el_id, []).append(Location(rel, lineno))
-            for pat in def_pats:
-                for fn in pat.findall(line):
-                    facts.handler_defs.setdefault(fn, []).append(Location(rel, lineno))
-            name = js_def(line)
-            if name:
-                facts.js_defs.setdefault(name, []).append(Location(rel, lineno))
+            if "id" in line:
+                for pat in DOM_DEF_PATS:
+                    for el_id in pat.findall(line):
+                        facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
+            if need_find_or_check and ("getElementById" in line or "querySelector" in line):
+                for pat in DOM_REF_PATS:
+                    for el_id in pat.findall(line):
+                        facts.dom_refs.setdefault(el_id, []).append(Location(rel, lineno))
+            if need_full and ("window." in line or "function" in line):
+                for pat in def_pats:
+                    for fn in pat.findall(line):
+                        facts.handler_defs.setdefault(fn, []).append(Location(rel, lineno))
+            if collect_js_defs:
+                name = js_def(line)
+                if name:
+                    facts.js_defs.setdefault(name, []).append(Location(rel, lineno))
+
+    if not need_full:
+        return facts
 
     # Window global usage (single-pass tokenizer to avoid O(N*M) regex scanning)
     for fp in non_vendor_js + html_files:
         rel = rel_path(fp, root)
+        src = cache.read_text(fp)
+        if "window." not in src:
+            continue
         for lineno, line in enumerate(cache.read_lines(fp), 1):
-            for fn in assign_pat.findall(line):
-                facts.window_defs.setdefault(fn, []).append(Location(rel, lineno))
+            if "window." in line:
+                for fn in assign_pat.findall(line):
+                    facts.window_defs.setdefault(fn, []).append(Location(rel, lineno))
 
     if facts.window_defs:
         html_blob = "\n".join(cache.read_text(fp) for fp in html_files)

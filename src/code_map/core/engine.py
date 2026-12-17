@@ -103,36 +103,70 @@ class CodeMapEngine:
     def _discover(self) -> DiscoveredFiles:
         return discover_files(self.root, self.config)
 
-    def _collect_facts(self, discovered: DiscoveredFiles) -> LayerFacts:
+    def _collect_facts(self, discovered: DiscoveredFiles, *, mode: str = "check") -> LayerFacts:
         facts = LayerFacts()
         html_and_jsp = discovered.html_files + discovered.jsp_files
-        facts.merge(extract_python_facts(discovered.py_files, self.root, self.cache, self.config))
-        facts.merge(
-            extract_js_facts(
-                discovered.js_files,
-                discovered.js_non_vendor_files,
-                html_and_jsp,
-                self.root,
-                self.cache,
-                self.config,
-            )
-        )
-        if discovered.ts_files:
-            facts.merge(extract_ts_facts(discovered.ts_files, self.root, self.cache, self.config))
-        if discovered.java_files or discovered.spring_config_files:
-            facts.merge(
-                extract_java_facts(
-                    discovered.java_files,
-                    discovered.spring_config_files,
-                    self.root,
-                    self.cache,
-                    self.config,
+        if mode == "docs":
+            if discovered.js_files:
+                facts.merge(
+                    extract_js_facts(
+                        discovered.js_files,
+                        discovered.js_non_vendor_files,
+                        html_and_jsp,
+                        self.root,
+                        self.cache,
+                        self.config,
+                        mode="docs",
+                    )
                 )
-            )
-        facts.merge(extract_html_facts(html_and_jsp, self.root, self.cache, self.config))
-        facts.merge(extract_env_shell_facts(discovered.env_files, discovered.shell_files, self.root, self.cache))
-        for adapter in self.framework_adapters:
-            facts.merge(adapter.extract_facts(discovered, self.root, self.cache, self.config))
+            if html_and_jsp:
+                facts.merge(extract_html_facts(html_and_jsp, self.root, self.cache, self.config, mode="docs"))
+            for adapter in self.framework_adapters:
+                facts.merge(adapter.extract_facts(discovered, self.root, self.cache, self.config))
+        else:
+            include_enclosing = mode == "find"
+            if discovered.py_files:
+                facts.merge(extract_python_facts(discovered.py_files, self.root, self.cache, self.config))
+            if discovered.js_files or (mode == "check" and html_and_jsp):
+                facts.merge(
+                    extract_js_facts(
+                        discovered.js_files,
+                        discovered.js_non_vendor_files,
+                        html_and_jsp,
+                        self.root,
+                        self.cache,
+                        self.config,
+                        mode=mode,
+                        include_enclosing_fn=include_enclosing,
+                    )
+                )
+            if discovered.ts_files:
+                facts.merge(
+                    extract_ts_facts(
+                        discovered.ts_files,
+                        self.root,
+                        self.cache,
+                        self.config,
+                        include_enclosing_fn=include_enclosing,
+                    )
+                )
+            if discovered.java_files or discovered.spring_config_files:
+                facts.merge(
+                    extract_java_facts(
+                        discovered.java_files,
+                        discovered.spring_config_files,
+                        self.root,
+                        self.cache,
+                        self.config,
+                    )
+                )
+            if html_and_jsp:
+                facts.merge(extract_html_facts(html_and_jsp, self.root, self.cache, self.config, mode=mode))
+            if discovered.env_files or discovered.shell_files:
+                facts.merge(extract_env_shell_facts(discovered.env_files, discovered.shell_files, self.root, self.cache))
+            for adapter in self.framework_adapters:
+                facts.merge(adapter.extract_facts(discovered, self.root, self.cache, self.config))
+
         if facts.routes:
             seen_routes: set[tuple[str, str, str, int, str]] = set()
             deduped = []
@@ -174,7 +208,7 @@ class CodeMapEngine:
         """Run all cross-layer contract checks."""
         self.cache.clear()
         discovered = self._discover()
-        facts = self._collect_facts(discovered)
+        facts = self._collect_facts(discovered, mode="check")
         wiring = check_wiring(facts, self.config)
         cfg_env = check_config_and_env(facts, discovered, self.cache, self.config)
         return {**wiring, **cfg_env}
@@ -183,7 +217,7 @@ class CodeMapEngine:
         """Check backticked names, paths, routes, and #dom_ids in project documentation."""
         self.cache.clear()
         discovered = self._discover()
-        facts = self._collect_facts(discovered)
+        facts = self._collect_facts(discovered, mode="docs")
         return _run_check_docs(self.root, self.cache, discovered, facts, self.config, doc_files=doc_files)
 
     def _scan_text(
@@ -244,13 +278,48 @@ class CodeMapEngine:
         case_sensitive: bool = False,
     ) -> dict[str, Any]:
         """Trace a query across backend, frontend, settings, env, tests, and docs."""
-        if len(query.strip()) < MIN_QUERY_LEN:
-            return {
-                "query": query,
-                "error": f"query too short (min {MIN_QUERY_LEN} chars): every file would match",
-            }
+        return self.find_many([query], limit=limit, exact=exact, case_sensitive=case_sensitive)[0]
+
+    def find_many(
+        self,
+        queries: list[str],
+        limit: int = 40,
+        exact: bool = False,
+        case_sensitive: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Trace multiple queries sharing discovery, file cache, and extracted facts."""
         self.cache.clear()
-        return self._find_inner(query, limit=limit, exact=exact, case_sensitive=case_sensitive)
+        has_valid = any(len(q.strip()) >= MIN_QUERY_LEN for q in queries)
+        discovered: DiscoveredFiles | None = None
+        facts: LayerFacts | None = None
+        static_settings: set[str] | None = None
+        if has_valid:
+            discovered = self._discover()
+            facts = self._collect_facts(discovered, mode="find")
+            static_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
+
+        out: list[dict[str, Any]] = []
+        for q in queries:
+            if len(q.strip()) < MIN_QUERY_LEN:
+                out.append(
+                    {
+                        "query": q,
+                        "error": f"query too short (min {MIN_QUERY_LEN} chars): every file would match",
+                    }
+                )
+            else:
+                out.append(
+                    self._find_inner(
+                        q,
+                        limit=limit,
+                        exact=exact,
+                        case_sensitive=case_sensitive,
+                        discovered=discovered,
+                        facts=facts,
+                        static_settings=static_settings,
+                    )
+                )
+        return out
 
     def _find_inner(
         self,
@@ -258,11 +327,19 @@ class CodeMapEngine:
         limit: int = 40,
         exact: bool = False,
         case_sensitive: bool = False,
+        discovered: DiscoveredFiles | None = None,
+        facts: LayerFacts | None = None,
+        static_settings: set[str] | None = None,
     ) -> dict[str, Any]:
         q = query.lower()
         needle = query if case_sensitive else q
         text_pat = exact_text_pattern(query, case_sensitive=case_sensitive) if exact else None
-        discovered = self._discover()
+        if discovered is None:
+            discovered = self._discover()
+        if facts is None:
+            facts = self._collect_facts(discovered, mode="find")
+        if static_settings is None:
+            static_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
 
         def _match(cand: str) -> bool:
             if case_sensitive:
@@ -293,10 +370,7 @@ class CodeMapEngine:
             if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
         ]
 
-        facts = self._collect_facts(discovered)
-
         # Settings (if configured via [settings].sources or Spring application.{properties,yml})
-        static_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
         known_settings = static_settings | facts.config_defs
         matched_keys = sorted(
             (k for k in known_settings if _match(k)),
@@ -411,6 +485,7 @@ class CodeMapEngine:
             }
 
         sub_lim = 0 if limit <= 0 else (15 if limit == 40 else limit)
+        covered_all: set[tuple[str, int]] = {(x["file"], x["line"]) for x in py_path_refs}
         js_res = find_js_symbols(
             query,
             web_files,
@@ -420,6 +495,8 @@ class CodeMapEngine:
             exclude_keys=set(matched_keys) | set(dom_ids.keys()) | set(onclicks.keys()),
             exact=exact,
             case_sensitive=case_sensitive,
+            covered_locs=covered_all,
+            api_prefixes=self.config.api_prefixes,
         )
         py_res = find_python_symbols(
             query,
@@ -430,6 +507,7 @@ class CodeMapEngine:
             exclude_dict_keys=set(matched_keys),
             exact=exact,
             case_sensitive=case_sensitive,
+            covered_locs=covered_all,
         )
         java_res = (
             find_java_symbols(
@@ -440,6 +518,7 @@ class CodeMapEngine:
                 limit=limit,
                 exact=exact,
                 case_sensitive=case_sensitive,
+                covered_locs=covered_all,
             )
             if java_files
             else {"definitions": [], "calls": [], "imports": [], "truncated": {}}
@@ -489,11 +568,12 @@ class CodeMapEngine:
             "python": py_res,
             "java": java_res,
             "tests": tests_list,
-            "tests_total": tests_total,
             "env": env_hits,
             "other": other_hits,
             "truncated": truncated,
         }
+        if tests_total > 0:
+            res["tests_total"] = tests_total
 
         res["text"] = (
             self._scan_text(
@@ -516,7 +596,15 @@ class CodeMapEngine:
         # Dotted fallback (`obj.attr` -> `attr`)
         m = _DOTTED_PAT.fullmatch(query)
         if m and not _has_structured(res) and m.group(1).lower() not in _FILE_EXTS:
-            sub = self._find_inner(m.group(1), limit=limit, exact=exact, case_sensitive=case_sensitive)
+            sub = self._find_inner(
+                m.group(1),
+                limit=limit,
+                exact=exact,
+                case_sensitive=case_sensitive,
+                discovered=discovered,
+                facts=facts,
+                static_settings=static_settings,
+            )
             sub["query"] = query
             sub["note"] = (
                 f"no symbol named '{query}': showing '{m.group(1)}' "
@@ -525,20 +613,27 @@ class CodeMapEngine:
             return sub
 
         # Unclassified lines (comments, docstrings, HTML text) for 100% recall
+        res["unclassified"] = []
         if not res["text"]:
-            covered = set(_iter_locs(res))
-            unc = [
-                t
-                for t in self._scan_text(
-                    needle,
-                    py_files + web_files + java_files,
-                    limit=0,
-                    text_pat=text_pat,
-                    case_sensitive=case_sensitive,
-                )
-                if (t["file"], t["line"]) not in covered
-            ]
-            res["unclassified_total"] = len(unc)
-            res["unclassified"] = unc if limit <= 0 else unc[:sub_lim]
+            covered_all.update(_iter_locs(res))
+            unc: list[dict[str, Any]] = []
+            unc_total = 0
+            for fp in py_files + web_files + java_files:
+                rel = rel_path(fp, self.root)
+                for lineno, line in enumerate(self.cache.read_lines(fp), 1):
+                    if (rel, lineno) in covered_all:
+                        continue
+                    matched = (
+                        bool(text_pat.search(line))
+                        if text_pat is not None
+                        else (needle in line if case_sensitive else needle in line.lower())
+                    )
+                    if matched:
+                        unc_total += 1
+                        if limit <= 0 or len(unc) < sub_lim:
+                            unc.append({"file": rel, "line": lineno, "text": line.strip()[:140]})
+            if unc_total:
+                res["unclassified"] = unc
+                res["unclassified_total"] = unc_total
 
         return res

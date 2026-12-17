@@ -103,17 +103,34 @@ def extract_ts_facts(
     root: Path,
     cache: FileCache,
     config: ProjectConfig,
+    *,
+    include_enclosing_fn: bool = False,
 ) -> LayerFacts:
     """Extract fetch() API calls, JS/TS definitions, and process.env.* reads."""
     facts = LayerFacts()
+    collect_defs = bool(config.duplicate_helpers.js)
     for fp in ts_files:
         rel = rel_path(fp, root)
         src = cache.read_text(fp)
-        lines = cache.read_lines(fp)
-        facts.api_calls.extend(
-            extract_api_calls_from_lines(lines, rel, fp, cache, config.api_prefixes, is_js_file=True)
-        )
+        has_api = any(p in src for p in config.api_prefixes)
         has_env = "process.env" in src
+        if not has_api and not has_env and not collect_defs:
+            continue
+        lines = cache.read_lines(fp)
+        if has_api:
+            facts.api_calls.extend(
+                extract_api_calls_from_lines(
+                    lines,
+                    rel,
+                    fp,
+                    cache,
+                    config.api_prefixes,
+                    is_js_file=True,
+                    include_enclosing_fn=include_enclosing_fn,
+                )
+            )
+        if not has_env and not collect_defs:
+            continue
         for lineno, line in enumerate(lines, 1):
             if has_env and "process.env" in line:
                 keys: set[str] = set(_ENV_DOT_PAT.findall(line))
@@ -125,11 +142,12 @@ def extract_ts_facts(
                             keys.add(ident)
                 for k in sorted(keys):
                     facts.env_reads.setdefault(k, []).append(Location(rel, lineno))
-            name = js_def(line)
-            if not name:
-                m = _TS_FN_PAT.match(line) or _TS_CONST_FN_PAT.match(line)
-                if m:
-                    name = m.group(1)
-            if name:
-                facts.js_defs.setdefault(name, []).append(Location(rel, lineno))
+            if collect_defs:
+                name = js_def(line)
+                if not name:
+                    m = _TS_FN_PAT.match(line) or _TS_CONST_FN_PAT.match(line)
+                    if m:
+                        name = m.group(1)
+                if name:
+                    facts.js_defs.setdefault(name, []).append(Location(rel, lineno))
     return facts

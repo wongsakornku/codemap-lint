@@ -112,11 +112,8 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
         lines.append("[py_defs]")
         for d in py["definitions"]:
             lines.append(f"  {d['kind']} {d['name']} -> {d['file']}:{d['line']}")
-    if py.get("calls"):
-        lines.append("[py_calls]")
-        for c in py["calls"]:
-            lines.append(f"  {c['name']}() -> {c['file']}:{c['line']}")
     for key, title, fmt_key in (
+        ("calls", "[py_calls]", lambda n: f"{n}()"),
         ("attrs", "[py_attrs]", lambda n: f".{n}"),
         ("const_refs", "[py_const_refs]", lambda n: n),
         ("dict_keys", "[py_dict_keys]", lambda n: f'"{n}"'),
@@ -149,14 +146,17 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
         lines.append("[java_defs]")
         for d in java["definitions"]:
             lines.append(f"  {d['kind']} {d['name']} -> {d['file']}:{d['line']}")
-    if java.get("calls"):
-        lines.append("[java_calls]")
-        for c in java["calls"]:
-            lines.append(f"  {c['name']}() -> {c['file']}:{c['line']}")
-    if java.get("imports"):
-        lines.append("[java_imports]")
-        for imp in java["imports"]:
-            lines.append(f"  {imp['name']} -> {imp['file']}:{imp['line']}")
+    for key, title, fmt_key in (
+        ("calls", "[java_calls]", lambda n: f"{n}()"),
+        ("imports", "[java_imports]", lambda n: n),
+    ):
+        if java.get(key):
+            lines.append(title)
+            by_name = defaultdict(list)
+            for item in java[key]:
+                by_name[item["name"]].append(item)
+            for n, locs in by_name.items():
+                lines.append(f"  {fmt_key(n)}: {format_locs(locs)}")
 
     if res.get("text"):
         lines.append("[text]")
@@ -186,8 +186,14 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
 
     if res.get("other"):
         lines.append("[other] (docs, scripts, configs)")
+        per_file_other: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for t in res["other"]:
-            lines.append(f"  {t['file']}:{t['line']}: {t['text']}")
+            per_file_other[t["file"]].append(t)
+        for f, items_f in per_file_other.items():
+            for t in items_f[:2]:
+                lines.append(f"  {t['file']}:{t['line']}: {t['text']}")
+            if len(items_f) > 2:
+                lines.append(f"  {f}: (+{len(items_f) - 2} more hits)")
 
     if len(lines) == 1:
         lines.append("(no matches)")

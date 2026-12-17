@@ -150,41 +150,62 @@ def extract_html_facts(
     root: Path,
     cache: FileCache,
     config: ProjectConfig,
+    *,
+    mode: str = "check",
 ) -> LayerFacts:
     """Extract inline events, DOM ids/refs, API calls, Jinja2 includes, and inline JS defs."""
     facts = LayerFacts()
-    def_pats = [
-        re.compile(r"""window\.([a-zA-Z_][a-zA-Z0-9_]*)\s*="""),
-        re.compile(r"""(?:async\s+)?function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\("""),
-    ]
-    ui_attr_pat = re.compile(r"""(?:id|name|data-key)=["']([a-zA-Z0-9_-]+)["']""")
+    need_full = mode == "check"
+    need_find_or_check = mode in ("check", "find")
+    collect_js_defs = bool(config.duplicate_helpers.js) and need_full
+    def_pats = (
+        [
+            re.compile(r"""window\.([a-zA-Z_][a-zA-Z0-9_]*)\s*="""),
+            re.compile(r"""(?:async\s+)?function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\("""),
+        ]
+        if need_full
+        else ()
+    )
 
     for fp in html_files:
         rel = rel_path(fp, root)
         lines = cache.read_lines(fp)
-        facts.api_calls.extend(
-            extract_api_calls_from_lines(_html_script_lines(lines), rel, fp, cache, config.api_prefixes, is_js_file=False)
-        )
-        facts.api_calls.extend(_html_template_api_calls(lines, rel, config.api_prefixes))
+        if need_find_or_check:
+            facts.api_calls.extend(
+                extract_api_calls_from_lines(
+                    _html_script_lines(lines),
+                    rel,
+                    fp,
+                    cache,
+                    config.api_prefixes,
+                    is_js_file=False,
+                    include_enclosing_fn=False,
+                )
+            )
+            facts.api_calls.extend(_html_template_api_calls(lines, rel, config.api_prefixes))
         for lineno, line in enumerate(lines, 1):
-            for fn in HTML_EVENT_PAT.findall(line):
-                if fn not in _EVENT_KEYWORDS:
-                    facts.event_refs.setdefault(fn, []).append(Location(rel, lineno))
-            for pat in def_pats:
-                for fn in pat.findall(line):
-                    facts.handler_defs.setdefault(fn, []).append(Location(rel, lineno))
-            for pat in DOM_DEF_PATS:
-                for el_id in pat.findall(line):
-                    facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
-            for pat in DOM_REF_PATS:
-                for el_id in pat.findall(line):
-                    facts.dom_refs.setdefault(el_id, []).append(Location(rel, lineno))
-            for _kind, target in _JINJA_INC_RE.findall(line):
-                facts.template_includes.append({"name": target, "file": rel, "line": lineno})
-            for attr_val in ui_attr_pat.findall(line):
-                facts.config_ui.setdefault(attr_val, []).append(Location(rel, lineno))
-                facts.config_ui.setdefault(attr_val.replace("-", "_"), []).append(Location(rel, lineno))
-            name = js_def(line)
-            if name:
-                facts.js_defs.setdefault(name, []).append(Location(rel, lineno))
+            if "id" in line:
+                for pat in DOM_DEF_PATS:
+                    for el_id in pat.findall(line):
+                        facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
+            if need_find_or_check:
+                if "on" in line:
+                    for fn in HTML_EVENT_PAT.findall(line):
+                        if fn not in _EVENT_KEYWORDS:
+                            facts.event_refs.setdefault(fn, []).append(Location(rel, lineno))
+                if "getElementById" in line or "querySelector" in line:
+                    for pat in DOM_REF_PATS:
+                        for el_id in pat.findall(line):
+                            facts.dom_refs.setdefault(el_id, []).append(Location(rel, lineno))
+                if "{%" in line:
+                    for _kind, target in _JINJA_INC_RE.findall(line):
+                        facts.template_includes.append({"name": target, "file": rel, "line": lineno})
+            if need_full and ("window." in line or "function" in line):
+                for pat in def_pats:
+                    for fn in pat.findall(line):
+                        facts.handler_defs.setdefault(fn, []).append(Location(rel, lineno))
+            if collect_js_defs:
+                name = js_def(line)
+                if name:
+                    facts.js_defs.setdefault(name, []).append(Location(rel, lineno))
     return facts

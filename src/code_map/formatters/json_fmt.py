@@ -22,4 +22,6 @@ def _prune_empty(obj: Any) -> Any:
 
 def format_json(data: Any, *, compact: bool = True) -> str:
     payload = _prune_empty(data) if compact else data
+    if compact:
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     return json.dumps(payload, indent=2, ensure_ascii=False)

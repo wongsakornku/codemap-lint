@@ -41,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--exact", action="store_true", help="Match whole-word / exact symbol names in --find")
     ap.add_argument("-s", "--case-sensitive", action="store_true", help="Case-sensitive matching in --find")
     ap.add_argument("--strict", action="store_true", help="Exit 1 on info findings as well as errors in --check")
+    ap.add_argument("-q", "--errors-only", action="store_true", help="Hide info findings in --check output")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     return ap
 
@@ -76,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.find:
         queries = [q.strip() for q in args.find.split(",") if q.strip()] or [args.find]
         if len(queries) > 1:
-            results = [engine.find(q, limit=limit, exact=args.exact, case_sensitive=args.case_sensitive) for q in queries]
+            results = engine.find_many(queries, limit=limit, exact=args.exact, case_sensitive=args.case_sensitive)
             print(
                 format_json(results)
                 if args.as_json
@@ -89,9 +90,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Default or --check
     res = engine.check()
-    print(format_json(res) if args.as_json else format_check(res))
     has_errors = any(bool(res.get(k)) for k in ERROR_KEYS)
     has_info = any(bool(res.get(k)) for k in INFO_KEYS)
+    out_res = {k: v for k, v in res.items() if k not in INFO_KEYS} if args.errors_only else res
+    print(format_json(out_res) if args.as_json else format_check(out_res))
     if has_errors or (args.strict and has_info):
         return 1
     return 0

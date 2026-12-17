@@ -304,6 +304,7 @@ def find_java_symbols(
     limit: int = 40,
     exact: bool = False,
     case_sensitive: bool = False,
+    covered_locs: set[tuple[str, int]] | None = None,
 ) -> dict[str, Any]:
     """Search Java/Kotlin files for class/method definitions, calls, and imports."""
     q = query.lower()
@@ -351,6 +352,11 @@ def find_java_symbols(
                 for cname in {m.group(1) or m.group(2) for m in call_pat.finditer(line)}:
                     if _match_name(cname):
                         calls.append({"name": cname, "file": rel, "line": lineno})
+
+    if covered_locs is not None:
+        for bucket in (defs, calls, imports):
+            for item in bucket:
+                covered_locs.add((item["file"], item["line"]))
 
     def _cap(items: list[dict[str, Any]], lim: int, label: str, trunc: dict[str, int]) -> list[dict[str, Any]]:
         def _rank(name_val: str) -> int:

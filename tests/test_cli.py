@@ -109,3 +109,21 @@ class CLITests(FakeRepoTestCase):
         chk = self._run_cli("--check", "--json")
         self.assertEqual(chk.returncode, 0)
         self.assertEqual(json.loads(chk.stdout), {})
+
+    def test_cli_errors_only_and_compact_find_json(self) -> None:
+        self.write("mod.py", "def my_helper():\n    return 1\n")
+        self.write(".env.example", "DEAD_VAR=1\n")
+
+        quiet_chk = self._run_cli("--check", "--errors-only")
+        self.assertEqual(quiet_chk.returncode, 0)
+        self.assertEqual(quiet_chk.stdout.strip(), "OK (0 wiring issues)")
+
+        quiet_strict = self._run_cli("--check", "-q", "--strict", "--json")
+        self.assertEqual(quiet_strict.returncode, 1)
+        self.assertEqual(json.loads(quiet_strict.stdout), {})
+
+        fnd = self._run_cli("--find", "my_helper", "--exact", "--json")
+        self.assertEqual(fnd.returncode, 0)
+        data = json.loads(fnd.stdout)
+        self.assertNotIn("tests_total", data)
+        self.assertNotIn("unclassified_total", data)

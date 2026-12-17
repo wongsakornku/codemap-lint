@@ -87,10 +87,12 @@ class ApiCall:
             "line": self.line,
             "raw": self.raw,
             "norm": self.norm,
-            "method": self.method,
             "via": self.via,
-            "dynamic": self.dynamic,
         }
+        if self.method is not None:
+            out["method"] = self.method
+        if self.dynamic:
+            out["dynamic"] = True
         if self.enclosing_fn:
             out["fn"] = self.enclosing_fn
         return out
