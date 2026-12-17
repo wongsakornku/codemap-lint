@@ -93,3 +93,19 @@ class CLITests(FakeRepoTestCase):
         data = json.loads(res.stdout)
         defs = [d["name"] for d in data["python"]["definitions"]]
         self.assertEqual(defs, ["PORT"])
+
+    def test_cli_json_prunes_empty_sections(self) -> None:
+        self.write("Foo.java", "class Foo {\n    void run() {}\n}\n")
+
+        fnd = self._run_cli("--find", "run", "--exact", "--json")
+        self.assertEqual(fnd.returncode, 0)
+        data = json.loads(fnd.stdout)
+        self.assertEqual(data["query"], "run")
+        self.assertIn("java", data)
+        self.assertEqual([d["name"] for d in data["java"]["definitions"]], ["Foo.run"])
+        for empty_key in ("python", "js", "routes", "fetches", "html", "dom_ids", "env", "tests"):
+            self.assertNotIn(empty_key, data)
+
+        chk = self._run_cli("--check", "--json")
+        self.assertEqual(chk.returncode, 0)
+        self.assertEqual(json.loads(chk.stdout), {})

@@ -40,6 +40,13 @@ uvx --from git+https://github.com/wongsakornku/codemap-lint codemap --check
 ```
 
 > **Agent Sandbox tip:** When an AI coding agent runs inside a restricted sandbox where directories outside the active workspace aren't mounted, install non-editably (`pip install /path/to/codemap-lint` or `pip install git+https://github.com/wongsakornku/codemap-lint.git`) instead of `pip install -e ...` so `codemap` works immediately inside any project environment.
+>
+> **Standalone `zipapp` for Node / Java / non-Python environments:**
+> ```bash
+> git clone https://github.com/wongsakornku/codemap-lint.git
+> python3 -m zipapp codemap-lint/src -p "/usr/bin/env python3" -m "code_map.cli:main" -c -o ~/.local/bin/codemap
+> chmod +x ~/.local/bin/codemap
+> ```
 
 ---
 
@@ -65,10 +72,16 @@ codemap --outline app/routes.py
 
 Traces a symbol, API route, DOM ID, config key, env var, or free-text string across Python AST, JS, HTML/Jinja2, `.env.example`, shell scripts, tests, and docs — with `[unclassified]` fallback for 100% recall.
 
+- Use `--exact` for whole-word matching and `-s` / `--case-sensitive` for short or uppercase identifiers (e.g. `PORT`).
+- Use `--root <subdir>` to scope searches to a single subproject inside a monorepo.
+- Use `--json` for structured output (empty sections are omitted automatically to save agent tokens).
+
 ```bash
 codemap --find /api/orders
 codemap --find on_message --exact
+codemap --find PORT --exact -s
 codemap --find create_order,OrderService --all
+codemap --root services/orders --find OrderService --json
 ```
 
 ```text
@@ -148,7 +161,7 @@ See [docs/agent-templates.md](docs/agent-templates.md) for the full template.
 
 ## Zero Config by Default (Optional `.codemap.toml`)
 
-`codemap` auto-discovers your repository layout from the project root while respecting `.gitignore` (plus `.venv`, `node_modules`, `__pycache__`, `dist`, `build`, `vendor/`).
+`codemap` auto-discovers your repository layout from the project root while respecting `.gitignore` (plus `.venv`, `node_modules`, `__pycache__`, `dist`, `build`, `vendor/`, AI/Git worktree directories like `.worktrees` and `.<tool>/worktrees`, and generated minified/HTML bundles).
 
 Need multi-service boundaries, static settings key validation, or CI baselines? Add `.codemap.toml` or `[tool.codemap]` in `pyproject.toml`. See [docs/configuration.md](docs/configuration.md).
 
@@ -166,7 +179,7 @@ Need multi-service boundaries, static settings key validation, or CI baselines? 
 
 - **Python + Web:** FastAPI (`@app` / `APIRouter` / `include_router` / `add_api_route`), Flask (`Blueprint`), HTML/Jinja2, Vanilla JS, `.env.example`, `*.sh`
 - **Next.js (TS/React):** App Router `app/api/**/route.{ts,tsx,js}` ↔ `fetch('/api/...')`, `--outline` for `.tsx`/`.ts` (`component`, `hook`, `fn`, `interface`, `type`), `process.env.*` ↔ `.env.example`
-- **Java / Kotlin / Spring Boot:** `--outline` `.java` & `.kt` classes/methods/functions/annotations, `@RequestMapping` / `@GetMapping` / `@PostMapping` ↔ Thymeleaf (`th:action` / `th:href`) / JSP / JS `fetch()`, `@Value("${...}")` ↔ `application.properties` / `application.yml`
+- **Java / Kotlin / Spring Boot & WebFlux:** `--outline` `.java` & `.kt` classes/methods/functions/annotations, `@RequestMapping` / `@GetMapping` / `@PostMapping`, Spring WebFlux (`RouterFunctions.route()`, Kotlin `router {}` DSL, and JVM `::method` references) ↔ Thymeleaf (`th:action` / `th:href`) / JSP / JS `fetch()`, `@Value("${...}")` ↔ `application.properties` / `application.yml`
 
 ---
 
