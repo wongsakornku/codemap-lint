@@ -1,28 +1,52 @@
-# codemap
+# codemap-lint
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)](#why-codemap)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)](#why-codemap-lint-how-it-compares)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/wongsakornku/codemap-lint/ci.yml?label=CI)](#github-actions-ci)
 
-**Zero-Dependency Cross-Layer Code Map & Wiring Linter for AI Coding Agents**
+**Zero-dependency cross-layer wiring linter & instant code outline for humans and AI coding agents.**
 
-Pure Python 3.11+ standard library (uses built-in `tomllib` — no `tomli` or third-party packages). Zero database, zero cache — runs live in ~70–160 ms directly on your repository across **Python (FastAPI / Flask)**, **Node.js (Express / Fastify / Hono / Vite)**, **Next.js (TS/React)**, **Vue**, **Go (Gin / Echo / Chi / Fiber / net/http)**, **Java / Kotlin (Spring Boot & WebFlux)**, and **HTML templates with HTMX**.
+Runs in **~70–160 ms** using only the **Python 3.11+ standard library** (including built-in `tomllib`)—no database, no cache folder, no AST indexing daemon. Scans live across **Python (FastAPI / Flask)**, **Node.js (Express / Fastify / Hono / Vite)**, **Next.js (TS/React)**, **Vue**, **Go (Gin / Echo / Chi / Fiber / net/http)**, **Java / Kotlin (Spring Boot & WebFlux)**, and **HTML templates with HTMX**.
+
+Compilers and import linters catch broken imports. **`codemap-lint` catches broken string bridges**—the API routes (`fetch`, Axios, HTMX, Thymeleaf, JSP ↔ FastAPI, Flask, Express/Fastify/Hono, Next.js App Router, Go, Spring Boot & WebFlux), HTML `#id` / `hx-target` hooks, inline event handlers, env/config keys, and documentation references that AI agents silently break when editing one layer without updating the other.
+
+```text
+$ codemap --check
+unmapped_fetches:
+  /api/orders/export -> static/js/orders.js:31
+method_mismatches:
+  DELETE /api/orders (allowed: GET,POST) -> static/js/orders.js:42
+missing_dom_ids:
+  #order-total: static/js/orders.js:58
+missing_onclick_handlers:
+  exportCsv: templates/orders.html:19
+```
+
+Drop it into `CLAUDE.md` or `AGENTS.md` so your coding agent verifies cross-layer wiring immediately after every edit—no build or index rebuild required.
 
 ---
 
-## Why `codemap`?
+## Why `codemap-lint`? (How it compares)
 
-Traditional Repo Maps and Knowledge Graphs (Aider Repo Map, Tree-sitter call graphs, LSP, embedding indexes) excel at AST symbol graphs within one language, **but miss the string-literal bridges that hold web apps together**:
+`codemap-lint` is designed to sit alongside—not replace—heavier AST graphs and module-boundary linters.
 
-| Capability | Repo Map / Tree-sitter / Graph | `codemap` |
-|---|---|---|
-| **Cross-layer string bridges** (`fetch` / Axios / HTMX / Thymeleaf ↔ FastAPI, Flask, Express/Fastify/Hono, Next.js App Router, Go, Spring Boot & WebFlux) | Misses string-literal URLs & template concatenations | First-class polyglot route ↔ request & HTTP method verification |
-| **Templates, DOM & Proxy wiring** (HTML / Vue / HTMX `onclick`, `#id`, `hx-target` + Vite `server.proxy`) | Separate parsers, unlinked | Flags broken handlers & missing DOM IDs; safely downgrades frontend-only proxied calls without masking local backend routes |
-| **Env & Config contracts** (`process.env` / `os.Getenv` / `@Value` ↔ `.env.example`, `application.properties` / `application.yml`) | Text search only | Flags undeclared env reads, unused examples, and missing config keys in the same live scan |
-| **Cache / DB / Index warm-up** | Requires cache or graph rebuilds that go stale mid-edit | **Zero cache** — always reflects live files on disk |
-| **Dependencies** | Tree-sitter grammars, embeddings, or Node/JVM runtimes | **Pure Python 3.11+ stdlib** (`uvx` / `pip` in <1s) |
-| **Wiring & Docs Linter** | Navigation only | `--check` & `--check-docs` fail CI on broken links or stale agent docs |
+| Capability | **codemap-lint** | **CodeGraph** | **Aider Repo Map** | **import-linter / ArchUnit** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Primary goal** | Catch cross-layer wiring & doc drift + fast outline | Deep AST call-graph & impact queries via MCP | Rank & summarize symbols for LLM context | Enforce module import boundaries |
+| **Dependencies** | **None** (Python 3.11+ stdlib) | Standalone binary / runtime | `tree-sitter` & Python deps | Language-specific package |
+| **Cache / Index required** | **No** (live scan) | Yes (local index DB + watcher) | Built per session | Generally no |
+| **Typical scan speed** | **~70–160 ms** | Sub-second after initial index | Depends on repo size | Fast (single-language) |
+| **Cross-layer string bridges** *(Route↔Fetch/Axios/HTMX, HTML `#id`↔JS, Env/Config)* | **Yes** | Limited (focuses on AST symbols) | No | No (imports only) |
+| **Docs vs. code drift (`--check-docs`)** | **Yes** | No | No | No |
+| **CI exit-code gating (`--check`)** | **Yes** | No (query tool) | No (prompt context) | Yes |
+
+## When to use `codemap-lint`
+
+- **Use `codemap-lint` when:** you want an instant CI check (`--check`), a doc-drift detector (`--check-docs`), or a zero-setup outline/search (`--outline`, `--find`) that catches broken string references between frontend, backend, config, and docs—and works straight from `CLAUDE.md` / `AGENTS.md` after agent edits with no build or index wait.
+- **Use CodeGraph when:** your coding agent needs deep multi-hop AST call-graph traversal and impact analysis across a large codebase.
+- **Use Aider Repo Map when:** you want PageRank-weighted symbol summaries injected directly into an LLM prompt.
+- **Use import-linter / ArchUnit when:** you need strict architectural layering rules on same-language `import` statements.
 
 ---
 
