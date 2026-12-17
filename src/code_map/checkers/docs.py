@@ -25,7 +25,11 @@ def _doc_corpus(discovered: DiscoveredFiles, cache: FileCache, root: Path) -> tu
         discovered.py_files
         + discovered.py_test_files
         + discovered.html_files
+        + discovered.jsp_files
         + discovered.js_files
+        + discovered.ts_files
+        + discovered.java_files
+        + discovered.spring_config_files
         + discovered.css_files
         + [fp for fp in discovered.other_files if not fp.endswith(".md")]
     )

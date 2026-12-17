@@ -226,6 +226,12 @@ class DiscoveredFiles:
     html_files: list[str] = field(default_factory=list)
     js_files: list[str] = field(default_factory=list)
     js_non_vendor_files: list[str] = field(default_factory=list)
+    ts_files: list[str] = field(default_factory=list)
+    ts_test_files: list[str] = field(default_factory=list)
+    java_files: list[str] = field(default_factory=list)
+    java_test_files: list[str] = field(default_factory=list)
+    jsp_files: list[str] = field(default_factory=list)
+    spring_config_files: list[str] = field(default_factory=list)
     css_files: list[str] = field(default_factory=list)
     env_files: list[str] = field(default_factory=list)
     shell_files: list[str] = field(default_factory=list)
@@ -235,4 +241,8 @@ class DiscoveredFiles:
 
     @property
     def web_files(self) -> list[str]:
-        return self.html_files + self.js_files
+        return self.html_files + self.js_files + self.ts_files + self.jsp_files
+
+    @property
+    def all_test_files(self) -> list[str]:
+        return self.py_test_files + self.ts_test_files + self.java_test_files

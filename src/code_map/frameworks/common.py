@@ -13,8 +13,10 @@ def normalize_api_path(path: str) -> str:
     p = re.sub(r"\$\{[a-zA-Z0-9_]*qs[^}]*\}$", "", p)
     # JS template expressions ${id} -> {}
     p = re.sub(r"\$\{[^}]+\}", "{}", p)
-    # FastAPI/OpenAPI params {item_id} -> {}
+    # FastAPI/OpenAPI/Spring params {item_id} -> {}
     p = re.sub(r"\{[^}]+\}", "{}", p)
+    # Next.js App Router params [id], [...slug], [[...slug]] -> {}
+    p = re.sub(r"\[(?:\[?\.\.\.)?[^\]]+\]\]?", "{}", p)
     # Flask/Werkzeug params <int:item_id> or <item_id> -> {}
     p = re.sub(r"<[^>]+>", "{}", p)
     return p.rstrip("/") or "/"

@@ -10,6 +10,25 @@ from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig
 
 
+_BUILTIN_RUNTIME_ENV = frozenset(
+    {
+        "NODE_ENV",
+        "NEXT_RUNTIME",
+        "VERCEL",
+        "VERCEL_URL",
+        "CI",
+        "PORT",
+        "HOST",
+        "PWD",
+        "HOME",
+        "PATH",
+        "USER",
+        "TZ",
+        "DEBUG",
+    }
+)
+
+
 def _one_edit(a: str, b: str) -> bool:
     """Return True if Levenshtein distance is 1 or one adjacent transposition."""
     if a == b or abs(len(a) - len(b)) > 1:
@@ -32,6 +51,16 @@ def check_config_and_env(
     """Check .env.example usage, opt-in config keys/typos, and opt-in duplicate helpers."""
     unused_env_example = sorted(
         k for k in facts.env_decls if k not in facts.env_reads and k not in facts.env_sh
+    )
+    base_undeclared_env = config.baseline.get("undeclared_env_reads", set())
+    undeclared_env_reads = (
+        sorted(
+            k
+            for k in facts.env_reads
+            if k not in facts.env_decls and k not in _BUILTIN_RUNTIME_ENV and k not in base_undeclared_env
+        )
+        if facts.env_decls
+        else []
     )
 
     base_unknown = config.baseline.get("unknown_setting_reads", set())
@@ -83,6 +112,7 @@ def check_config_and_env(
         "unknown_setting_reads": unknown_setting_reads,
         "unused_settings": unused_settings,
         "unused_env_example": unused_env_example,
+        "undeclared_env_reads": undeclared_env_reads,
         "suspected_setting_typos": suspected_setting_typos,
         "duplicate_helpers": dict(sorted(duplicate_helpers.items())),
     }

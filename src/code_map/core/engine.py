@@ -16,8 +16,11 @@ from code_map.discovery import discover_files, rel_path
 from code_map.frameworks.common import normalize_api_path
 from code_map.frameworks.fastapi import FastAPIAdapter, fastapi_route_label
 from code_map.frameworks.flask import FlaskAdapter, flask_route_label
+from code_map.frameworks.nextjs import NextJSAdapter, nextjs_route_path
+from code_map.frameworks.spring import SpringBootAdapter
 from code_map.parsers.env_shell import extract_env_shell_facts
 from code_map.parsers.html_jinja import extract_html_facts, outline_html
+from code_map.parsers.java_spring import extract_java_facts, find_java_symbols, outline_java
 from code_map.parsers.js_vanilla import extract_js_facts, find_js_symbols, outline_js
 from code_map.parsers.python_ast import (
     exact_text_pattern,
@@ -26,6 +29,7 @@ from code_map.parsers.python_ast import (
     find_python_symbols,
     outline_python,
 )
+from code_map.parsers.ts_react import extract_ts_facts, outline_ts_react
 
 MIN_QUERY_LEN = 3
 
@@ -42,6 +46,7 @@ INFO_KEYS: tuple[str, ...] = (
     "unused_settings",
     "unused_window_handlers",
     "unused_env_example",
+    "undeclared_env_reads",
     "suspected_setting_typos",
     "duplicate_helpers",
 )
@@ -83,7 +88,7 @@ def _has_structured(res: dict[str, Any]) -> bool:
         )
     ):
         return True
-    return any(v for sec in ("js", "python") for k, v in (res.get(sec) or {}).items() if k != "truncated")
+    return any(v for sec in ("js", "python", "java") for k, v in (res.get(sec) or {}).items() if k != "truncated")
 
 
 class CodeMapEngine:
@@ -93,25 +98,38 @@ class CodeMapEngine:
         self.root = root.resolve()
         self.config = config if config is not None else load_config(self.root)
         self.cache = FileCache()
-        self.framework_adapters = (FastAPIAdapter(), FlaskAdapter())
+        self.framework_adapters = (FastAPIAdapter(), FlaskAdapter(), NextJSAdapter(), SpringBootAdapter())
 
     def _discover(self) -> DiscoveredFiles:
         return discover_files(self.root, self.config)
 
     def _collect_facts(self, discovered: DiscoveredFiles) -> LayerFacts:
         facts = LayerFacts()
+        html_and_jsp = discovered.html_files + discovered.jsp_files
         facts.merge(extract_python_facts(discovered.py_files, self.root, self.cache, self.config))
         facts.merge(
             extract_js_facts(
                 discovered.js_files,
                 discovered.js_non_vendor_files,
-                discovered.html_files,
+                html_and_jsp,
                 self.root,
                 self.cache,
                 self.config,
             )
         )
-        facts.merge(extract_html_facts(discovered.html_files, self.root, self.cache, self.config))
+        if discovered.ts_files:
+            facts.merge(extract_ts_facts(discovered.ts_files, self.root, self.cache, self.config))
+        if discovered.java_files or discovered.spring_config_files:
+            facts.merge(
+                extract_java_facts(
+                    discovered.java_files,
+                    discovered.spring_config_files,
+                    self.root,
+                    self.cache,
+                    self.config,
+                )
+            )
+        facts.merge(extract_html_facts(html_and_jsp, self.root, self.cache, self.config))
         facts.merge(extract_env_shell_facts(discovered.env_files, discovered.shell_files, self.root, self.cache))
         for adapter in self.framework_adapters:
             facts.merge(adapter.extract_facts(discovered, self.root, self.cache, self.config))
@@ -136,10 +154,16 @@ class CodeMapEngine:
         lines = self.cache.read_lines(str(abs_path))
         if rel.endswith(".py"):
             items = outline_python(abs_path, self.cache, route_label_fn=_combined_route_label)
-        elif rel.endswith((".html", ".htm", ".jinja", ".jinja2")):
+        elif rel.endswith((".html", ".htm", ".jinja", ".jinja2", ".jsp", ".jspx")):
             items = outline_html(lines)
+        elif rel.endswith((".ts", ".tsx", ".jsx")):
+            rpath = nextjs_route_path(rel, self.config.api_prefixes) or ""
+            items = outline_ts_react(lines, route_path=rpath)
+        elif rel.endswith(".java"):
+            items = outline_java(lines)
         else:
-            items = outline_js(lines)
+            rpath = nextjs_route_path(rel, self.config.api_prefixes) or ""
+            items = outline_ts_react(lines, route_path=rpath) if rpath else outline_js(lines)
         return {
             "file": rel,
             "total_lines": len(lines),
@@ -219,11 +243,13 @@ class CodeMapEngine:
 
         py_files = [fp for fp in discovered.py_files if q in self.cache.read_text(fp).lower()]
         web_files = [fp for fp in discovered.web_files if q in self.cache.read_text(fp).lower()]
+        java_files = [fp for fp in discovered.java_files if q in self.cache.read_text(fp).lower()]
 
         facts = self._collect_facts(discovered)
 
-        # Settings (if configured via [settings].sources)
-        known_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
+        # Settings (if configured via [settings].sources or Spring application.{properties,yml})
+        static_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
+        known_settings = static_settings | facts.config_defs
         matched_keys = sorted(
             (k for k in known_settings if (k.lower() == q if exact else q in k.lower())),
             key=lambda k: (0 if k.lower() == q else 1, k),
@@ -240,10 +266,18 @@ class CodeMapEngine:
                         read_locs.add((u["file"], u["line"]))
                 qpat = re.compile(r"""["']""" + re.escape(k) + r"""["']|^\s*""" + re.escape(k) + r"""\s*:\s*\S""")
                 wpat = re.compile(r"""(?<![\w-])""" + re.escape(k) + r"""(?![\w-])""")
+                leaf_pat = re.compile(r"""^\s*""" + re.escape(k.rsplit(".", 1)[-1]) + r"""\s*:""")
+                prop_pat = re.compile(r"""^\s*""" + re.escape(k) + r"""\s*[=:]""")
                 for fp in py_files:
                     rel = rel_path(fp, self.root)
                     for lineno, line in enumerate(self.cache.read_lines(fp), 1):
                         if (rel, lineno) not in read_locs and qpat.search(line):
+                            settings_decl[k].append({"file": rel, "line": lineno})
+                for fp in discovered.spring_config_files:
+                    rel = rel_path(fp, self.root)
+                    pat = prop_pat if fp.endswith(".properties") else leaf_pat
+                    for lineno, line in enumerate(self.cache.read_lines(fp), 1):
+                        if pat.search(line):
                             settings_decl[k].append({"file": rel, "line": lineno})
                 for fp in web_files:
                     rel = rel_path(fp, self.root)
@@ -351,7 +385,12 @@ class CodeMapEngine:
             exclude_dict_keys=set(matched_keys),
             exact=exact,
         )
-        tests_list, tests_total = self._scan_tests(q, discovered.py_test_files, limit=sub_lim, text_pat=text_pat)
+        java_res = (
+            find_java_symbols(query, java_files, self.root, self.cache, limit=limit, exact=exact)
+            if java_files
+            else {"definitions": [], "calls": [], "imports": [], "truncated": {}}
+        )
+        tests_list, tests_total = self._scan_tests(q, discovered.all_test_files, limit=sub_lim, text_pat=text_pat)
         other_files = [fp for fp in discovered.other_files if q in self.cache.read_text(fp).lower()]
         other_hits = self._scan_text(q, other_files, limit=sub_lim, text_pat=text_pat)
 
@@ -363,6 +402,7 @@ class CodeMapEngine:
             truncated["py_path_refs"] = py_path_total - len(py_path_capped)
         truncated.update(js_res.get("truncated") or {})
         truncated.update(py_res.get("truncated") or {})
+        truncated.update(java_res.get("truncated") or {})
 
         res: dict[str, Any] = {
             "query": query,
@@ -377,6 +417,7 @@ class CodeMapEngine:
             "includes": includes,
             "js": js_res,
             "python": py_res,
+            "java": java_res,
             "tests": tests_list,
             "tests_total": tests_total,
             "env": env_hits,
@@ -385,7 +426,7 @@ class CodeMapEngine:
         }
 
         res["text"] = (
-            self._scan_text(q, py_files + web_files, limit=limit, text_pat=text_pat)
+            self._scan_text(q, py_files + web_files + java_files, limit=limit, text_pat=text_pat)
             if not _IDENT_QUERY_PAT.fullmatch(query) or not _has_structured(res)
             else []
         )
@@ -412,7 +453,7 @@ class CodeMapEngine:
             covered = set(_iter_locs(res))
             unc = [
                 t
-                for t in self._scan_text(q, py_files + web_files, limit=0, text_pat=text_pat)
+                for t in self._scan_text(q, py_files + web_files + java_files, limit=0, text_pat=text_pat)
                 if (t["file"], t["line"]) not in covered
             ]
             res["unclassified_total"] = len(unc)

@@ -5,8 +5,9 @@ from pathlib import Path
 import re
 
 from code_map.core.cache import FileCache
-from code_map.core.models import LayerFacts, Location, OutlineItem, ProjectConfig
+from code_map.core.models import ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
+from code_map.frameworks.common import normalize_api_path
 from code_map.parsers.js_vanilla import (
     DOM_DEF_PATS,
     DOM_REF_PATS,
@@ -66,6 +67,61 @@ def outline_html(lines: list[str]) -> list[OutlineItem]:
 
 
 _INLINE_CALL_RE = re.compile(r"\b(?:fetch|api|EventSource)\s*\(")
+_THYMELEAF_URL_RE = re.compile(r"""\bth:(action|href)\s*=\s*["']@\{([^"'\n]+)\}["']""", re.I)
+_JSP_ACTION_RE = re.compile(r"""\baction\s*=\s*["'](?:\$\{pageContext\.request\.contextPath\})?([^"']+)["']""", re.I)
+_FORM_METHOD_RE = re.compile(r"""\bmethod\s*=\s*["'](GET|POST|PUT|DELETE|PATCH)["']""", re.I)
+
+
+def _html_template_api_calls(
+    lines: list[str],
+    rel: str,
+    api_prefixes: tuple[str, ...],
+) -> list[ApiCall]:
+    """Extract Thymeleaf th:action/th:href @{...} and JSP/HTML form action API calls."""
+    out: list[ApiCall] = []
+    prefixes = api_prefixes or ("/api/",)
+    for lineno, line in enumerate(lines, 1):
+        if "th:" not in line and "action=" not in line.lower():
+            continue
+        for attr_kind, raw_url in _THYMELEAF_URL_RE.findall(line):
+            clean = re.sub(r"\([^)]*\)$", "", raw_url).strip()
+            if not any(clean.startswith(p) for p in prefixes):
+                continue
+            mm = _FORM_METHOD_RE.search(line)
+            if mm:
+                method = mm.group(1).upper()
+            elif attr_kind.lower() == "href":
+                method = "GET"
+            else:
+                method = "POST"
+            out.append(
+                ApiCall(
+                    raw=clean,
+                    norm=normalize_api_path(clean),
+                    method=method,
+                    file=rel,
+                    line=lineno,
+                    via=f"th:{attr_kind.lower()}",
+                )
+            )
+        if "th:action" not in line.lower():
+            for raw_url in _JSP_ACTION_RE.findall(line):
+                clean = raw_url.strip()
+                if not any(clean.startswith(p) for p in prefixes):
+                    continue
+                mm = _FORM_METHOD_RE.search(line)
+                method = mm.group(1).upper() if mm else "POST"
+                out.append(
+                    ApiCall(
+                        raw=clean,
+                        norm=normalize_api_path(clean),
+                        method=method,
+                        file=rel,
+                        line=lineno,
+                        via="action",
+                    )
+                )
+    return out
 
 
 def _html_script_lines(lines: list[str]) -> list[str]:
@@ -109,6 +165,7 @@ def extract_html_facts(
         facts.api_calls.extend(
             extract_api_calls_from_lines(_html_script_lines(lines), rel, fp, cache, config.api_prefixes, is_js_file=False)
         )
+        facts.api_calls.extend(_html_template_api_calls(lines, rel, config.api_prefixes))
         for lineno, line in enumerate(lines, 1):
             for fn in HTML_EVENT_PAT.findall(line):
                 if fn not in _EVENT_KEYWORDS:

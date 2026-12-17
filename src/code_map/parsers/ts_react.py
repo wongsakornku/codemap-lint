@@ -1,0 +1,135 @@
+"""TypeScript / React (TSX) parser: --outline, fetch() extraction, and process.env.* reads."""
+from __future__ import annotations
+
+from pathlib import Path
+import re
+
+from code_map.core.cache import FileCache
+from code_map.core.models import LayerFacts, Location, OutlineItem, ProjectConfig
+from code_map.discovery import rel_path
+from code_map.parsers.js_vanilla import extract_api_calls_from_lines, js_block_end, js_def
+
+_HTTP_VERBS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+
+_TS_FN_PAT = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\("
+)
+_TS_CONST_FN_PAT = re.compile(
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)"
+    r"(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s+)?(?:function\b|(?:<[^>]*>\s*)?\([^)]*\)\s*(?::\s*[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)"
+)
+_TS_CLASS_PAT = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)\b")
+_TS_IFACE_PAT = re.compile(r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)\b")
+_TS_TYPE_PAT = re.compile(r"^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*=")
+_TS_CONST_PAT = re.compile(r"^\s*(?:export\s+)?const\s+([A-Z][A-Z0-9_]{1,})\b(?:\s*:\s*[^=]+)?\s*=")
+
+_ENV_DOT_PAT = re.compile(r"\bprocess\.env\.([A-Z][A-Z0-9_]*)\b")
+_ENV_BRACKET_PAT = re.compile(r"""\bprocess\.env\[["']([A-Z][A-Z0-9_]*)["']\]""")
+_ENV_DESTRUCT_PAT = re.compile(r"""\b(?:const|let|var)\s*\{([^}]+)\}\s*=\s*process\.env\b""")
+
+
+def _classify_ts_callable(name: str) -> str:
+    if name.startswith("use") and len(name) > 3 and name[3].isupper():
+        return "hook"
+    if name[0].isupper() and any(c.islower() for c in name):
+        return "component"
+    return "fn"
+
+
+def _ts_callable_end(lines: list[str], start_idx: int) -> int:
+    """Return 1-based end line for TS functions, arrow blocks `=> {`, or JSX arrow `=> (`."""
+    line = lines[start_idx]
+    arrow_idx = line.find("=>")
+    if arrow_idx >= 0 and line[arrow_idx + 2 :].lstrip().startswith("("):
+        depth = 0
+        seen_open = False
+        for idx in range(start_idx, len(lines)):
+            segment = lines[idx][arrow_idx + 2 :] if idx == start_idx else lines[idx]
+            for ch in segment:
+                if ch == "(":
+                    depth += 1
+                    seen_open = True
+                elif ch == ")":
+                    depth -= 1
+                    if seen_open and depth <= 0:
+                        return idx + 1
+        return start_idx + 1
+    return js_block_end(lines, start_idx)
+def _ts_type_or_block_end(lines: list[str], start_idx: int) -> int:
+    """Return 1-based end line for TS declarations that may end with `;` or `{...}`."""
+    if "{" in lines[start_idx]:
+        return js_block_end(lines, start_idx)
+    if ";" in lines[start_idx]:
+        return start_idx + 1
+    for idx in range(start_idx + 1, min(len(lines), start_idx + 40)):
+        if "{" in lines[idx]:
+            return js_block_end(lines, start_idx)
+        if ";" in lines[idx]:
+            return idx + 1
+    return start_idx + 1
+
+
+def outline_ts_react(lines: list[str], route_path: str = "") -> list[OutlineItem]:
+    """Extract React components, hooks, functions, classes, interfaces, types, and constants."""
+    items: list[OutlineItem] = []
+    for idx, line in enumerate(lines):
+        m = _TS_CLASS_PAT.match(line)
+        if m:
+            items.append(OutlineItem("class", m.group(1), idx + 1, js_block_end(lines, idx)))
+            continue
+        m = _TS_IFACE_PAT.match(line)
+        if m:
+            items.append(OutlineItem("interface", m.group(1), idx + 1, _ts_type_or_block_end(lines, idx)))
+            continue
+        m = _TS_TYPE_PAT.match(line)
+        if m:
+            items.append(OutlineItem("type", m.group(1), idx + 1, _ts_type_or_block_end(lines, idx)))
+            continue
+        m = _TS_FN_PAT.match(line) or _TS_CONST_FN_PAT.match(line)
+        if m:
+            name = m.group(1)
+            kind = _classify_ts_callable(name)
+            extra = f"{name} {route_path}" if route_path and name in _HTTP_VERBS else ""
+            items.append(OutlineItem(kind, name, idx + 1, _ts_callable_end(lines, idx), extra=extra))
+            continue
+        m = _TS_CONST_PAT.match(line)
+        if m:
+            items.append(OutlineItem("const", m.group(1), idx + 1, idx + 1))
+    return items
+
+
+def extract_ts_facts(
+    ts_files: list[str],
+    root: Path,
+    cache: FileCache,
+    config: ProjectConfig,
+) -> LayerFacts:
+    """Extract fetch() API calls, JS/TS definitions, and process.env.* reads."""
+    facts = LayerFacts()
+    for fp in ts_files:
+        rel = rel_path(fp, root)
+        src = cache.read_text(fp)
+        lines = cache.read_lines(fp)
+        facts.api_calls.extend(
+            extract_api_calls_from_lines(lines, rel, fp, cache, config.api_prefixes, is_js_file=True)
+        )
+        has_env = "process.env" in src
+        for lineno, line in enumerate(lines, 1):
+            if has_env and "process.env" in line:
+                keys: set[str] = set(_ENV_DOT_PAT.findall(line))
+                keys.update(_ENV_BRACKET_PAT.findall(line))
+                for block in _ENV_DESTRUCT_PAT.findall(line):
+                    for part in block.split(","):
+                        ident = part.strip().split(":", 1)[0].split("=", 1)[0].strip()
+                        if ident.isupper() and any(c.isalpha() for c in ident):
+                            keys.add(ident)
+                for k in sorted(keys):
+                    facts.env_reads.setdefault(k, []).append(Location(rel, lineno))
+            name = js_def(line)
+            if not name:
+                m = _TS_FN_PAT.match(line) or _TS_CONST_FN_PAT.match(line)
+                if m:
+                    name = m.group(1)
+            if name:
+                facts.js_defs.setdefault(name, []).append(Location(rel, lineno))
+    return facts

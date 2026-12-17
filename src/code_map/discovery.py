@@ -42,6 +42,8 @@ DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
 DEFAULT_IGNORED_REL_PREFIXES: tuple[str, ...] = (".claude/worktrees/",)
 
 _VENDOR_JS_SUFFIXES = (".min.js", ".production.js", ".bundle.js")
+_JS_TS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs)$")
+_SPRING_CFG_RE = re.compile(r"^application(?:-[\w.-]+)?\.(?:properties|ya?ml)$")
 _MINIFIED_CHECK_MIN_BYTES = 16 * 1024
 _MINIFIED_LINE_LEN = 2000
 _MINIFIED_PROBE_BYTES = 8192
@@ -192,6 +194,17 @@ def _is_test_py(rel: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py")
 
 
+def _is_test_js_ts(rel: str) -> bool:
+    parts = rel.split("/")
+    if "__tests__" in parts[:-1]:
+        return True
+    return bool(_JS_TS_TEST_RE.search(parts[-1]))
+
+
+def _is_test_java(rel: str, fname: str) -> bool:
+    return "/src/test/" in "/" + rel or fname.endswith(("Test.java", "Tests.java", "IT.java"))
+
+
 def _is_vendor_js(rel: str) -> bool:
     norm = "/" + rel
     return "/vendor/" in norm or rel.endswith(_VENDOR_JS_SUFFIXES)
@@ -201,7 +214,7 @@ def _is_other_text(rel: str) -> bool:
     name = rel.rsplit("/", 1)[-1]
     if name in ("requirements.txt", ".gitignore", "Dockerfile", "Makefile") or name.startswith(".env."):
         return True
-    return rel.endswith((".md", ".sh", ".toml", ".yml", ".yaml", ".txt"))
+    return rel.endswith((".md", ".sh", ".toml", ".yml", ".yaml", ".txt", ".properties"))
 
 
 def _is_large_or_minified_bundle(abs_fp: str, fname: str, max_bytes: int) -> bool:
@@ -256,13 +269,30 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
                     out.py_files.append(abs_fp)
             elif fname.endswith((".html", ".htm", ".jinja", ".jinja2")):
                 out.html_files.append(abs_fp)
+            elif fname.endswith((".jsp", ".jspx")):
+                out.jsp_files.append(abs_fp)
+            elif fname.endswith((".ts", ".tsx", ".jsx")):
+                if _is_test_js_ts(f_rel):
+                    out.ts_test_files.append(abs_fp)
+                else:
+                    out.ts_files.append(abs_fp)
             elif fname.endswith((".js", ".mjs")):
-                out.js_files.append(abs_fp)
-                if not _is_vendor_js(f_rel):
-                    out.js_non_vendor_files.append(abs_fp)
+                if _is_test_js_ts(f_rel):
+                    out.ts_test_files.append(abs_fp)
+                else:
+                    out.js_files.append(abs_fp)
+                    if not _is_vendor_js(f_rel):
+                        out.js_non_vendor_files.append(abs_fp)
+            elif fname.endswith(".java"):
+                if _is_test_java(f_rel, fname):
+                    out.java_test_files.append(abs_fp)
+                else:
+                    out.java_files.append(abs_fp)
+            elif _SPRING_CFG_RE.match(fname):
+                out.spring_config_files.append(abs_fp)
             elif fname.endswith(".css"):
                 out.css_files.append(abs_fp)
-            elif fname in (".env.example", ".env.sample", ".env.template"):
+            elif fname in (".env.example", ".env.sample", ".env.template", ".env.local.example"):
                 out.env_files.append(abs_fp)
             elif fname.endswith(".sh"):
                 out.shell_files.append(abs_fp)

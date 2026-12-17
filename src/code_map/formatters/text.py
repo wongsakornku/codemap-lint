@@ -144,6 +144,20 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
         for st in py["strings"]:
             lines.append(f"  {st['file']}:{st['line']}: {st['name']!r}")
 
+    java = res.get("java") or {}
+    if java.get("definitions"):
+        lines.append("[java_defs]")
+        for d in java["definitions"]:
+            lines.append(f"  {d['kind']} {d['name']} -> {d['file']}:{d['line']}")
+    if java.get("calls"):
+        lines.append("[java_calls]")
+        for c in java["calls"]:
+            lines.append(f"  {c['name']}() -> {c['file']}:{c['line']}")
+    if java.get("imports"):
+        lines.append("[java_imports]")
+        for imp in java["imports"]:
+            lines.append(f"  {imp['name']} -> {imp['file']}:{imp['line']}")
+
     if res.get("text"):
         lines.append("[text]")
         for t in res["text"]:
@@ -217,6 +231,8 @@ def format_check(res: dict[str, Any]) -> str:
         lines.append("info unused_window_handlers: " + ", ".join(res["unused_window_handlers"]))
     if res.get("unused_env_example"):
         lines.append("info unused_env_example: " + ", ".join(res["unused_env_example"]))
+    if res.get("undeclared_env_reads"):
+        lines.append("info undeclared_env_reads: " + ", ".join(res["undeclared_env_reads"]))
     if res.get("suspected_setting_typos"):
         lines.append("info suspected_setting_typos:")
         for k, locs in res["suspected_setting_typos"].items():

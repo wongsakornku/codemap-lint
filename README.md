@@ -7,7 +7,7 @@
 
 **Zero-Dependency Cross-Layer Code Map & Wiring Linter for AI Coding Agents**
 
-Pure Python 3.11+ standard library (uses built-in `tomllib` — no `tomli` or third-party packages). Zero database, zero cache — runs live in ~70–160 ms directly on your repository.
+Pure Python 3.11+ standard library (uses built-in `tomllib` — no `tomli` or third-party packages). Zero database, zero cache — runs live in ~70–160 ms directly on your repository across **Python (FastAPI / Flask)**, **Next.js (TS/React)**, **Java / Spring Boot**, **HTML / Jinja2 / Thymeleaf / JSP**, and **Vanilla JS**.
 
 ---
 
@@ -47,7 +47,7 @@ uvx --from git+https://github.com/wongsakornku/codemap-lint codemap --check
 
 ### 1. `--outline <file>` — Save tokens before reading large files
 
-Returns symbols and exact line ranges for Python (including FastAPI/Flask route badges and module constants), HTML/Jinja2 (`<style>`, `<script>`, `{% include %}`, landmark `#id`s), and Vanilla JS.
+Returns symbols and exact line ranges for Python (FastAPI/Flask route badges + constants), Next.js TS/React (`component`, `hook`, `fn`, `interface`, `type`, `route.ts` verb badges), Java/Spring Boot (`class`, `method`, `@RestController`, `@RequestMapping`/`@GetMapping` badges), HTML/Jinja2/JSP (`<style>`, `<script>`, `{% include %}`, landmark `#id`s), and Vanilla JS.
 
 ```bash
 codemap --outline app/routes.py
@@ -87,11 +87,11 @@ codemap --find create_order,OrderService --all
 
 Catches broken cross-layer contracts before they ship (exits `1` on errors):
 
-- **Unmapped fetches:** `fetch(...)` / `api(...)` URLs with no matching FastAPI/Flask route
+- **Unmapped fetches:** `fetch(...)` / `api(...)` / Thymeleaf `th:action` / JSP `action` URLs with no matching FastAPI, Flask, Next.js App Router, or Spring Boot route
 - **HTTP method mismatches:** `fetch('/api/orders', { method: 'DELETE' })` against a `GET`/`POST`-only route
 - **Missing event handlers:** `onclick` / `onchange` / `oninput` / `onsubmit` calling undefined JS functions
 - **Missing DOM IDs:** `getElementById(...)` / `querySelector('#...')` missing from templates or JS-built HTML
-- **Unused globals & env templates:** dead `window.*` bindings and stale `.env.example` keys
+- **Env & config contracts:** unused `.env.example` keys, undeclared `os.environ` / `process.env.*` / `System.getenv` reads, and Spring `@Value("${...}")` checks against `application.properties` / `application.yml`
 - **Opt-in contracts (`.codemap.toml`):** multi-service cross-port checks, static AST settings validation + Levenshtein-1 typo detection, and canonical helper duplicate checks
 
 ```bash
@@ -162,11 +162,11 @@ Need multi-service boundaries, static settings key validation, or CI baselines? 
 
 ---
 
-## Roadmap
+## Supported Stacks
 
-- **v0.1 (Current):** Python (FastAPI, Flask) + HTML/Jinja2 + Vanilla JS + `.env.example` / `*.sh` + `--check-docs`
-- **v0.2:** Next.js (App Router `route.ts` ↔ `fetch()`, `.tsx` outline, `process.env.*`)
-- **v0.3:** Java / Spring Boot (`@RequestMapping` / `@GetMapping` ↔ Thymeleaf/JSP/JS, `@Value`)
+- **Python + Web:** FastAPI (`@app` / `APIRouter` / `include_router` / `add_api_route`), Flask (`Blueprint`), HTML/Jinja2, Vanilla JS, `.env.example`, `*.sh`
+- **Next.js (TS/React):** App Router `app/api/**/route.{ts,tsx,js}` ↔ `fetch('/api/...')`, `--outline` for `.tsx`/`.ts` (`component`, `hook`, `fn`, `interface`, `type`), `process.env.*` ↔ `.env.example`
+- **Java / Spring Boot:** `--outline` classes/methods/annotations, `@RequestMapping` / `@GetMapping` / `@PostMapping` ↔ Thymeleaf (`th:action` / `th:href`) / JSP / JS `fetch()`, `@Value("${...}")` ↔ `application.properties` / `application.yml`
 
 ---
 
