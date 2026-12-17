@@ -108,3 +108,25 @@ class DiscoveryTests(FakeRepoTestCase):
         all_rels = {rel_path(p, self.root) for p in disc.all_files}
 
         self.assertEqual(all_rels, {"src/app.py"})
+
+    def test_cjs_cts_mts_and_scoped_nested_gitignore(self) -> None:
+        self.write("sub_a/.gitignore", "*.generated.ts\n")
+        self.write("sub_a/schema.generated.ts", "export const A = 1;\n")
+        self.write("sub_b/schema.generated.ts", "export const B = 2;\n")
+        self.write("scripts/worker.cjs", "function runCjs() {}\n")
+        self.write("src/mod.cts", "export function runCts() {}\n")
+        self.write("src/util.mts", "export const runMts = () => 1;\n")
+        self.write("src/util.test.mts", "test('mts', () => {});\n")
+
+        cfg = load_config(self.root)
+        disc = discover_files(self.root, cfg)
+        ts_rels = {rel_path(p, self.root) for p in disc.ts_files}
+        ts_test_rels = {rel_path(p, self.root) for p in disc.ts_test_files}
+        js_rels = {rel_path(p, self.root) for p in disc.js_files}
+
+        self.assertNotIn("sub_a/schema.generated.ts", ts_rels)
+        self.assertIn("sub_b/schema.generated.ts", ts_rels)
+        self.assertIn("src/mod.cts", ts_rels)
+        self.assertIn("src/util.mts", ts_rels)
+        self.assertIn("src/util.test.mts", ts_test_rels)
+        self.assertIn("scripts/worker.cjs", js_rels)

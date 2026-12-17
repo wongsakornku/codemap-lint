@@ -54,7 +54,7 @@ def is_worktree_rel(path_rel: str) -> bool:
     )
 
 _VENDOR_JS_SUFFIXES = (".min.js", ".production.js", ".bundle.js")
-_JS_TS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs)$")
+_JS_TS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|cts|mts|js|jsx|mjs|cjs)$")
 _SPRING_CFG_RE = re.compile(r"^application(?:-[\w.-]+)?\.(?:properties|ya?ml)$")
 _MINIFIED_CHECK_MIN_BYTES = 16 * 1024
 _MINIFIED_LINE_LEN = 2000
@@ -156,45 +156,60 @@ class GitIgnoreMatcher:
     def __init__(self, root: Path, extra_excludes: tuple[str, ...] = ()) -> None:
         self.root = root
         self._rules: list[_IgnoreRule] = []
-        self._loaded_dirs: set[str] = set()
+        self._rules_by_dir: dict[str, list[_IgnoreRule]] = {}
         self._extra_excludes = extra_excludes
+        self._parsed_excludes: list[tuple[str, str]] = [(pat, pat.rstrip("/")) for pat in extra_excludes]
         self.load_dir(root, "")
 
-    def load_dir(self, dir_path: Path, dir_rel: str) -> None:
-        if dir_rel in self._loaded_dirs:
-            return
-        self._loaded_dirs.add(dir_rel)
-        gi = dir_path / ".gitignore"
-        if not gi.is_file():
-            return
-        try:
-            lines = gi.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            return
-        for raw in lines:
-            stripped = raw.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            self._rules.append(_IgnoreRule(raw, dir_rel))
+    def load_dir(self, dir_path: Path | str, dir_rel: str) -> list[_IgnoreRule]:
+        cached = self._rules_by_dir.get(dir_rel)
+        if cached is not None:
+            return cached
+        gi = os.path.join(str(dir_path), ".gitignore")
+        local_rules: list[_IgnoreRule] = []
+        if os.path.isfile(gi):
+            try:
+                with open(gi, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                lines = []
+            for raw in lines:
+                stripped = raw.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                local_rules.append(_IgnoreRule(raw, dir_rel))
+        self._rules_by_dir[dir_rel] = local_rules
+        if local_rules:
+            self._rules.extend(local_rules)
+        return local_rules
 
-    def is_ignored(self, path_rel: str, is_dir: bool) -> bool:
-        parts = path_rel.split("/")
-        if any(p in DEFAULT_IGNORED_DIRS or p.endswith(".egg-info") for p in parts):
-            return True
-        if any(path_rel.startswith(pref) for pref in DEFAULT_IGNORED_REL_PREFIXES):
-            return True
-        if is_worktree_rel(path_rel):
-            return True
-        for pat in self._extra_excludes:
-            p = pat.rstrip("/")
-            if fnmatch.fnmatch(path_rel, p) or fnmatch.fnmatch(path_rel + "/", pat):
+    def is_ignored(
+        self,
+        path_rel: str,
+        is_dir: bool,
+        *,
+        active_rules: list[_IgnoreRule] | None = None,
+        skip_ancestor_checks: bool = False,
+    ) -> bool:
+        if not skip_ancestor_checks:
+            parts = path_rel.split("/")
+            if any(p in DEFAULT_IGNORED_DIRS or p.endswith(".egg-info") for p in parts):
                 return True
-            if is_dir and (path_rel == p or path_rel.startswith(p + "/")):
+            if any(path_rel.startswith(pref) for pref in DEFAULT_IGNORED_REL_PREFIXES):
                 return True
-            if p.endswith("/**") and path_rel.startswith(p[:-2]):
+            if is_worktree_rel(path_rel):
                 return True
+        if self._parsed_excludes:
+            for pat, p in self._parsed_excludes:
+                if fnmatch.fnmatch(path_rel, p) or fnmatch.fnmatch(path_rel + "/", pat):
+                    return True
+                if is_dir and (path_rel == p or path_rel.startswith(p + "/")):
+                    return True
+                if p.endswith("/**") and (path_rel == p[:-3] or path_rel.startswith(p[:-2])):
+                    return True
+        rules = self._rules if active_rules is None else active_rules
         ignored = False
-        for rule in self._rules:
+        for rule in rules:
             if rule.matches(path_rel, is_dir):
                 ignored = not rule.negated
         return ignored
@@ -233,14 +248,21 @@ def _is_other_text(rel: str) -> bool:
     return rel.endswith((".md", ".sh", ".toml", ".yml", ".yaml", ".txt", ".properties"))
 
 
-def _is_large_or_minified_bundle(abs_fp: str, fname: str, max_bytes: int) -> bool:
-    try:
-        size = os.path.getsize(abs_fp)
-    except OSError:
-        return False
+def _is_large_or_minified_bundle(
+    abs_fp: str,
+    fname: str,
+    max_bytes: int,
+    *,
+    size: int | None = None,
+) -> bool:
+    if size is None:
+        try:
+            size = os.path.getsize(abs_fp)
+        except OSError:
+            return False
     if max_bytes > 0 and size > max_bytes:
         return True
-    if fname.endswith((".js", ".mjs", ".html", ".htm")) and size >= _MINIFIED_CHECK_MIN_BYTES:
+    if fname.endswith((".js", ".mjs", ".cjs", ".html", ".htm")) and size >= _MINIFIED_CHECK_MIN_BYTES:
         try:
             with open(abs_fp, "rb") as f:
                 sample = f.read(_MINIFIED_PROBE_BYTES).decode("utf-8", errors="replace")
@@ -252,70 +274,102 @@ def _is_large_or_minified_bundle(abs_fp: str, fname: str, max_bytes: int) -> boo
 
 
 def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
-    """Walk root respecting .gitignore and classify discovered files."""
+    """Walk root via os.scandir respecting scoped .gitignore rules and classify discovered files."""
     matcher = GitIgnoreMatcher(root, config.exclude)
     out = DiscoveredFiles()
+    max_bytes = config.max_file_bytes
+    root_rules = list(matcher.load_dir(root, ""))
 
-    for cur_root, dirs, files in os.walk(str(root), topdown=True):
-        cur_path = Path(cur_root)
-        cur_rel = "" if cur_path == root else rel_path(cur_path, root)
+    def _walk(dir_path: str, cur_rel: str, active_rules: list[_IgnoreRule]) -> None:
         if cur_rel:
-            matcher.load_dir(cur_path, cur_rel)
+            local = matcher.load_dir(dir_path, cur_rel)
+            if local:
+                active_rules = active_rules + local
 
-        kept_dirs: list[str] = []
-        for d in sorted(dirs):
-            d_rel = f"{cur_rel}/{d}" if cur_rel else d
-            if not matcher.is_ignored(d_rel, is_dir=True):
-                kept_dirs.append(d)
-        dirs[:] = kept_dirs
+        try:
+            with os.scandir(dir_path) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return
 
-        for fname in sorted(files):
-            f_rel = f"{cur_rel}/{fname}" if cur_rel else fname
-            if matcher.is_ignored(f_rel, is_dir=False):
+        sub_dirs: list[tuple[str, str]] = []
+        for entry in entries:
+            name = entry.name
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
                 continue
-            abs_fp = os.path.join(cur_root, fname)
-            if _is_large_or_minified_bundle(abs_fp, fname, config.max_file_bytes):
+
+            rel = f"{cur_rel}/{name}" if cur_rel else name
+            if is_dir:
+                if name in DEFAULT_IGNORED_DIRS or name.endswith(".egg-info"):
+                    continue
+                if any(rel.startswith(pref) for pref in DEFAULT_IGNORED_REL_PREFIXES) or is_worktree_rel(rel):
+                    continue
+                if matcher.is_ignored(rel, is_dir=True, active_rules=active_rules, skip_ancestor_checks=True):
+                    continue
+                sub_dirs.append((entry.path, rel))
+                continue
+
+            try:
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError:
+                continue
+            if not is_file:
+                continue
+            if matcher.is_ignored(rel, is_dir=False, active_rules=active_rules, skip_ancestor_checks=True):
+                continue
+            try:
+                fsize = entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                fsize = None
+            abs_fp = entry.path
+            if _is_large_or_minified_bundle(abs_fp, name, max_bytes, size=fsize):
                 continue
             out.all_files.append(abs_fp)
 
-            if fname.endswith(".py"):
-                if _is_test_py(f_rel):
+            if name.endswith(".py"):
+                if _is_test_py(rel):
                     out.py_test_files.append(abs_fp)
                 else:
                     out.py_files.append(abs_fp)
-            elif fname.endswith((".html", ".htm", ".jinja", ".jinja2")):
+            elif name.endswith((".html", ".htm", ".jinja", ".jinja2")):
                 out.html_files.append(abs_fp)
-            elif fname.endswith((".jsp", ".jspx")):
+            elif name.endswith((".jsp", ".jspx")):
                 out.jsp_files.append(abs_fp)
-            elif fname.endswith((".ts", ".tsx", ".jsx")):
-                if _is_test_js_ts(f_rel):
+            elif name.endswith((".ts", ".tsx", ".jsx", ".cts", ".mts")):
+                if _is_test_js_ts(rel):
                     out.ts_test_files.append(abs_fp)
                 else:
                     out.ts_files.append(abs_fp)
-            elif fname.endswith((".js", ".mjs")):
-                if _is_test_js_ts(f_rel):
+            elif name.endswith((".js", ".mjs", ".cjs")):
+                if _is_test_js_ts(rel):
                     out.ts_test_files.append(abs_fp)
                 else:
                     out.js_files.append(abs_fp)
-                    if not _is_vendor_js(f_rel):
+                    if not _is_vendor_js(rel):
                         out.js_non_vendor_files.append(abs_fp)
-            elif fname.endswith((".java", ".kt")):
-                if _is_test_java(f_rel, fname):
+            elif name.endswith((".java", ".kt")):
+                if _is_test_java(rel, name):
                     out.java_test_files.append(abs_fp)
                 else:
                     out.java_files.append(abs_fp)
-            elif _SPRING_CFG_RE.match(fname):
+            elif _SPRING_CFG_RE.match(name):
                 out.spring_config_files.append(abs_fp)
-            elif fname.endswith(".css"):
+            elif name.endswith(".css"):
                 out.css_files.append(abs_fp)
-            elif fname in (".env.example", ".env.sample", ".env.template", ".env.local.example"):
+            elif name in (".env.example", ".env.sample", ".env.template", ".env.local.example"):
                 out.env_files.append(abs_fp)
-            elif fname.endswith(".sh"):
+            elif name.endswith(".sh"):
                 out.shell_files.append(abs_fp)
 
-            if fname.endswith(".md") or fname == ".cursorrules":
+            if name.endswith(".md") or name == ".cursorrules":
                 out.doc_files.append(abs_fp)
-            if _is_other_text(f_rel):
+            if _is_other_text(rel):
                 out.other_files.append(abs_fp)
 
+        for sub_path, sub_rel in sub_dirs:
+            _walk(sub_path, sub_rel, active_rules)
+
+    _walk(str(root), "", root_rules)
     return out

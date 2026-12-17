@@ -144,7 +144,8 @@ class NextJSIntegrationTests(FakeRepoTestCase):
               /*
                 fetch('/api/commented-out-block');
               */
-              window.fetch('/api/orders/' + id);
+              const innerCallback = () => id;
+              window.fetch('/api/orders/' + innerCallback());
             }
             """,
         )
@@ -155,6 +156,7 @@ class NextJSIntegrationTests(FakeRepoTestCase):
         by_name = {it["name"]: it for it in outline["items"]}
         self.assertEqual(by_name["MultiModal"]["kind"], "component")
         self.assertEqual(by_name["MultiModal"]["lines"], "6-12")
+        self.assertNotIn("innerCallback", by_name)
 
         chk = engine.check()
         self.assertEqual(chk["unmapped_fetches"], [])

@@ -7,7 +7,13 @@ import re
 from code_map.core.cache import FileCache
 from code_map.core.models import LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
-from code_map.parsers.js_vanilla import extract_api_calls_from_lines, js_block_end, js_def
+from code_map.parsers.js_vanilla import (
+    _JS_LINE_STR_PAT,
+    extract_api_calls_from_lines,
+    js_block_end,
+    js_def,
+    strip_js_comments,
+)
 
 _HTTP_VERBS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 
@@ -148,38 +154,71 @@ def _ts_type_or_block_end(lines: list[str], start_idx: int) -> int:
 
 
 def outline_ts_react(lines: list[str], route_path: str = "") -> list[OutlineItem]:
-    """Extract React components, hooks, functions, classes, interfaces, types, and constants."""
+    """Extract top-level React components, hooks, functions, classes, class methods, interfaces, types, and constants."""
     items: list[OutlineItem] = []
-    for idx, line in enumerate(lines):
-        m = _TS_CLASS_PAT.match(line)
-        if m:
-            items.append(OutlineItem("class", m.group(1), idx + 1, js_block_end(lines, idx)))
-            continue
-        m = _TS_IFACE_PAT.match(line)
-        if m:
-            items.append(OutlineItem("interface", m.group(1), idx + 1, _ts_type_or_block_end(lines, idx)))
-            continue
-        m = _TS_TYPE_PAT.match(line)
-        if m:
-            items.append(OutlineItem("type", m.group(1), idx + 1, _ts_type_or_block_end(lines, idx)))
-            continue
-        m = _TS_FN_PAT.match(line) or _TS_CONST_FN_PAT.match(line)
-        if m:
-            name = m.group(1)
-            kind = _classify_ts_callable(name)
-            extra = f"{name} {route_path}" if route_path and name in _HTTP_VERBS else ""
-            items.append(OutlineItem(kind, name, idx + 1, _ts_callable_end(lines, idx), extra=extra))
-            continue
-        ml = match_multiline_ts_arrow(lines, idx)
-        if ml:
-            name, end_line = ml
-            kind = _classify_ts_callable(name)
-            extra = f"{name} {route_path}" if route_path and name in _HTTP_VERBS else ""
-            items.append(OutlineItem(kind, name, idx + 1, end_line, extra=extra))
-            continue
-        m = _TS_CONST_PAT.match(line)
-        if m:
-            items.append(OutlineItem("const", m.group(1), idx + 1, idx + 1))
+    brace_depth = 0
+    containers: list[tuple[int, str]] = []  # (body_depth, "class_or_obj" | "fn")
+    in_block = False
+
+    for idx, raw_line in enumerate(lines):
+        code_line, in_block = strip_js_comments(raw_line, in_block)
+        cleaned = _JS_LINE_STR_PAT.sub("", code_line)
+        while containers and containers[-1][0] > brace_depth:
+            containers.pop()
+
+        in_class = brace_depth == 1 and bool(containers) and containers[-1][1] == "class_or_obj"
+        allow_decl = (brace_depth == 0) or in_class
+        matched_kind = ""
+
+        if allow_decl:
+            m = _TS_CLASS_PAT.match(code_line)
+            if m:
+                items.append(OutlineItem("class", m.group(1), idx + 1, js_block_end(lines, idx)))
+                matched_kind = "class_or_obj"
+            else:
+                m = _TS_IFACE_PAT.match(code_line) if brace_depth == 0 else None
+                if m:
+                    items.append(OutlineItem("interface", m.group(1), idx + 1, _ts_type_or_block_end(lines, idx)))
+                    matched_kind = "fn"
+                else:
+                    m = _TS_TYPE_PAT.match(code_line) if brace_depth == 0 else None
+                    if m:
+                        items.append(OutlineItem("type", m.group(1), idx + 1, _ts_type_or_block_end(lines, idx)))
+                        matched_kind = "fn"
+                    else:
+                        m = _TS_FN_PAT.match(code_line) or _TS_CONST_FN_PAT.match(code_line)
+                        if m:
+                            name = m.group(1)
+                            kind = _classify_ts_callable(name)
+                            extra = f"{name} {route_path}" if route_path and name in _HTTP_VERBS else ""
+                            items.append(OutlineItem(kind, name, idx + 1, _ts_callable_end(lines, idx), extra=extra))
+                            matched_kind = "fn"
+                        else:
+                            ml = match_multiline_ts_arrow(lines, idx)
+                            if ml:
+                                name, end_line = ml
+                                kind = _classify_ts_callable(name)
+                                extra = f"{name} {route_path}" if route_path and name in _HTTP_VERBS else ""
+                                items.append(OutlineItem(kind, name, idx + 1, end_line, extra=extra))
+                                matched_kind = "fn"
+                            elif in_class:
+                                mname = js_def(code_line)
+                                if mname:
+                                    items.append(OutlineItem("method", mname, idx + 1, js_block_end(lines, idx)))
+                                    matched_kind = "fn"
+                            else:
+                                m = _TS_CONST_PAT.match(code_line)
+                                if m:
+                                    items.append(OutlineItem("const", m.group(1), idx + 1, idx + 1))
+
+        delta = cleaned.count("{") - cleaned.count("}")
+        if delta > 0:
+            new_depth = brace_depth + delta
+            if matched_kind:
+                containers.append((new_depth, matched_kind))
+            elif brace_depth == 0:
+                containers.append((new_depth, "fn"))
+        brace_depth = max(0, brace_depth + delta)
     return items
 
 

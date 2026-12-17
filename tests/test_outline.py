@@ -63,6 +63,32 @@ class OutlineTests(FakeRepoTestCase):
         self.assertNotIn("if", names)
         self.assertNotIn("for", names)
 
+    def test_outline_js_omits_inner_function_callbacks(self) -> None:
+        self.write(
+            "static/panel.js",
+            """
+            export function setupPanel() {
+              const handleInnerClick = () => {
+                return 1;
+              };
+              function innerHelper() {
+                return handleInnerClick();
+              }
+              return innerHelper;
+            }
+
+            class Controller {
+              mount() {
+                const onMount = () => 1;
+                return onMount();
+              }
+            }
+            """,
+        )
+        res = CodeMapEngine(self.root).outline("static/panel.js")
+        names = [it["name"] for it in res["items"]]
+        self.assertEqual(names, ["setupPanel", "Controller", "mount"])
+
     def test_outline_html_jinja_blocks_and_inline_js(self) -> None:
         self.write(
             "templates/page.html",

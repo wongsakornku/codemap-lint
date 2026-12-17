@@ -173,13 +173,50 @@ def js_fn_at(fp: str, lineno: int, cache: FileCache) -> str:
     return enclosing_fn(spans, lineno)
 
 
+def _is_class_or_obj_header(cleaned: str) -> bool:
+    if re.search(r"\bclass\s+[A-Za-z_$]", cleaned):
+        return True
+    return bool(re.search(r"=\s*\{", cleaned)) and "=>" not in cleaned and "function" not in cleaned
+
+
 def outline_js(lines: list[str]) -> list[OutlineItem]:
+    """Extract top-level JS functions, classes, objects, and class/object methods."""
     items: list[OutlineItem] = []
-    for idx, line in enumerate(lines):
-        name = js_def(line)
+    brace_depth = 0
+    containers: list[tuple[int, str]] = []  # (body_depth, "class_or_obj" | "fn")
+    pending: tuple[int, str] | None = None
+    in_block = False
+
+    for idx, raw_line in enumerate(lines):
+        code_line, in_block = strip_js_comments(raw_line, in_block)
+        cleaned = _JS_LINE_STR_PAT.sub("", code_line)
+        while containers and containers[-1][0] > brace_depth:
+            containers.pop()
+        if pending is not None and brace_depth > pending[0]:
+            containers.append((brace_depth, pending[1]))
+            pending = None
+
+        allow_decl = (brace_depth == 0) or (
+            brace_depth == 1 and bool(containers) and containers[-1][1] == "class_or_obj"
+        )
+        name = js_def(code_line) if allow_decl else ""
         if name:
             end = js_block_end(lines, idx)
             items.append(OutlineItem("fn", name, idx + 1, end))
+
+        delta = cleaned.count("{") - cleaned.count("}")
+        if delta > 0:
+            new_depth = brace_depth + delta
+            if name:
+                kind = "class_or_obj" if (brace_depth == 0 and _is_class_or_obj_header(cleaned)) else "fn"
+                containers.append((new_depth, kind))
+                pending = None
+            elif brace_depth == 0:
+                containers.append((new_depth, "fn"))
+        elif name and brace_depth == 0 and "{" not in cleaned and ";" not in cleaned and "=>" not in cleaned:
+            pending = (brace_depth, "class_or_obj" if _is_class_or_obj_header(cleaned) else "fn")
+
+        brace_depth = max(0, brace_depth + delta)
     return items
 
 

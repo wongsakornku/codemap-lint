@@ -190,7 +190,7 @@ class CodeMapEngine:
             items = outline_python(abs_path, self.cache, route_label_fn=_combined_route_label)
         elif rel.endswith((".html", ".htm", ".jinja", ".jinja2", ".jsp", ".jspx")):
             items = outline_html(lines)
-        elif rel.endswith((".ts", ".tsx", ".jsx")):
+        elif rel.endswith((".ts", ".tsx", ".jsx", ".cts", ".mts")):
             rpath = nextjs_route_path(rel, self.config.api_prefixes) or ""
             items = outline_ts_react(lines, route_path=rpath)
         elif rel.endswith((".java", ".kt")):

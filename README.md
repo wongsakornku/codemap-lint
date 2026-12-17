@@ -109,6 +109,7 @@ Catches broken cross-layer contracts before they ship (exits `1` on errors):
 
 ```bash
 codemap --check
+codemap --check -q            # errors only (hide info findings)
 codemap --check --json
 ```
 
