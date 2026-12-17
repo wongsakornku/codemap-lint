@@ -3,7 +3,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)](#why-codemap)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![CI Status](https://img.shields.io/github/actions/workflow/status/<your-user>/codemap-lint/ci.yml?label=CI)](#github-actions-ci)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/wongsakornku/codemap-lint/ci.yml?label=CI)](#github-actions-ci)
 
 **Zero-Dependency Cross-Layer Code Map & Wiring Linter for AI Coding Agents**
 
@@ -36,7 +36,7 @@ pip install codemap-lint
 codemap --check
 
 # Try directly from GitHub before PyPI release
-uvx --from git+https://github.com/<your-user>/codemap-lint codemap --check
+uvx --from git+https://github.com/wongsakornku/codemap-lint codemap --check
 ```
 
 ---

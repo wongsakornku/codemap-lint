@@ -23,6 +23,11 @@ classifiers = [
     "Topic :: Software Development :: Quality Assurance",
 ]
 
+[project.urls]
+Homepage = "https://github.com/wongsakornku/codemap-lint"
+Repository = "https://github.com/wongsakornku/codemap-lint"
+Issues = "https://github.com/wongsakornku/codemap-lint/issues"
+
 [project.scripts]
 codemap = "code_map.cli:main"
 codemap-lint = "code_map.cli:main"
