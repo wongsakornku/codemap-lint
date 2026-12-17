@@ -1,0 +1,11 @@
+target-version = "py311"
+line-length = 120
+
+[lint]
+select = ["E9", "E7", "F", "I", "B"]
+
+[lint.isort]
+known-first-party = ["code_map"]
+
+[format]
+quote-style = "double"

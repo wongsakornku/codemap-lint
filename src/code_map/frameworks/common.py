@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
 import re
+from collections.abc import Iterator
+from typing import Any
 
 
 def normalize_api_path(path: str) -> str:

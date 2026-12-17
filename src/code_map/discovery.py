@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import fnmatch
 import os
-from pathlib import Path
 import re
+from pathlib import Path
 
 from code_map.core.models import DiscoveredFiles, ProjectConfig
 

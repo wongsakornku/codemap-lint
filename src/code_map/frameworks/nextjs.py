@@ -1,8 +1,8 @@
 """Next.js App Router framework adapter (app/**/route.{ts,tsx,js,mjs})."""
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef

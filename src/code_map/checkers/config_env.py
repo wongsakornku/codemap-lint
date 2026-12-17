@@ -1,14 +1,13 @@
 """Environment variable, opt-in settings contract, typo, and duplicate helper checkers."""
 from __future__ import annotations
 
-from collections import defaultdict
 import difflib
 import re
+from collections import defaultdict
 from typing import Any
 
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig
-
 
 _BUILTIN_RUNTIME_ENV = frozenset(
     {

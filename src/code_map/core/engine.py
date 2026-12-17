@@ -1,9 +1,9 @@
 """Core orchestration engine for outline, cross-layer find, contract check, and docs check."""
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from pathlib import Path
-import re
 from typing import Any
 
 from code_map.checkers.config_env import check_config_and_env
@@ -13,7 +13,6 @@ from code_map.config import load_config
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig
 from code_map.discovery import discover_files, rel_path
-from code_map.frameworks.common import normalize_api_path
 from code_map.frameworks.fastapi import FastAPIAdapter, fastapi_route_label
 from code_map.frameworks.flask import FlaskAdapter, flask_route_label
 from code_map.frameworks.nextjs import NextJSAdapter, nextjs_route_path

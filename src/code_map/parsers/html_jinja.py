@@ -1,8 +1,8 @@
 """HTML and Jinja2 template parser: --outline, DOM ids, inline events, includes, and inline JS."""
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 from code_map.core.cache import FileCache
 from code_map.core.models import ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig

@@ -2,9 +2,8 @@
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
-from pathlib import Path
 import re
+from pathlib import Path
 from typing import Any, Callable
 
 from code_map.core.cache import FileCache
@@ -236,14 +235,14 @@ def find_python_symbols(
         consumed: set[int] = set()
         str_candidates: list[ast.JoinedStr | ast.Constant] = []
 
-        def _dkey(cnode: Any, lineno: int) -> None:
-            consumed.add(id(cnode))
+        def _dkey(cnode: Any, lineno: int, _rel: str = rel, _consumed: set[int] = consumed) -> None:
+            _consumed.add(id(cnode))
             kv = cnode.value
             if _match_name(kv) and kv not in excl:
-                sig = (rel, lineno, kv)
+                sig = (_rel, lineno, kv)
                 if sig not in seen_dkeys:
                     seen_dkeys.add(sig)
-                    dict_keys.append({"name": kv, "file": rel, "line": lineno})
+                    dict_keys.append({"name": kv, "file": _rel, "line": lineno})
 
         stack: list[tuple[ast.AST, str]] = [(tree, "")]
         while stack:

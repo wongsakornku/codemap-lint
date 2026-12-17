@@ -1,11 +1,11 @@
 """Documentation drift checker (--check-docs) for AGENTS.md, CLAUDE.md, skills, and docs."""
 from __future__ import annotations
 
-from collections import defaultdict
 import glob
 import os
-from pathlib import Path
 import re
+from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 from code_map.core.cache import FileCache

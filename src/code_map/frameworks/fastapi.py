@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import ast
+import re
 from collections import deque
 from pathlib import Path
-import re
 
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef

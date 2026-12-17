@@ -1,8 +1,8 @@
 """Java & Spring Boot parser: --outline, --find symbols, @Value checks, and application.{properties,yml}."""
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 from typing import Any
 
 from code_map.core.cache import FileCache

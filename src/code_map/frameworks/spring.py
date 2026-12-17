@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import fnmatch
-from pathlib import Path
 import re
+from pathlib import Path
 
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
@@ -78,10 +78,10 @@ def extract_webflux_functional_routes(lines: list[str]) -> list[tuple[int, str, 
         events.sort(key=lambda item: item[0])
         cur_pos = 0
 
-        def _advance_to(target: int) -> None:
+        def _advance_to(target: int, _bline: str = bracket_line) -> None:
             nonlocal cur_pos, brace_depth, paren_depth
             while cur_pos < target:
-                ch = bracket_line[cur_pos]
+                ch = _bline[cur_pos]
                 if ch == "{":
                     brace_depth += 1
                 elif ch == "}":

@@ -1,10 +1,10 @@
 """Vanilla JavaScript parser: --outline, --find symbols, fetch() calls, DOM refs, and window globals."""
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
-import re
 from typing import Any
 
 from code_map.core.cache import FileCache

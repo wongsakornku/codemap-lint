@@ -1,8 +1,8 @@
 """Optional configuration loader supporting .codemap.toml and pyproject.toml [tool.codemap]."""
 from __future__ import annotations
 
-from pathlib import Path
 import tomllib
+from pathlib import Path
 from typing import Any
 
 from code_map.core.models import (

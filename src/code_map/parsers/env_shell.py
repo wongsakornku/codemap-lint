@@ -1,8 +1,8 @@
 """Environment template (.env.example) and shell script (*.sh) parser."""
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 from code_map.core.cache import FileCache
 from code_map.core.models import LayerFacts, Location

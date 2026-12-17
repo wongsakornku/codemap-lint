@@ -1,8 +1,8 @@
 """TypeScript / React (TSX) parser: --outline, fetch() extraction, and process.env.* reads."""
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 from code_map.core.cache import FileCache
 from code_map.core.models import LayerFacts, Location, OutlineItem, ProjectConfig

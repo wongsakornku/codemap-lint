@@ -1,8 +1,8 @@
 """Cross-layer wiring checkers: routes <-> fetches, events <-> handlers, DOM ids, window globals."""
 from __future__ import annotations
 
-from collections import defaultdict
 import fnmatch
+from collections import defaultdict
 from typing import Any
 
 from code_map.core.models import LayerFacts, ProjectConfig
