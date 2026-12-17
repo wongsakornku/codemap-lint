@@ -26,6 +26,8 @@ def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
     proj = raw.get("project") or {}
     exclude = _str_tuple(proj.get("exclude"))
     api_prefixes = _str_tuple(proj.get("api_prefixes"), default=("/api/",))
+    raw_max_bytes = proj.get("max_file_bytes")
+    max_file_bytes = int(raw_max_bytes) if isinstance(raw_max_bytes, int) and not isinstance(raw_max_bytes, bool) and raw_max_bytes >= 0 else 512 * 1024
 
     st_raw = raw.get("settings") or {}
     settings = SettingsConfig(
@@ -72,6 +74,7 @@ def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
     return ProjectConfig(
         exclude=exclude,
         api_prefixes=api_prefixes,
+        max_file_bytes=max_file_bytes,
         settings=settings,
         services=tuple(services),
         duplicate_helpers=dup_cfg,

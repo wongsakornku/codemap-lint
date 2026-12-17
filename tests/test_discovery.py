@@ -66,3 +66,32 @@ class DiscoveryTests(FakeRepoTestCase):
         disc = discover_files(self.root, cfg)
         py_rels = {rel_path(p, self.root) for p in disc.py_files}
         self.assertEqual(py_rels, {"pkg/mod/file.py"})
+
+    def test_skips_generated_dirs_and_large_or_minified_bundles(self) -> None:
+        self.write("app.py", "x = 1\n")
+        self.write("static/app.js", "function ok() {}\n")
+        self.write("graphify-out/graph.html", "<div>generated</div>\n")
+        self.write("coverage/index.html", "<div>cov</div>\n")
+        # >16 KB minified single-line JS bundle (>2000-char line)
+        self.write("static/bundle.js", "var a=1;" * 2500 + "\n")
+        # >512 KB multi-line HTML generated file
+        self.write("static/huge.html", ("<div>line</div>\n" * 35000))
+
+        cfg = load_config(self.root)
+        disc = discover_files(self.root, cfg)
+        all_rels = {rel_path(p, self.root) for p in disc.all_files}
+
+        self.assertIn("app.py", all_rels)
+        self.assertIn("static/app.js", all_rels)
+        self.assertNotIn("graphify-out/graph.html", all_rels)
+        self.assertNotIn("coverage/index.html", all_rels)
+        self.assertNotIn("static/bundle.js", all_rels)
+        self.assertNotIn("static/huge.html", all_rels)
+
+        # Explicitly disabling max_file_bytes allows non-minified large files
+        self.write(".codemap.toml", "[project]\nmax_file_bytes = 0\n")
+        cfg_unlimited = load_config(self.root)
+        disc_unlimited = discover_files(self.root, cfg_unlimited)
+        unlimited_rels = {rel_path(p, self.root) for p in disc_unlimited.all_files}
+        self.assertIn("static/huge.html", unlimited_rels)
+        self.assertNotIn("static/bundle.js", unlimited_rels)

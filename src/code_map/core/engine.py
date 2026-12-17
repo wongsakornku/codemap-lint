@@ -20,6 +20,7 @@ from code_map.parsers.env_shell import extract_env_shell_facts
 from code_map.parsers.html_jinja import extract_html_facts, outline_html
 from code_map.parsers.js_vanilla import extract_js_facts, find_js_symbols, outline_js
 from code_map.parsers.python_ast import (
+    exact_text_pattern,
     extract_python_facts,
     extract_static_setting_keys,
     find_python_symbols,
@@ -161,24 +162,38 @@ class CodeMapEngine:
         facts = self._collect_facts(discovered)
         return _run_check_docs(self.root, self.cache, discovered, facts, self.config, doc_files=doc_files)
 
-    def _scan_text(self, q: str, files: list[str], limit: int = 40) -> list[dict[str, Any]]:
+    def _scan_text(
+        self,
+        q: str,
+        files: list[str],
+        limit: int = 40,
+        text_pat: re.Pattern[str] | None = None,
+    ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for fp in files:
             rel = rel_path(fp, self.root)
             for lineno, line in enumerate(self.cache.read_lines(fp), 1):
-                if q in line.lower():
+                matched = bool(text_pat.search(line)) if text_pat is not None else q in line.lower()
+                if matched:
                     out.append({"file": rel, "line": lineno, "text": line.strip()[:140]})
                     if limit > 0 and len(out) >= limit:
                         return out
         return out
 
-    def _scan_tests(self, q: str, test_files: list[str], limit: int) -> tuple[list[dict[str, Any]], int]:
+    def _scan_tests(
+        self,
+        q: str,
+        test_files: list[str],
+        limit: int,
+        text_pat: re.Pattern[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
         out: list[dict[str, Any]] = []
         for fp in test_files:
             rel = rel_path(fp, self.root)
             first, hits = 0, 0
             for lineno, line in enumerate(self.cache.read_lines(fp), 1):
-                if q in line.lower():
+                matched = bool(text_pat.search(line)) if text_pat is not None else q in line.lower()
+                if matched:
                     hits += 1
                     first = first or lineno
             if hits:
@@ -187,7 +202,7 @@ class CodeMapEngine:
         total = len(out)
         return (out if limit <= 0 else out[:limit]), total
 
-    def find(self, query: str, limit: int = 40) -> dict[str, Any]:
+    def find(self, query: str, limit: int = 40, exact: bool = False) -> dict[str, Any]:
         """Trace a query across backend, frontend, settings, env, tests, and docs."""
         if len(query.strip()) < MIN_QUERY_LEN:
             return {
@@ -195,10 +210,11 @@ class CodeMapEngine:
                 "error": f"query too short (min {MIN_QUERY_LEN} chars): every file would match",
             }
         self.cache.clear()
-        return self._find_inner(query, limit=limit)
+        return self._find_inner(query, limit=limit, exact=exact)
 
-    def _find_inner(self, query: str, limit: int = 40) -> dict[str, Any]:
+    def _find_inner(self, query: str, limit: int = 40, exact: bool = False) -> dict[str, Any]:
         q = query.lower()
+        text_pat = exact_text_pattern(query) if exact else None
         discovered = self._discover()
 
         py_files = [fp for fp in discovered.py_files if q in self.cache.read_text(fp).lower()]
@@ -208,7 +224,10 @@ class CodeMapEngine:
 
         # Settings (if configured via [settings].sources)
         known_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
-        matched_keys = sorted(k for k in known_settings if q in k.lower())
+        matched_keys = sorted(
+            (k for k in known_settings if (k.lower() == q if exact else q in k.lower())),
+            key=lambda k: (0 if k.lower() == q else 1, k),
+        )
         settings_uses: dict[str, list[dict[str, Any]]] = {}
         settings_decl: dict[str, list[dict[str, Any]]] = defaultdict(list)
         settings_web: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -232,27 +251,60 @@ class CodeMapEngine:
                         if wpat.search(line):
                             settings_web[k].append({"file": rel, "line": lineno})
 
-        routes = [r.to_dict() for r in facts.routes if q in r.path.lower() or q in r.norm.lower()]
-        fetches = [f.to_dict() for f in facts.api_calls if q in f.raw.lower() or q in f.norm.lower()]
+        routes = sorted(
+            (
+                r.to_dict()
+                for r in facts.routes
+                if (
+                    (r.path.lower() == q or r.norm.lower() == q)
+                    if exact
+                    else (q in r.path.lower() or q in r.norm.lower())
+                )
+            ),
+            key=lambda r: (0 if r["path"].lower() == q or r["norm"].lower() == q else 1, r["file"], r["line"]),
+        )
+        fetches = sorted(
+            (
+                f.to_dict()
+                for f in facts.api_calls
+                if (
+                    (f.raw.lower() == q or f.norm.lower() == q)
+                    if exact
+                    else (q in f.raw.lower() or q in f.norm.lower())
+                )
+            ),
+            key=lambda f: (0 if f["raw"].lower() == q or f["norm"].lower() == q else 1, f["file"], f["line"]),
+        )
 
         onclicks: dict[str, list[dict[str, Any]]] = {
             fn: [loc.to_dict() for loc in locs]
-            for fn, locs in sorted(facts.event_refs.items())
-            if q in fn.lower()
+            for fn, locs in sorted(facts.event_refs.items(), key=lambda kv: (0 if kv[0].lower() == q else 1, kv[0]))
+            if (fn.lower() == q if exact else q in fn.lower())
         }
 
         dom_ids: dict[str, list[dict[str, Any]]] = defaultdict(list)
         seen_dom: set[tuple[str, str, int]] = set()
-        for source_map in (facts.dom_defs, facts.dom_refs):
-            for el_id, locs in source_map.items():
-                if q in el_id.lower():
-                    for loc in locs:
-                        sig = (el_id, loc.file, loc.line)
-                        if sig not in seen_dom:
-                            seen_dom.add(sig)
-                            dom_ids[el_id].append(loc.to_dict())
+        dom_keys = sorted(
+            (
+                el_id
+                for el_id in set(facts.dom_defs) | set(facts.dom_refs)
+                if (el_id.lower() == q if exact else q in el_id.lower())
+            ),
+            key=lambda k: (0 if k.lower() == q else 1, k),
+        )
+        for el_id in dom_keys:
+            for source_map in (facts.dom_defs, facts.dom_refs):
+                for loc in source_map.get(el_id, ()):
+                    sig = (el_id, loc.file, loc.line)
+                    if sig not in seen_dom:
+                        seen_dom.add(sig)
+                        dom_ids[el_id].append(loc.to_dict())
 
-        includes = [inc for inc in facts.template_includes if q in inc["name"].lower()]
+        includes = [
+            inc
+            for inc in facts.template_includes
+            if (inc["name"].lower() == q if exact else q in inc["name"].lower())
+        ]
 
         py_path_refs: list[dict[str, Any]] = []
         if query.startswith("/"):
@@ -260,17 +312,25 @@ class CodeMapEngine:
             for fp in py_files:
                 rel = rel_path(fp, self.root)
                 for lineno, line in enumerate(self.cache.read_lines(fp), 1):
-                    if q in line.lower() and (rel, lineno) not in route_locs:
+                    line_hit = bool(text_pat.search(line)) if text_pat is not None else q in line.lower()
+                    if line_hit and (rel, lineno) not in route_locs:
                         py_path_refs.append({"file": rel, "line": lineno})
 
         env_hits: dict[str, dict[str, list[dict[str, Any]]]] = {}
-        for k in sorted(set(facts.env_reads) | set(facts.env_decls) | set(facts.env_sh)):
-            if q in k.lower():
-                env_hits[k] = {
-                    "reads": [loc.to_dict() for loc in facts.env_reads.get(k, [])],
-                    "example": [loc.to_dict() for loc in facts.env_decls.get(k, [])],
-                    "sh": [loc.to_dict() for loc in facts.env_sh.get(k, [])],
-                }
+        env_keys = sorted(
+            (
+                k
+                for k in set(facts.env_reads) | set(facts.env_decls) | set(facts.env_sh)
+                if (k.lower() == q if exact else q in k.lower())
+            ),
+            key=lambda k: (0 if k.lower() == q else 1, k),
+        )
+        for k in env_keys:
+            env_hits[k] = {
+                "reads": [loc.to_dict() for loc in facts.env_reads.get(k, [])],
+                "example": [loc.to_dict() for loc in facts.env_decls.get(k, [])],
+                "sh": [loc.to_dict() for loc in facts.env_sh.get(k, [])],
+            }
 
         sub_lim = 0 if limit <= 0 else (15 if limit == 40 else limit)
         js_res = find_js_symbols(
@@ -280,6 +340,7 @@ class CodeMapEngine:
             self.cache,
             limit=limit,
             exclude_keys=set(matched_keys) | set(dom_ids.keys()) | set(onclicks.keys()),
+            exact=exact,
         )
         py_res = find_python_symbols(
             query,
@@ -288,10 +349,11 @@ class CodeMapEngine:
             self.cache,
             limit=limit,
             exclude_dict_keys=set(matched_keys),
+            exact=exact,
         )
-        tests_list, tests_total = self._scan_tests(q, discovered.py_test_files, limit=sub_lim)
+        tests_list, tests_total = self._scan_tests(q, discovered.py_test_files, limit=sub_lim, text_pat=text_pat)
         other_files = [fp for fp in discovered.other_files if q in self.cache.read_text(fp).lower()]
-        other_hits = self._scan_text(q, other_files, limit=sub_lim)
+        other_hits = self._scan_text(q, other_files, limit=sub_lim, text_pat=text_pat)
 
         py_path_total = len(py_path_refs)
         py_path_capped = py_path_refs if limit <= 0 else py_path_refs[:limit]
@@ -323,7 +385,7 @@ class CodeMapEngine:
         }
 
         res["text"] = (
-            self._scan_text(q, py_files + web_files, limit=limit)
+            self._scan_text(q, py_files + web_files, limit=limit, text_pat=text_pat)
             if not _IDENT_QUERY_PAT.fullmatch(query) or not _has_structured(res)
             else []
         )
@@ -337,7 +399,7 @@ class CodeMapEngine:
         # Dotted fallback (`obj.attr` -> `attr`)
         m = _DOTTED_PAT.fullmatch(query)
         if m and not _has_structured(res) and m.group(1).lower() not in _FILE_EXTS:
-            sub = self._find_inner(m.group(1), limit=limit)
+            sub = self._find_inner(m.group(1), limit=limit, exact=exact)
             sub["query"] = query
             sub["note"] = (
                 f"no symbol named '{query}': showing '{m.group(1)}' "
@@ -350,7 +412,7 @@ class CodeMapEngine:
             covered = set(_iter_locs(res))
             unc = [
                 t
-                for t in self._scan_text(q, py_files + web_files, limit=0)
+                for t in self._scan_text(q, py_files + web_files, limit=0, text_pat=text_pat)
                 if (t["file"], t["line"]) not in covered
             ]
             res["unclassified_total"] = len(unc)

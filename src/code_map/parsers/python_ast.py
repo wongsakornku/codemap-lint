@@ -60,8 +60,28 @@ def enclosing_fn(spans: list[tuple[int, int, str]], lineno: int) -> str:
     return name
 
 
-def _cap(items: list[dict[str, Any]], limit: int, label: str, trunc: dict[str, int]) -> list[dict[str, Any]]:
-    ordered = sorted(items, key=lambda x: (x["file"], x.get("line", 0)))
+def exact_text_pattern(query: str) -> re.Pattern[str]:
+    """Build a case-insensitive whole-word/token regex for --exact text/string matches."""
+    left = r"(?<!\w)" if query and (query[0].isalnum() or query[0] == "_") else ""
+    right = r"(?!\w)" if query and (query[-1].isalnum() or query[-1] == "_") else ""
+    return re.compile(left + re.escape(query) + right, re.I)
+
+
+def _cap(
+    items: list[dict[str, Any]],
+    limit: int,
+    label: str,
+    trunc: dict[str, int],
+    q: str = "",
+) -> list[dict[str, Any]]:
+    ordered = sorted(
+        items,
+        key=lambda x: (
+            0 if q and str(x.get("name", "")).lower() == q else 1,
+            x["file"],
+            x.get("line", 0),
+        ),
+    )
     if limit <= 0 or len(ordered) <= limit:
         return ordered
     trunc[label] = len(ordered) - limit
@@ -107,10 +127,16 @@ def find_python_symbols(
     cache: FileCache,
     limit: int = 40,
     exclude_dict_keys: set[str] | None = None,
+    exact: bool = False,
 ) -> dict[str, Any]:
     """Search Python AST for definitions, calls, attrs, constants, dict keys, args, SQL refs, imports, and strings."""
     q = query.lower()
     excl = exclude_dict_keys or set()
+    text_pat = exact_text_pattern(query) if exact else None
+
+    def _match_name(cand: str) -> bool:
+        cl = cand.lower()
+        return cl == q if exact else q in cl
     defs: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
     attrs: list[dict[str, Any]] = []
@@ -127,11 +153,14 @@ def find_python_symbols(
     seen_sql: set[tuple[str, int, str]] = set()
     seen_strs: set[tuple[str, int]] = set()
 
-    word_pat = (
-        re.compile(r"(?<![\w])[\w]*" + re.escape(query) + r"[\w]*(?![\w])", re.I)
-        if re.fullmatch(r"\w+", query)
-        else None
-    )
+    if re.fullmatch(r"\w+", query):
+        word_pat = (
+            re.compile(r"(?<!\w)" + re.escape(query) + r"(?!\w)", re.I)
+            if exact
+            else re.compile(r"(?<![\w])[\w]*" + re.escape(query) + r"[\w]*(?![\w])", re.I)
+        )
+    else:
+        word_pat = None
 
     for fp in files:
         tree = cache.parse_ast(fp)
@@ -148,7 +177,7 @@ def find_python_symbols(
             elif isinstance(top, ast.AnnAssign) and isinstance(top.target, ast.Name):
                 targets = [(top.target.id, top.lineno)]
             for cname, clino in targets:
-                if is_const_name(cname) and q in cname.lower():
+                if is_const_name(cname) and _match_name(cname):
                     defs.append({"name": cname, "kind": "Const", "file": rel, "line": clino})
                     const_def_lines.add((clino, cname))
 
@@ -164,16 +193,16 @@ def find_python_symbols(
         def _dkey(cnode: Any, lineno: int) -> None:
             consumed.add(id(cnode))
             kv = cnode.value
-            if q in kv.lower() and kv not in excl:
+            if _match_name(kv) and kv not in excl:
                 sig = (rel, lineno, kv)
                 if sig not in seen_dkeys:
                     seen_dkeys.add(sig)
                     dict_keys.append({"name": kv, "file": rel, "line": lineno})
 
         for node in ast.walk(tree):
-            if isinstance(node, ast.arg) and q in node.arg.lower():
+            if isinstance(node, ast.arg) and _match_name(node.arg):
                 args.append({"name": node.arg, "file": rel, "line": node.lineno, "kind": "param"})
-            elif isinstance(node, ast.keyword) and node.arg and q in node.arg.lower():
+            elif isinstance(node, ast.keyword) and node.arg and _match_name(node.arg):
                 args.append({"name": node.arg, "file": rel, "line": getattr(node, "lineno", 0) or 0, "kind": "kw"})
             elif isinstance(node, ast.Compare) and _is_str(node.left) and any(isinstance(o, (ast.In, ast.NotIn)) for o in node.ops):
                 _dkey(node.left, node.lineno)
@@ -188,10 +217,10 @@ def find_python_symbols(
 
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if q in node.name.lower():
+                if _match_name(node.name):
                     defs.append({"name": node.name, "kind": type(node).__name__, "file": rel, "line": node.lineno})
             elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                if len(node.id) >= 3 and is_const_name(node.id) and q in node.id.lower() and (node.lineno, node.id) not in const_def_lines:
+                if len(node.id) >= 3 and is_const_name(node.id) and _match_name(node.id) and (node.lineno, node.id) not in const_def_lines:
                     sig = (rel, node.lineno, node.id)
                     if sig not in seen_consts:
                         seen_consts.add(sig)
@@ -203,19 +232,19 @@ def find_python_symbols(
                 elif isinstance(node.func, ast.Attribute):
                     cname = node.func.attr
                     call_attr_locs.add((rel, node.lineno, cname))
-                if cname and q in cname.lower():
+                if cname and _match_name(cname):
                     calls.append({"name": cname, "file": rel, "line": node.lineno})
                 if (
                     isinstance(node.func, ast.Name)
                     and node.func.id in _ATTR_FUNCS
                     and len(node.args) >= 2
                     and _is_str(node.args[1])
-                    and q in node.args[1].value.lower()
+                    and _match_name(node.args[1].value)
                 ):
                     consumed.add(id(node.args[1]))
                     raw_attrs.append((node.args[1].value, node.lineno))
             elif isinstance(node, ast.Attribute):
-                if q in node.attr.lower():
+                if _match_name(node.attr):
                     if len(node.attr) >= 3 and is_const_name(node.attr) and isinstance(node.ctx, ast.Load):
                         sig = (rel, node.lineno, node.attr)
                         if sig not in seen_consts:
@@ -247,27 +276,36 @@ def find_python_symbols(
                             sql_refs.append({"name": m.group(0), "file": rel, "line": lineno})
             elif isinstance(node, ast.Import):
                 for alias in node.names:
-                    if q in alias.name.lower() or (alias.asname and q in alias.asname.lower()):
+                    matched = (
+                        _match_name(alias.name)
+                        or (exact and alias.name.rsplit(".", 1)[-1].lower() == q)
+                        or (alias.asname and _match_name(alias.asname))
+                    )
+                    if matched:
                         imports.append({"name": alias.name, "file": rel, "line": node.lineno})
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 matched_names = [
-                    a.name for a in node.names if q in a.name.lower() or (a.asname and q in a.asname.lower())
+                    a.name for a in node.names if _match_name(a.name) or (a.asname and _match_name(a.asname))
                 ]
-                if q in mod.lower() or matched_names:
-                    label = mod if (mod and q in mod.lower()) else f"{mod}.{','.join(matched_names)}"
+                mod_hit = bool(mod) and (_match_name(mod) or (exact and mod.rsplit(".", 1)[-1].lower() == q))
+                if mod_hit or matched_names:
+                    label = mod if mod_hit else f"{mod}.{','.join(matched_names)}"
                     imports.append({"name": label, "file": rel, "line": node.lineno})
 
         for node in ast.walk(tree):
             if isinstance(node, ast.JoinedStr):
                 parts = [v for v in node.values if _is_str(v)]
                 consumed.update(id(v) for v in parts)
-                if id(node) not in consumed and any(q in v.value.lower() for v in parts):
+                hit = any(text_pat.search(v.value) for v in parts) if text_pat is not None else any(q in v.value.lower() for v in parts)
+                if id(node) not in consumed and hit:
                     text = "".join(v.value if _is_str(v) else "{}" for v in node.values)
                     if (rel, node.lineno) not in seen_strs:
                         seen_strs.add((rel, node.lineno))
                         strs.append({"name": text[:60], "file": rel, "line": node.lineno})
-            elif _is_str(node) and id(node) not in consumed and q in node.value.lower():
+            elif _is_str(node) and id(node) not in consumed and (
+                bool(text_pat.search(node.value)) if text_pat is not None else q in node.value.lower()
+            ):
                 if (rel, node.lineno) not in seen_strs:
                     seen_strs.add((rel, node.lineno))
                     strs.append({"name": node.value[:60], "file": rel, "line": node.lineno})
@@ -283,15 +321,15 @@ def find_python_symbols(
     str_lim = 0 if limit <= 0 else (30 if limit == 40 else limit)
     trunc: dict[str, int] = {}
     return {
-        "definitions": _cap(defs, limit, "py_defs", trunc),
-        "calls": _cap(calls, calls_lim, "py_calls", trunc),
-        "attrs": _cap(attrs, limit, "py_attrs", trunc),
-        "const_refs": _cap(const_refs, const_lim, "py_const_refs", trunc),
-        "dict_keys": _cap(dict_keys, limit, "py_dict_keys", trunc),
-        "args": _cap(args, limit, "py_args", trunc),
+        "definitions": _cap(defs, limit, "py_defs", trunc, q=q),
+        "calls": _cap(calls, calls_lim, "py_calls", trunc, q=q),
+        "attrs": _cap(attrs, limit, "py_attrs", trunc, q=q),
+        "const_refs": _cap(const_refs, const_lim, "py_const_refs", trunc, q=q),
+        "dict_keys": _cap(dict_keys, limit, "py_dict_keys", trunc, q=q),
+        "args": _cap(args, limit, "py_args", trunc, q=q),
         "strings": _cap(strs, str_lim, "py_strings", trunc),
-        "imports": _cap(imports, limit, "py_imports", trunc),
-        "sql_refs": _cap(sql_refs, limit, "py_sql_refs", trunc),
+        "imports": _cap(imports, limit, "py_imports", trunc, q=q),
+        "sql_refs": _cap(sql_refs, limit, "py_sql_refs", trunc, q=q),
         "truncated": trunc,
     }
 

@@ -75,3 +75,12 @@ class CLITests(FakeRepoTestCase):
 
         missing_cfg = self._run_cli("--config", "no_such_file.toml", "--check")
         self.assertEqual(missing_cfg.returncode, 2)
+
+    def test_cli_find_exact_flag(self) -> None:
+        self.write("a.py", "def on_message_received(): pass\n")
+        self.write("b.py", "def on_message(): pass\n")
+        res = self._run_cli("--find", "on_message", "--exact", "--json")
+        self.assertEqual(res.returncode, 0)
+        data = json.loads(res.stdout)
+        defs = [d["name"] for d in data["python"]["definitions"]]
+        self.assertEqual(defs, ["on_message"])

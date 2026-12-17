@@ -38,6 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--limit", type=int, default=40, help="Max items per section in --find (0 = unlimited, default 40)")
     ap.add_argument("--all", action="store_true", help="Lift per-section caps in --find (alias for --limit 0)")
+    ap.add_argument("--exact", action="store_true", help="Match whole-word / exact symbol names in --find")
     ap.add_argument("--strict", action="store_true", help="Exit 1 on info findings as well as errors in --check")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     return ap
@@ -74,14 +75,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.find:
         queries = [q.strip() for q in args.find.split(",") if q.strip()] or [args.find]
         if len(queries) > 1:
-            results = [engine.find(q, limit=limit) for q in queries]
+            results = [engine.find(q, limit=limit, exact=args.exact) for q in queries]
             print(
                 format_json(results)
                 if args.as_json
                 else "\n".join(format_find(r, limit=limit) for r in results)
             )
             return 1 if any(r.get("error") for r in results) else 0
-        res = engine.find(queries[0], limit=limit)
+        res = engine.find(queries[0], limit=limit, exact=args.exact)
         print(format_json(res) if args.as_json else format_find(res, limit=limit))
         return 1 if res.get("error") else 0
 

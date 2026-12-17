@@ -12,6 +12,10 @@ To enable project-specific checks or baselines, create `.codemap.toml` in your r
 exclude = ["legacy/**", "migrations/**"]
 # URL prefixes treated as API endpoints (default: ["/api/"])
 api_prefixes = ["/api/", "/v1/"]
+# Skip files larger than this byte limit (default: 524288 = 512 KB, 0 = unlimited).
+# Minified/bundle JS & HTML files (>=16 KB with >2000-char lines) and generated dirs
+# like graphify-out/ or coverage/ are also auto-skipped.
+max_file_bytes = 524288
 
 [settings]
 # Static AST extraction (never imports target code).

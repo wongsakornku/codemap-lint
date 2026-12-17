@@ -89,3 +89,61 @@ class FindTests(FakeRepoTestCase):
 
         full = engine.find("streak_item", limit=0)
         self.assertEqual(len(full["python"]["dict_keys"]), 50)
+
+    def test_exact_flag_and_exact_match_ranking(self) -> None:
+        self.write(
+            "a_partial.py",
+            """
+            def on_message_received(payload):
+                return extract_session_messages_content(payload)
+            """,
+        )
+        self.write(
+            "z_exact.py",
+            """
+            # note: on_message and on_message_received
+            def on_message(msg):
+                return msg
+
+            def dispatch(msg):
+                return on_message(msg)
+            """,
+        )
+        self.write(
+            "static/chat.js",
+            """
+            function on_message_received(e) { return e; }
+            function on_message(e) { return e; }
+            """,
+        )
+        self.write(
+            "tests/test_chat.py",
+            """
+            def test_partial():
+                assert on_message_received("hi")
+            """,
+        )
+        self.write(
+            "tests/test_z_exact.py",
+            """
+            def test_exact():
+                assert on_message("hi")
+            """,
+        )
+
+        engine = CodeMapEngine(self.root)
+
+        # Default (substring) ranks exact matches ahead of partial matches
+        ranked = engine.find("on_message")
+        py_defs = [d["name"] for d in ranked["python"]["definitions"]]
+        self.assertEqual(py_defs, ["on_message", "on_message_received"])
+        js_defs = [d["name"] for d in ranked["js"]["definitions"]]
+        self.assertEqual(js_defs, ["on_message", "on_message_received"])
+
+        # --exact returns only whole-word/exact symbol matches
+        exact_res = engine.find("on_message", exact=True)
+        self.assertEqual([d["name"] for d in exact_res["python"]["definitions"]], ["on_message"])
+        self.assertEqual([c["name"] for c in exact_res["python"]["calls"]], ["on_message"])
+        self.assertEqual([d["name"] for d in exact_res["js"]["definitions"]], ["on_message"])
+        self.assertEqual([t["file"] for t in exact_res["tests"]], ["tests/test_z_exact.py"])
+        self.assertEqual([(u["file"], u["line"]) for u in exact_res["unclassified"]], [("z_exact.py", 1)])

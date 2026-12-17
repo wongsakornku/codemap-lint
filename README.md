@@ -39,6 +39,8 @@ codemap --check
 uvx --from git+https://github.com/wongsakornku/codemap-lint codemap --check
 ```
 
+> **Agent Sandbox tip:** When an AI coding agent runs inside a restricted sandbox where directories outside the active workspace aren't mounted, install non-editably (`pip install /path/to/codemap-lint` or `pip install git+https://github.com/wongsakornku/codemap-lint.git`) instead of `pip install -e ...` so `codemap` works immediately inside any project environment.
+
 ---
 
 ## Core Modes
@@ -65,6 +67,7 @@ Traces a symbol, API route, DOM ID, config key, env var, or free-text string acr
 
 ```bash
 codemap --find /api/orders
+codemap --find on_message --exact
 codemap --find create_order,OrderService --all
 ```
 

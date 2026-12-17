@@ -209,6 +209,7 @@ class ProjectConfig:
 
     exclude: tuple[str, ...] = ()
     api_prefixes: tuple[str, ...] = ("/api/",)
+    max_file_bytes: int = 512 * 1024
     settings: SettingsConfig = field(default_factory=SettingsConfig)
     services: tuple[ServiceConfig, ...] = ()
     duplicate_helpers: DuplicateHelpersConfig = field(default_factory=DuplicateHelpersConfig)

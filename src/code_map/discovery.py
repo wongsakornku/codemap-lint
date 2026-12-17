@@ -30,12 +30,21 @@ DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
         "target",
         "htmlcov",
         ".eggs",
+        "graphify-out",
+        "coverage",
+        ".svelte-kit",
+        ".turbo",
+        ".parcel-cache",
+        "storybook-static",
     }
 )
 
 DEFAULT_IGNORED_REL_PREFIXES: tuple[str, ...] = (".claude/worktrees/",)
 
 _VENDOR_JS_SUFFIXES = (".min.js", ".production.js", ".bundle.js")
+_MINIFIED_CHECK_MIN_BYTES = 16 * 1024
+_MINIFIED_LINE_LEN = 2000
+_MINIFIED_PROBE_BYTES = 8192
 
 
 def rel_path(path: str | Path, root: Path) -> str:
@@ -195,6 +204,24 @@ def _is_other_text(rel: str) -> bool:
     return rel.endswith((".md", ".sh", ".toml", ".yml", ".yaml", ".txt"))
 
 
+def _is_large_or_minified_bundle(abs_fp: str, fname: str, max_bytes: int) -> bool:
+    try:
+        size = os.path.getsize(abs_fp)
+    except OSError:
+        return False
+    if max_bytes > 0 and size > max_bytes:
+        return True
+    if fname.endswith((".js", ".mjs", ".html", ".htm")) and size >= _MINIFIED_CHECK_MIN_BYTES:
+        try:
+            with open(abs_fp, "rb") as f:
+                sample = f.read(_MINIFIED_PROBE_BYTES).decode("utf-8", errors="replace")
+        except OSError:
+            return False
+        if any(len(line) > _MINIFIED_LINE_LEN for line in sample.split("\n")):
+            return True
+    return False
+
+
 def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
     """Walk root respecting .gitignore and classify discovered files."""
     matcher = GitIgnoreMatcher(root, config.exclude)
@@ -218,6 +245,8 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
             if matcher.is_ignored(f_rel, is_dir=False):
                 continue
             abs_fp = os.path.join(cur_root, fname)
+            if _is_large_or_minified_bundle(abs_fp, fname, config.max_file_bytes):
+                continue
             out.all_files.append(abs_fp)
 
             if fname.endswith(".py"):

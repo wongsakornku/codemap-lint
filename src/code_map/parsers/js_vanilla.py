@@ -297,10 +297,16 @@ def find_js_symbols(
     cache: FileCache,
     limit: int = 40,
     exclude_keys: set[str] | None = None,
+    exact: bool = False,
 ) -> dict[str, Any]:
     """Search JS/HTML files for function defs, calls, property reads, object keys, and string literals."""
     q = query.lower()
     excl = exclude_keys or set()
+
+    def _match_name(cand: str) -> bool:
+        cl = cand.lower()
+        return cl == q if exact else q in cl
+
     defs: list[dict[str, Any]] = []
     str_refs: list[dict[str, Any]] = []
     props: list[dict[str, Any]] = []
@@ -314,20 +320,20 @@ def find_js_symbols(
         for lineno, line in enumerate(cache.read_lines(fp), 1):
             if is_js:
                 for k in set(_JS_OBJ_KEY_PAT.findall(line)):
-                    if q in k.lower() and k not in excl:
+                    if _match_name(k) and k not in excl:
                         obj_keys.append({"name": k, "file": rel, "line": lineno})
             name = js_def(line)
-            if name and q in name.lower():
+            if name and _match_name(name):
                 defs.append({"name": name, "file": rel, "line": lineno})
             cleaned_js = _JS_LINE_STR_PAT.sub("", line)
             for p in set(_JS_PROP_PAT.findall(cleaned_js)):
-                if q in p.lower() and p not in excl and (p, rel, lineno) not in seen_prop:
+                if _match_name(p) and p not in excl and (p, rel, lineno) not in seen_prop:
                     seen_prop.add((p, rel, lineno))
                     props.append({"name": p, "file": rel, "line": lineno})
             if "/api/" not in line:
                 cleaned_attr = _HTML_ATTR_STR_PAT.sub("", line)
                 for s in _JS_STR_REF_PAT.findall(cleaned_attr):
-                    if q in s.lower() and s not in excl and (s, rel, lineno) not in seen_str:
+                    if _match_name(s) and s not in excl and (s, rel, lineno) not in seen_str:
                         seen_str.add((s, rel, lineno))
                         str_refs.append({"name": s, "file": rel, "line": lineno})
 
@@ -345,7 +351,14 @@ def find_js_symbols(
                     calls.append({"name": n, "file": rel, "line": lineno})
 
     def _cap(items: list[dict[str, Any]], lim: int, label: str, trunc: dict[str, int]) -> list[dict[str, Any]]:
-        ordered = sorted(items, key=lambda x: (x["file"], x["line"]))
+        ordered = sorted(
+            items,
+            key=lambda x: (
+                0 if str(x.get("name", "")).lower() == q else 1,
+                x["file"],
+                x["line"],
+            ),
+        )
         if lim <= 0 or len(ordered) <= lim:
             return ordered
         trunc[label] = len(ordered) - lim
