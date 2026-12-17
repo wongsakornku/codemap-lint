@@ -516,3 +516,107 @@ class NodeWebIntegrationTests(FakeRepoTestCase):
             {(r.method, r.path, r.norm) for r in facts.routes},
             {("GET", "/", "/"), ("POST", "/ping", "/ping")},
         )
+
+    def test_mid_path_api_substrings_are_not_extracted_as_routes(self) -> None:
+        self.write(
+            "client.ts",
+            """
+            view_file("/docs/api/router.md");
+            const p = "src/api/foo.ts";
+            fetch("https://example.com/docs/api/router.md");
+            fetch(`${dir}/docs/api/router.md`);
+            fetch("/api/real");
+            fetch("http://localhost:8000/api/local");
+            fetch(`${base}/api/dyn`);
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual(
+            [c["norm"] for c in check["unmapped_fetches"]],
+            ["/api/real", "/api/local"],
+        )
+        self.assertEqual([c["norm"] for c in check["unresolved_api_origins"]], ["/api/dyn"])
+        self.assertFalse(engine.find("/api/router.md", exact=True).get("fetches"))
+
+    def test_vite_proxy_downgrades_frontend_only_fetches_to_info(self) -> None:
+        self.write(".codemap.toml", '[project]\napi_prefixes = ["/api/", "/rpc/", "/preview-api/"]\n')
+        self.write(
+            "vite.config.ts",
+            """
+            const proxy = {
+                '/api': { target: process.env.API_TARGET || 'http://127.0.0.1:8000', changeOrigin: true },
+                '/api/': 'http://127.0.0.1:8000/api/',
+                '^/rpc/.*': 'http://127.0.0.1:8001',
+            };
+            export default {
+                server: { proxy },
+                preview: {
+                    proxy: {
+                        '/preview-api': 'http://127.0.0.1:8002',
+                    },
+                },
+            };
+            """,
+        )
+        self.write(
+            "src/client.ts",
+            """
+            fetch('/api/status');
+            fetch('/api/history?limit=30');
+            fetch('/rpc/ping');
+            fetch('/preview-api/health');
+            fetch('http://localhost:9000/api/direct');
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual([c["norm"] for c in check["unmapped_fetches"]], ["/api/direct"])
+        self.assertEqual(
+            [c["norm"] for c in check["proxied_fetches"]],
+            ["/api/status", "/api/history", "/rpc/ping", "/preview-api/health"],
+        )
+        self.assertFalse(engine.find("/api/status", exact=True)["fetches"] == [])
+        self.assertEqual(
+            [c["file"] for c in engine.find("/api/status", exact=True)["fetches"]],
+            ["src/client.ts"],
+        )
+
+    def test_vite_proxy_does_not_mask_local_backend_routes(self) -> None:
+        self.write(
+            "vite.config.ts",
+            """
+            import { defineConfig } from 'vite';
+            export default defineConfig({
+                server: {
+                    proxy: {
+                        '/api': 'http://127.0.0.1:8000',
+                    },
+                },
+            });
+            """,
+        )
+        self.write(
+            "server.js",
+            """
+            const express = require('express');
+            const app = express();
+            app.get('/api/status', handler);
+            """,
+        )
+        self.write(
+            "src/client.js",
+            """
+            fetch('/api/status');
+            fetch('/api/status', { method: 'POST' });
+            fetch('/api/typo');
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual(check["proxied_fetches"], [])
+        self.assertEqual([c["norm"] for c in check["unmapped_fetches"]], ["/api/typo"])
+        self.assertEqual(
+            [(c["method"], c["norm"]) for c in check["method_mismatches"]],
+            [("POST", "/api/status")],
+        )

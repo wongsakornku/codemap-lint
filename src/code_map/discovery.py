@@ -35,6 +35,10 @@ DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
         ".svelte-kit",
         ".turbo",
         ".parcel-cache",
+        ".cache",
+        ".vite",
+        ".output",
+        ".astro",
         "storybook-static",
         ".worktrees",
     }
@@ -80,6 +84,30 @@ def find_project_root(start: Path) -> Path:
         ):
             return candidate
     return cur
+
+
+def find_nested_git_repos(root: Path) -> list[str]:
+    """Return child git repo names when root has no project markers but holds 2+ git repos."""
+    if (
+        (root / ".git").exists()
+        or (root / ".codemap.toml").is_file()
+        or (root / "pyproject.toml").is_file()
+    ):
+        return []
+    repos: list[str] = []
+    try:
+        with os.scandir(root) as it:
+            for entry in it:
+                if entry.name in DEFAULT_IGNORED_DIRS or entry.name.startswith("."):
+                    continue
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                if (Path(entry.path) / ".git").exists():
+                    repos.append(entry.name)
+    except OSError:
+        return []
+    repos.sort()
+    return repos if len(repos) >= 2 else []
 
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:

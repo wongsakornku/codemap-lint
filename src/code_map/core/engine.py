@@ -12,7 +12,7 @@ from code_map.checkers.wiring import check_wiring
 from code_map.config import load_config
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig
-from code_map.discovery import discover_files, rel_path
+from code_map.discovery import discover_files, find_nested_git_repos, rel_path
 from code_map.frameworks.fastapi import FastAPIAdapter, fastapi_route_label
 from code_map.frameworks.flask import FlaskAdapter, flask_route_label
 from code_map.frameworks.go_web import GoWebAdapter
@@ -49,12 +49,14 @@ ERROR_KEYS: tuple[str, ...] = (
 
 INFO_KEYS: tuple[str, ...] = (
     "unresolved_api_origins",
+    "proxied_fetches",
     "unused_settings",
     "unused_window_handlers",
     "unused_env_example",
     "undeclared_env_reads",
     "suspected_setting_typos",
     "duplicate_helpers",
+    "nested_git_repos",
 )
 
 _DOTTED_PAT = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.([A-Za-z_]\w{2,})")
@@ -120,6 +122,10 @@ class CodeMapEngine:
             if mode != "docs" and isinstance(adapter, NodeWebAdapter):
                 facts.merge(adapter.extract_facts(
                     discovered, self.root, self.cache, self.config, route_literals=route_literals, hono_files=hono_files,
+                ))
+            elif mode != "docs" and isinstance(adapter, ViteAdapter):
+                facts.merge(adapter.extract_facts(
+                    discovered, self.root, self.cache, self.config, route_literals=route_literals,
                 ))
             else:
                 facts.merge(adapter.extract_facts(discovered, self.root, self.cache, self.config))
@@ -235,7 +241,7 @@ class CodeMapEngine:
         facts = self._collect_facts(discovered, mode="check")
         wiring = check_wiring(facts, self.config)
         cfg_env = check_config_and_env(facts, discovered, self.cache, self.config)
-        return {**wiring, **cfg_env}
+        return {**wiring, **cfg_env, "nested_git_repos": find_nested_git_repos(self.root)}
 
     def check_docs(self, doc_files: list[str] | None = None) -> dict[str, Any]:
         """Check backticked names, paths, routes, and #dom_ids in project documentation."""

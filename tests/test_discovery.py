@@ -1,8 +1,13 @@
 """Tests for auto-discovery, .gitignore rules, and file classification."""
 from __future__ import annotations
 
+import json
+
 from code_map.config import load_config
-from code_map.discovery import discover_files, find_project_root, rel_path
+from code_map.core.engine import CodeMapEngine
+from code_map.discovery import discover_files, find_nested_git_repos, find_project_root, rel_path
+from code_map.formatters.json_fmt import format_json
+from code_map.formatters.text import format_check
 from tests.helpers import FakeRepoTestCase
 
 
@@ -130,3 +135,38 @@ class DiscoveryTests(FakeRepoTestCase):
         self.assertIn("src/util.mts", ts_rels)
         self.assertIn("src/util.test.mts", ts_test_rels)
         self.assertIn("scripts/worker.cjs", js_rels)
+
+    def test_ignores_standard_ecosystem_cache_dirs(self) -> None:
+        self.write("src/app.js", "function ok() {}\n")
+        self.write(".cache/artifact.js", "function skip1() {}\n")
+        self.write(".vite/deps/chunk.js", "function skip2() {}\n")
+        self.write(".output/server/index.mjs", "function skip3() {}\n")
+        self.write(".astro/types.ts", "export type T = string;\n")
+
+        disc = discover_files(self.root, load_config(self.root))
+        all_rels = {rel_path(p, self.root) for p in disc.all_files}
+        self.assertEqual(all_rels, {"src/app.js"})
+
+    def test_nested_git_repos_hint(self) -> None:
+        (self.root / "repo_a" / ".git").mkdir(parents=True)
+        (self.root / "repo_b" / ".git").mkdir(parents=True)
+        self.write("repo_a/app.py", "def a(): return 1\n")
+        self.write("repo_b/app.py", "def b(): return 2\n")
+
+        self.assertEqual(find_nested_git_repos(self.root), ["repo_a", "repo_b"])
+        check = CodeMapEngine(self.root).check()
+        self.assertEqual(check["nested_git_repos"], ["repo_a", "repo_b"])
+        text = format_check(check)
+        self.assertIn("info nested_git_repos:", text)
+        self.assertIn("repo_a, repo_b", text)
+
+        # Single child git repo or marked root suppresses hint and prunes from compact JSON
+        (self.root / "repo_b" / ".git").rmdir()
+        self.assertEqual(find_nested_git_repos(self.root), [])
+        single_check = CodeMapEngine(self.root).check()
+        self.assertEqual(single_check["nested_git_repos"], [])
+        self.assertEqual(json.loads(format_json(single_check)), {})
+
+        (self.root / "repo_b" / ".git").mkdir(parents=True)
+        (self.root / ".git").mkdir()
+        self.assertEqual(find_nested_git_repos(self.root), [])

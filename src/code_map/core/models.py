@@ -123,6 +123,7 @@ class LayerFacts:
     """Language-agnostic intermediate representation shared between adapters and checkers."""
 
     routes: list[RouteDef] = field(default_factory=list)
+    proxy_prefixes: set[str] = field(default_factory=set)
     api_calls: list[ApiCall] = field(default_factory=list)
     dom_defs: dict[str, list[Location]] = field(default_factory=dict)
     dom_refs: dict[str, list[Location]] = field(default_factory=dict)
@@ -147,6 +148,7 @@ class LayerFacts:
     def merge(self, other: LayerFacts) -> None:
         """Merge facts from another adapter into this instance."""
         self.routes.extend(other.routes)
+        self.proxy_prefixes.update(other.proxy_prefixes)
         self.api_calls.extend(other.api_calls)
         self.template_includes.extend(other.template_includes)
         self.py_path_refs.extend(other.py_path_refs)

@@ -88,12 +88,26 @@ def _compile_api_pats(prefixes: tuple[str, ...]) -> tuple[re.Pattern[str], re.Pa
     return call_pat, str_pat
 
 
+_VALID_API_PREFIX_BEFORE_PAT = re.compile(
+    r"(?:(?:[A-Za-z][A-Za-z0-9+.-]*:|\$\{[^}]+\}:)?//[^/?#\s]+|\$\{[^}]+\})"
+)
+
+
 def _find_prefix_idx(raw: str, prefixes: tuple[str, ...]) -> int:
     best = -1
     for pref in prefixes:
-        idx = raw.find(pref)
-        if idx >= 0 and (best < 0 or idx < best):
-            best = idx
+        start = 0
+        while True:
+            idx = raw.find(pref, start)
+            if idx < 0:
+                break
+            before = raw[:idx]
+            candidate = before[:-1] if (not pref.startswith("/") and before.endswith("/")) else before
+            if not before or _VALID_API_PREFIX_BEFORE_PAT.fullmatch(candidate):
+                if best < 0 or idx < best:
+                    best = idx
+                break
+            start = idx + 1
     return best
 
 
@@ -244,7 +258,9 @@ def api_refs_in_line(line: str, api_prefixes: tuple[str, ...] = ("/api/",)) -> l
     res: list[tuple[str, int, str]] = []
     for raw, start, via in out:
         idx = _find_prefix_idx(raw, api_prefixes)
-        res.append((raw[idx:] if idx >= 0 else raw, start, via))
+        if idx < 0:
+            continue
+        res.append((raw[idx:], start, via))
     return res
 
 
@@ -690,7 +706,9 @@ def extract_api_calls_from_lines(
                 method = vm.group(1)
             if dyn is not None:
                 idx = _find_prefix_idx(dyn, api_prefixes)
-                path = dyn[idx:] if idx >= 0 else dyn
+                if idx < 0:
+                    continue
+                path = dyn[idx:]
             is_rel = True
             host = ""
             origin_dynamic = False

@@ -1,6 +1,7 @@
 """Recognize HTTP handlers attached to Vite's dev and preview Connect servers."""
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -9,11 +10,12 @@ from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, Rou
 from code_map.discovery import rel_path
 from code_map.frameworks.common import normalize_api_path, route_service_for
 from code_map.frameworks.node_web import NodeModule
-from code_map.parsers.js_source import JSSource, Token, is_identifier
+from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier
 
 _CONFIG_NAMES = {f"vite.config.{ext}" for ext in ("js", "ts", "mjs", "mts", "cjs", "cts")}
 _HOOKS = {"configureServer", "configurePreviewServer"}
 _METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+_PROXY_REGEX_META = re.compile(r"[\\[\]()|+?*]")
 
 
 def _mounted_helpers(module: NodeModule) -> Iterator[tuple[str, str]]:
@@ -101,6 +103,68 @@ def _helper_routes(module: NodeModule, exported: str) -> Iterator[tuple[Token, s
             yield path, method
 
 
+def _normalize_proxy_prefix(raw_key: str) -> str:
+    key = raw_key.strip()
+    if key.startswith("^/"):
+        key = key[1:]
+        for suffix in ("(?:/.*)?", "/.*", ".*"):
+            if key.endswith(suffix):
+                key = key[: -len(suffix)]
+                break
+    if not key.startswith("/") or _PROXY_REGEX_META.search(key):
+        return ""
+    return key.rstrip("/")
+
+
+def _proxy_block_open(js: JSSource, span: tuple[int, int]) -> int:
+    first, last = span
+    if js.text(first) == "{":
+        return first
+    if last == first + 1 and is_identifier(name := js.text(first)):
+        for i, tok in enumerate(js.tokens):
+            if tok.text not in ("const", "let", "var") or js.text(i + 1) != name:
+                continue
+            pos = i + 2
+            if js.text(pos) == ":":
+                line = tok.line
+                while pos < len(js.tokens) and js.tokens[pos].line == line and js.text(pos) not in ("=", ";"):
+                    pos += 1
+            if js.words(pos, pos + 2) == ("=", "{"):
+                return pos + 1
+    return -1
+
+
+def _proxy_prefixes(js: JSSource) -> tuple[set[str], list[Token]]:
+    prefixes: set[str] = set()
+    lit_tokens: list[Token] = []
+    for i, token in enumerate(js.tokens):
+        if token.text not in ("server", "preview") or js.words(i + 1, i + 3) != (":", "{"):
+            continue
+        props = js.properties(i + 2)
+        proxy_span = props.get("proxy")
+        if proxy_span is None:
+            for start, end in js.parts(i + 2):
+                if end == start + 1 and js.text(start) == "proxy":
+                    proxy_span = (start, end)
+                    break
+        if proxy_span is None:
+            continue
+        proxy_open = _proxy_block_open(js, proxy_span)
+        if proxy_open < 0 or proxy_open not in js.closes:
+            continue
+        proxy_end = js.closes[proxy_open]
+        for j in range(proxy_open + 1, proxy_end):
+            tok = js.tokens[j]
+            if tok.literal(template=True) is not None:
+                lit_tokens.append(tok)
+        for start, end in js.parts(proxy_open):
+            if start + 2 < end and js.text(start + 1) == ":":
+                raw_key = js.tokens[start].literal() or js.text(start)
+                if pref := _normalize_proxy_prefix(raw_key):
+                    prefixes.add(pref)
+    return prefixes, lit_tokens
+
+
 class ViteAdapter:
     name = "vite"
 
@@ -108,7 +172,13 @@ class ViteAdapter:
         return any(Path(fp).name in _CONFIG_NAMES for fp in files.js_non_vendor_files + files.ts_files)
 
     def extract_facts(
-        self, files: DiscoveredFiles, root: Path, cache: FileCache, config: ProjectConfig,
+        self,
+        files: DiscoveredFiles,
+        root: Path,
+        cache: FileCache,
+        config: ProjectConfig,
+        *,
+        route_literals: dict[str, LiteralPositions] | None = None,
     ) -> LayerFacts:
         facts = LayerFacts()
         if not self.detect(files, cache):
@@ -120,11 +190,20 @@ class ViteAdapter:
             if Path(fp).name not in _CONFIG_NAMES:
                 continue
             src = cache.read_text(fp)
-            if "configureServer" not in src and "configurePreviewServer" not in src:
+            has_hooks = "configureServer" in src or "configurePreviewServer" in src
+            has_proxy = "proxy" in src
+            if not has_hooks and not has_proxy:
                 continue
             js = JSSource(src)
-            if any(binding.module == "vite" for binding in js.bindings()):
+            if has_hooks and any(binding.module == "vite" for binding in js.bindings()):
                 targets.update(_mounted_helpers(NodeModule(rel, js, sources)))
+            if has_proxy:
+                prefixes, lit_tokens = _proxy_prefixes(js)
+                facts.proxy_prefixes.update(prefixes)
+                if route_literals is not None and lit_tokens:
+                    file_lits = route_literals.setdefault(rel, {})
+                    for tok in lit_tokens:
+                        file_lits.setdefault(tok.line, set()).add(tok.column)
         for rel, exported in sorted(targets):
             if rel not in modules:
                 modules[rel] = NodeModule(rel, JSSource(cache.read_text(sources[rel])), sources)

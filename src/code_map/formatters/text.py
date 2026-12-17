@@ -239,6 +239,10 @@ def format_check(res: dict[str, Any]) -> str:
         lines.append("info unresolved_api_origins:")
         for f in res["unresolved_api_origins"]:
             lines.append(f"  {f['norm']} -> {f['file']}:{f['line']}")
+    if res.get("proxied_fetches"):
+        lines.append("info proxied_fetches:")
+        for f in res["proxied_fetches"]:
+            lines.append(f"  {f['raw']} -> {f['file']}:{f['line']}")
     if res.get("unused_settings"):
         lines.append("info unused_settings: " + ", ".join(res["unused_settings"]))
     if res.get("unused_window_handlers"):
@@ -256,6 +260,12 @@ def format_check(res: dict[str, Any]) -> str:
         for name, locs in res["duplicate_helpers"].items():
             canon = locs[0]["canonical"]
             lines.append(f"  {name} (use {canon}): {format_locs(locs)}")
+    if res.get("nested_git_repos"):
+        repos = res["nested_git_repos"]
+        shown = ", ".join(repos[:5]) + (f", ... (+{len(repos) - 5} more)" if len(repos) > 5 else "")
+        lines.append(
+            f"info nested_git_repos: root has no .git/.codemap.toml but contains {len(repos)} git repos ({shown}); rerun with --root <repo>"
+        )
     return "\n".join(lines)
 
 
