@@ -53,6 +53,7 @@ INFO_KEYS: tuple[str, ...] = (
     "unresolved_routes",
     "unresolved_api_origins",
     "proxied_fetches",
+    "external_api_requests",
     "unused_settings",
     "unused_window_handlers",
     "unused_env_example",
@@ -128,7 +129,7 @@ class CodeMapEngine:
                 facts.merge(adapter.extract_facts(
                     discovered, self.root, self.cache, self.config, route_literals=route_literals, hono_files=hono_files,
                 ))
-            elif mode != "docs" and isinstance(adapter, ViteAdapter):
+            elif mode != "docs" and isinstance(adapter, (ViteAdapter, TanStackStartAdapter)):
                 facts.merge(adapter.extract_facts(
                     discovered, self.root, self.cache, self.config, route_literals=route_literals,
                 ))
@@ -200,6 +201,7 @@ class CodeMapEngine:
                         self.root,
                         self.cache,
                         self.config,
+                        resource_files=discovered.other_files,
                         include_webclient=mode == "find",
                     )
                 )
@@ -227,6 +229,7 @@ class CodeMapEngine:
             return {"file": filepath, "error": "not found", "items": []}
         rel = rel_path(abs_path, self.root)
         lines = self.cache.read_lines(str(abs_path))
+        parser_fallback = False
         if rel.endswith(".py"):
             items = outline_python(abs_path, self.cache, route_label_fn=_combined_route_label)
         elif rel.endswith(".vue"):
@@ -243,10 +246,12 @@ class CodeMapEngine:
         else:
             rpath = nextjs_route_path(rel, self.config.api_prefixes) or ""
             items = outline_ts_react(lines, route_path=rpath) if rpath else outline_js(lines)
+            parser_fallback = not rpath and not rel.endswith((".js", ".mjs", ".cjs"))
         return {
             "file": rel,
             "total_lines": len(lines),
             "items": [it.to_dict() for it in items],
+            **({"parser_fallback": "javascript"} if parser_fallback else {}),
         }
 
     def check(self) -> dict[str, Any]:
@@ -492,14 +497,16 @@ class CodeMapEngine:
             ),
             key=lambda r: (min(_rank(r["path"]), _rank(r["norm"])), r["file"], r["line"]),
         )
-        fetches = sorted(
-            (
-                f.to_dict()
-                for f in facts.api_calls
-                if _match(f.raw) or _match(f.norm) or _path_match(f.norm)
-            ),
-            key=lambda f: (min(_rank(f["raw"]), _rank(f["norm"])), f["file"], f["line"]),
-        )
+        fetches: list[dict[str, Any]] = []
+        owned_fetches: list[dict[str, Any]] = []
+        for f in facts.api_calls:
+            if _match(f.raw) or _match(f.norm) or _path_match(f.norm):
+                fetches.append(f.to_dict())
+            elif f.via == "call" and (f.enclosing_fn if case_sensitive else f.enclosing_fn.lower()) == needle:
+                owned_fetches.append(f.to_dict())
+        fetches.sort(key=lambda f: (min(_rank(f["raw"]), _rank(f["norm"])), f["file"], f["line"]))
+        owned_fetches.sort(key=lambda f: (f["file"], f["line"]))
+        fetches.extend(owned_fetches if limit <= 0 else owned_fetches[:limit])
 
         onclicks: dict[str, list[dict[str, Any]]] = {
             fn: [loc.to_dict() for loc in locs]
@@ -641,6 +648,8 @@ class CodeMapEngine:
         if py_path_total > len(py_path_capped):
             truncated["py_path_refs"] = py_path_total - len(py_path_capped)
         if limit > 0:
+            if len(owned_fetches) > limit:
+                truncated["fetches"] = len(owned_fetches) - limit
             for key, entries in (("webclient", outbound), ("maven", maven)):
                 if len(entries) > limit:
                     truncated[key] = len(entries) - limit

@@ -156,7 +156,7 @@ class ConfigAndFormatterTests(FakeRepoTestCase):
         self.assertNotIn("more)", info_only)
 
     def test_format_find_truncation_grouping_and_empty(self) -> None:
-        self.assertIn("(no matches)", format_find({"query": "ghost"}))
+        self.assertIn("(no matches in scanned files)", format_find({"query": "ghost"}))
 
         rendered = format_find(
             {
@@ -189,14 +189,22 @@ class ConfigAndFormatterTests(FakeRepoTestCase):
                 "file": "Handler.java",
                 "line": index,
                 "end": index + 2,
-                "operators": [{"name": "timeout", "line": index}],
-                "calls": [{"receiver": "repo", "type": "Repo", "method": "save", "line": index + 1}],
+                "operators": [{
+                    "name": "timeout", "line": index, "end": index + 1,
+                    "text": ".timeout(Duration.ofSeconds(1))",
+                }],
+                "calls": [
+                    {"receiver": "repo", "type": "Repo", "method": "save", "line": index + 1},
+                    {"receiver": "log", "type": "Logger", "method": "info", "line": index + 2},
+                ],
             }
 
         many = format_find({"query": "m", "java": {"contexts": [context(i) for i in range(1, 5)]}})
-        self.assertIn("1 timeout", many)
-        self.assertNotIn("repo.save", many)
+        self.assertIn("1-2 .timeout(Duration.ofSeconds(1))", many)
+        self.assertIn("repo.save (Repo)", many)
+        self.assertNotIn("log.info", many)
         self.assertIn("4 typed calls omitted", many)
+        self.assertEqual(many.count("Handler.java"), 1)
         one = format_find({"query": "m", "java": {"contexts": [context(1)]}})
         self.assertIn("repo.save (Repo)", one)
         plain = [dict(context(i), operators=[]) for i in range(1, 5)]
@@ -206,5 +214,15 @@ class ConfigAndFormatterTests(FakeRepoTestCase):
                 {"kind": "method", "name": "Handler.m1", "file": "Handler.java", "line": 1},
             ]},
         })
-        self.assertNotIn("[java_contexts]", defs_only)
+        self.assertNotIn("Handler.m1:1-3", defs_only)
         self.assertIn("method Handler.m1:1", defs_only)
+
+    def test_format_find_groups_java_calls_without_losing_owners_or_types(self) -> None:
+        calls = [
+            {"name": "save", "file": "Handler.java", "line": 5, "owner": "Handler.first", "receiver_type": "Repo"},
+            {"name": "save", "file": "Handler.java", "line": 9, "owner": "Handler.second"},
+        ]
+        rendered = format_find({"query": "save", "java": {"calls": calls}})
+        self.assertEqual(rendered.count("Handler.java"), 1)
+        self.assertIn("5: Handler.first -> Repo.save()", rendered)
+        self.assertIn("9: Handler.second -> save()", rendered)

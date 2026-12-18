@@ -249,6 +249,7 @@ class ProjectConfig:
     duplicate_helpers: DuplicateHelpersConfig = field(default_factory=DuplicateHelpersConfig)
     docs: DocsConfig = field(default_factory=DocsConfig)
     baseline: dict[str, set[str]] = field(default_factory=dict)
+    external_api: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

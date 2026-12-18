@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from tomllib import TOMLDecodeError
 from typing import Any, NoReturn
 
 from code_map import __version__
@@ -13,6 +12,7 @@ from code_map.core.engine import ERROR_KEYS, INFO_KEYS, CodeMapEngine
 from code_map.discovery import find_project_root
 from code_map.formatters.json_fmt import format_json
 from code_map.formatters.text import format_check, format_check_docs, format_find, format_outline
+from code_map.self_update import run_self_update
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,8 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DOC",
         help="Check backticked names/paths/routes/#ids in docs (AGENTS.md, CLAUDE.md, docs/*.md)",
     )
-    ap.add_argument("--limit", type=int, default=40, help="Max items per section in --find (0 = unlimited, default 40)")
-    ap.add_argument("--all", action="store_true", help="Lift per-section caps in --find (alias for --limit 0)")
+    ap.add_argument("--limit", type=int, default=40,
+                    help="Max items per --find section or text --check info section (0 = unlimited, default 40)")
+    ap.add_argument("--all", action="store_true", help="Lift result limits (alias for --limit 0)")
     ap.add_argument("--kind", action="append", choices=("definition", "caller", "route", "text"),
                     help="Show only this kind of --find result (repeatable)")
     ap.add_argument("--exact", action="store_true", help="Match whole-word / exact symbol names in --find")
@@ -47,7 +48,32 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--strict", action="store_true", help="Exit 1 on info findings as well as errors in --check")
     ap.add_argument("-q", "--errors-only", action="store_true", help="Hide info findings in --check output")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    ap.add_argument(
+        "command",
+        nargs="?",
+        choices=("update",),
+        help="Reinstall this machine's pipx copy from the checkout it came from (or upgrade a PyPI install)",
+    )
     return ap
+
+
+def _update_mixed(args: argparse.Namespace) -> bool:
+    return any((
+        args.root,
+        args.config,
+        args.outline,
+        args.find,
+        args.check,
+        args.check_docs is not None,
+        args.kind,
+        args.exact,
+        args.case_sensitive,
+        args.strict,
+        args.errors_only,
+        args.all,
+        args.as_json,
+        args.limit != 40,
+    ))
 
 
 def _input_error(message: str, as_json: bool) -> int:
@@ -81,6 +107,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
 
+    if args.command == "update":
+        if _update_mixed(args):
+            return _input_error("update takes no other options", args.as_json)
+        return run_self_update()
+
     if args.kind and not args.find:
         return _input_error("--kind requires --find", args.as_json)
     root = Path(args.root).resolve() if args.root else find_project_root(Path.cwd())
@@ -96,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
             return _input_error(f"config file not found: {args.config}", args.as_json)
     try:
         config = load_config(root, config_path=cfg_cand)
-    except (TOMLDecodeError, UnicodeError, OSError, AttributeError, TypeError) as exc:
+    except (ValueError, OSError, AttributeError, TypeError) as exc:
         return _input_error(f"invalid configuration in {cfg_cand or root}: {exc}", args.as_json)
     engine = CodeMapEngine(root, config=config)
     limit = 0 if args.all else args.limit
@@ -129,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     has_errors = any(bool(res.get(k)) for k in ERROR_KEYS)
     has_info = any(bool(res.get(k)) for k in INFO_KEYS)
     out_res = {k: v for k, v in res.items() if k not in INFO_KEYS and k != "coverage"} if args.errors_only else res
-    print(format_json(out_res) if args.as_json else format_check(out_res))
+    print(format_json(out_res) if args.as_json else format_check(out_res, info_limit=limit))
     if has_errors or (args.strict and has_info):
         return 1
     return 0

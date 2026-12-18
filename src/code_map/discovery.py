@@ -186,7 +186,6 @@ class GitIgnoreMatcher:
         self.root = root
         self._rules: list[_IgnoreRule] = []
         self._rules_by_dir: dict[str, list[_IgnoreRule]] = {}
-        self._extra_excludes = extra_excludes
         self._parsed_excludes: list[tuple[str, str]] = [(pat, pat.rstrip("/")) for pat in extra_excludes]
         self.load_dir(root, "")
 
@@ -228,20 +227,24 @@ class GitIgnoreMatcher:
                 return True
             if is_worktree_rel(path_rel):
                 return True
-        if self._parsed_excludes:
-            for pat, p in self._parsed_excludes:
-                if fnmatch.fnmatch(path_rel, p) or fnmatch.fnmatch(path_rel + "/", pat):
-                    return True
-                if is_dir and (path_rel == p or path_rel.startswith(p + "/")):
-                    return True
-                if p.endswith("/**") and (path_rel == p[:-3] or path_rel.startswith(p[:-2])):
-                    return True
+        if self.is_excluded(path_rel, is_dir):
+            return True
         rules = self._rules if active_rules is None else active_rules
         ignored = False
         for rule in rules:
             if rule.matches(path_rel, is_dir):
                 ignored = not rule.negated
         return ignored
+
+    def is_excluded(self, path_rel: str, is_dir: bool) -> bool:
+        for pat, p in self._parsed_excludes:
+            if fnmatch.fnmatch(path_rel, p) or fnmatch.fnmatch(path_rel + "/", pat):
+                return True
+            if is_dir and (path_rel == p or path_rel.startswith(p + "/")):
+                return True
+            if p.endswith("/**") and (path_rel == p[:-3] or path_rel.startswith(p[:-2])):
+                return True
+        return False
 
 
 def _is_test_py(rel: str) -> bool:
@@ -359,7 +362,7 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
                 continue
             if matcher.is_ignored(rel, is_dir=False, active_rules=active_rules, skip_ancestor_checks=True):
                 # Spring services often gitignore application*.yml while @Value still names those keys.
-                if not _SPRING_CFG_RE.match(name):
+                if not _SPRING_CFG_RE.match(name) or matcher.is_excluded(rel, is_dir=False):
                     continue
             try:
                 fsize = entry.stat(follow_symlinks=False).st_size

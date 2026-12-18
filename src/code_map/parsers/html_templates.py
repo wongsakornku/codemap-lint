@@ -134,17 +134,28 @@ class _HTMLRequestParser(HTMLParser):
         self.templ = rel.endswith(".templ")
         self.facts = facts
         self.api_prefixes = api_prefixes or ("/api/",)
-        self.request_spans: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        self.inline_scripts: dict[int, list[str]] = defaultdict(list)
+        self.in_script = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "script":
+            attributes = dict(attrs)
+            kind = (attributes.get("type") or "").split(";", 1)[0].strip().lower()
+            self.in_script = "src" not in attributes and kind in (
+                "", "module", "text/javascript", "application/javascript", "text/ecmascript", "application/ecmascript",
+            )
         if any(name in ("action", "th:action", "th:href") for name, _ in attrs):
             self._form_and_link_requests(tag, dict(attrs))
-        if not any(name.removeprefix("data-").startswith("hx-") for name, _ in attrs):
+        if not any(
+            name.removeprefix("data-").startswith("hx-")
+            or (name.startswith("on") and value and _INLINE_CALL_RE.search(value))
+            for name, value in attrs
+        ):
             return
         raw_tag = self.get_starttag_text()
         if not raw_tag:
             return
-        tag_line, tag_column = self.getpos()
+        tag_line, _ = self.getpos()
         lineno, offset = tag_line, 0
         matches = (_TEMPL_ATTR_RE if self.templ else _HTML_ATTR_RE).finditer(raw_tag, 1)
         next(matches, None)  # The opening tag name occupies the first token.
@@ -154,15 +165,13 @@ class _HTMLRequestParser(HTMLParser):
             attr = match[1].lower().removeprefix("data-")
             value = next((part for part in match.groups()[1:] if part is not None), "")
             clean = unescape(value).strip()
-            if attr == "hx-target" and _HTMX_ID.fullmatch(clean):
+            if match[1].lower().startswith("on") and _INLINE_CALL_RE.search(clean):
+                value_start = next(match.start(i) for i in range(2, len(match.groups()) + 1) if match[i] is not None)
+                first_line = lineno + raw_tag.count("\n", match.start(), value_start)
+                self._add_script(unescape(value), first_line)
+            elif attr == "hx-target" and _HTMX_ID.fullmatch(clean):
                 self.facts.dom_refs.setdefault(clean[1:], []).append(Location(self.rel, lineno))
             elif attr in _HTMX_VERBS:
-                column = match.start() - raw_tag.rfind("\n", 0, match.start()) - 1
-                if lineno == tag_line:
-                    column += tag_column
-                for line_offset, part in enumerate(match[0].split("\n")):
-                    self.request_spans[lineno + line_offset].append((column, column + len(part)))
-                    column = 0
                 if self.templ and clean.startswith("{") and not clean.startswith("{{"):
                     clean = _templ_request_path(clean)
                 if not clean.startswith("/") or clean.startswith("//"):
@@ -175,6 +184,19 @@ class _HTMLRequestParser(HTMLParser):
                     line=lineno,
                     via=attr,
                 ))
+
+    def handle_data(self, data: str) -> None:
+        if self.in_script:
+            self._add_script(data, self.getpos()[0])
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self.in_script = False
+
+    def _add_script(self, content: str, first_line: int) -> None:
+        for line, part in enumerate(content.split("\n"), first_line):
+            if part:
+                self.inline_scripts[line].append(part)
 
     def _form_and_link_requests(self, tag: str, attrs: dict[str, str | None]) -> None:
         method = (attrs.get("th:method") or attrs.get("method") or "").strip().upper()
@@ -199,31 +221,6 @@ class _HTMLRequestParser(HTMLParser):
                 raw=path, norm=normalize_api_path(path), method=verb,
                 file=self.rel, line=self.getpos()[0], via=name,
             ))
-
-
-def _html_script_lines(
-    lines: list[str], request_spans: dict[int, list[tuple[int, int]]],
-) -> list[str]:
-    """Return a line-aligned list keeping <script> blocks and inline API call attributes."""
-    out: list[str] = []
-    in_script = False
-    for lineno, line in enumerate(lines, 1):
-        for start, end in request_spans.get(lineno, ()):
-            line = line[:start] + " " * (end - start) + line[end:]
-        low = line.lower()
-        has_open = "<script" in low
-        has_close = "</script>" in low
-        if in_script or has_open:
-            out.append(line)
-            if has_open and not has_close:
-                in_script = True
-            elif has_close:
-                in_script = False
-        elif _INLINE_CALL_RE.search(line):
-            out.append(line)
-        else:
-            out.append("")
-    return out
 
 
 def extract_html_facts(
@@ -253,19 +250,21 @@ def extract_html_facts(
         lines = cache.read_lines(fp)
         if need_find_or_check:
             src = cache.read_text(fp)
-            request_spans: dict[int, list[tuple[int, int]]] = {}
             lower = src.lower()
-            if any(hint in lower for hint in ("hx-", "action", "th:href")):
-                requests = _HTMLRequestParser(rel, facts, config.api_prefixes)
+            requests = _HTMLRequestParser(rel, facts, config.api_prefixes)
+            if any(hint in lower for hint in ("hx-", "action", "th:href", "<script")) or _INLINE_CALL_RE.search(src):
                 requests.feed(src)
                 requests.close()
-                request_spans = requests.request_spans
             facts.template_includes.extend(
                 {"name": target, "file": rel, "line": lineno}
                 for _, target, lineno in _go_template_includes(src)
             )
             is_vue = rel.endswith(".vue")
-            script_lines = vue_script_lines(src) if is_vue else _html_script_lines(lines, request_spans)
+            script_lines = (
+                vue_script_lines(src) if is_vue else [
+                    "; ".join(requests.inline_scripts.get(lineno, ())) for lineno in range(1, len(lines) + 1)
+                ]
+            )
             if is_vue:
                 for key, locs in extract_js_env_reads("\n".join(script_lines), rel).items():
                     facts.env_reads.setdefault(key, []).extend(locs)

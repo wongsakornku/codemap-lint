@@ -1,6 +1,7 @@
 """Optional configuration loader supporting .codemap.toml and pyproject.toml [tool.codemap]."""
 from __future__ import annotations
 
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,11 @@ def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
         ignore_tokens=_str_tuple(docs_raw.get("ignore_tokens")),
         history_patterns=_str_tuple(docs_raw.get("history_patterns")),
     )
+    if docs.history_patterns:
+        try:
+            re.compile("|".join(docs.history_patterns), re.I)
+        except re.error as exc:
+            raise ValueError(f"invalid docs.history_patterns regex: {exc}") from exc
 
     baseline_raw = raw.get("baseline") or {}
     baseline: dict[str, set[str]] = {}
@@ -70,6 +76,21 @@ def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
         for k, v in baseline_raw.items():
             if isinstance(v, list):
                 baseline[str(k)] = {str(x) for x in v}
+
+    external_api = raw.get("external_api", {})
+    if not isinstance(external_api, dict):
+        raise ValueError("external_api must be a table of request signatures and service names")
+    for signature, target in external_api.items():
+        method, space, path = signature.partition(" ")
+        if not space:
+            path = method
+        if (
+            (space and (not method.isascii() or not method.isalpha() or not method.isupper()))
+            or not path.startswith("/") or path.startswith("//")
+            or any(ch.isspace() or ch in "?#*" for ch in path)
+            or not isinstance(target, str) or not target.strip()
+        ):
+            raise ValueError("external_api entries must use an exact path or 'METHOD /path' and a service name")
 
     return ProjectConfig(
         exclude=exclude,
@@ -80,6 +101,7 @@ def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
         duplicate_helpers=dup_cfg,
         docs=docs,
         baseline=baseline,
+        external_api=external_api,
     )
 
 

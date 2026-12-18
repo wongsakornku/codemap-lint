@@ -66,15 +66,23 @@ class WebDomCheckTests(FakeRepoTestCase):
             "templates/arena.html",
             """
             <div title="status via /api/grid/status)">Feed</div>
+            <p>Example: `fetch('/api/example')` calls a route under `/api/v1`.</p>
+            <!-- <button onclick="fetch('/api/comment')">Example</button> -->
+            <script type="text/plain">Calls a route under `/api/v1`.</script>
+            <script type="application/json">{"example":"/api/sample"}</script>
+            <!-- <script>fetch('/api/commented_script');</script> -->
             <button onclick="fetch('/api/missing_inline')">Run</button>
-            <script>
+            <button onclick="
+                fetch(&quot;/api/missing_multiline&quot;)
+            ">Run</button>
+            <script type="module">
               fetch('/api/missing_script');
             </script>
             """,
         )
         res = CodeMapEngine(self.root).check()
         norms = [f["norm"] for f in res["unmapped_fetches"]]
-        self.assertEqual(norms, ["/api/missing_inline", "/api/missing_script"])
+        self.assertEqual(norms, ["/api/missing_inline", "/api/missing_multiline", "/api/missing_script"])
 
     def test_vue_script_and_robot_report_discovery(self) -> None:
         self.write(

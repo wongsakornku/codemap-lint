@@ -47,7 +47,7 @@ _WEBFLUX_VERB_RE = re.compile(
 _COMPOSED_RE = re.compile(
     r'\b(?:route|andRoute)\s*\(\s*(?:RequestPredicates\.)?method\s*\(\s*(?:HttpMethod\.)?'
     r'(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s*\)\s*\.and\s*\(\s*'
-    r'(?:RequestPredicates\.)?path\s*\(\s*"([^"]*)"\s*\)\s*\)\s*,'
+    r'(?:RequestPredicates\.)?path\s*\(\s*"([^"]*)"\s*\)\s*\)'
 )
 _HANDLER_RE = re.compile(r'\s*([\w.]*::\w+)\s*\)')
 _ACCEPT = r'(?:RequestPredicates\.)?accept\s*\(\s*([\w.]+)\s*\)'
@@ -89,6 +89,8 @@ def extract_webflux_functional_routes(lines: list[str]) -> list[tuple[int, str, 
             elif tail := _PREDICATE_TAIL.match(code, pos):
                 accept = tail[1] or ""
                 pos = tail.end()
+            elif pattern is _COMPOSED_RE:
+                continue
             if ref := _HANDLER_RE.match(code, pos):
                 handler = ref[1]
             events.append((m.start(), "verb", (m[1], m[2], handler, accept)))
@@ -175,26 +177,29 @@ class SpringBootAdapter:
             svc = route_service_for(rel, config)
             lines = cache.read_lines(fp)
             if has_mapping:
-                for _lineno, kind, name, cls_prefix, _end, ann_entries in iter_java_members(lines, include_end=False):
+                for _lineno, kind, name, cls_prefixes, _end, ann_entries in iter_java_members(lines, include_end=False):
                     if kind != "method" or not ann_entries:
                         continue
                     for ann_lineno, ann_text in ann_entries:
-                        for verb, subpath in extract_spring_mapping_specs(ann_text):
-                            if cls_prefix is None or subpath is None:
-                                facts.unresolved_routes.append(Location(rel, ann_lineno, name))
-                                continue
-                            full_path = join_spring_paths(cls_prefix, subpath)
-                            facts.routes.append(
-                                RouteDef(
-                                    method=verb,
-                                    path=full_path,
-                                    norm=normalize_api_path(full_path),
-                                    file=rel,
-                                    line=ann_lineno,
-                                    handler=name,
-                                    service=svc,
+                        specs = extract_spring_mapping_specs(ann_text)
+                        if specs and (None in cls_prefixes or any(path is None for _, path in specs)):
+                            facts.unresolved_routes.append(Location(rel, ann_lineno, name))
+                        for verb, subpath in specs:
+                            for prefix in cls_prefixes:
+                                if prefix is None or subpath is None:
+                                    continue
+                                full_path = join_spring_paths(prefix, subpath)
+                                facts.routes.append(
+                                    RouteDef(
+                                        method=verb,
+                                        path=full_path,
+                                        norm=normalize_api_path(full_path),
+                                        file=rel,
+                                        line=ann_lineno,
+                                        handler=name,
+                                        service=svc,
+                                    )
                                 )
-                            )
             if has_functional:
                 routes = extract_webflux_functional_routes(lines)
                 for order, (rlineno, verb, full_path, handler, accept) in enumerate(routes, 1):

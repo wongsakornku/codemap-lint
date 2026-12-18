@@ -9,7 +9,7 @@ from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import normalize_api_path, route_service_for
-from code_map.frameworks.node_web import NodeModule
+from code_map.frameworks.node_web import NodeModule, _function_body
 from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier
 
 _CONFIG_NAMES = {f"vite.config.{ext}" for ext in ("js", "ts", "mjs", "mts", "cjs", "cts")}
@@ -18,20 +18,35 @@ _METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 _PROXY_REGEX_META = re.compile(r"[\\[\]()|+?*]")
 
 
-def _mounted_helpers(module: NodeModule) -> Iterator[tuple[str, str]]:
-    js = module.js
+def _local_helper(js: JSSource, name: str, at: int) -> tuple[str, int, int] | None:
+    """Find the nearest declaration without entering sibling plugin factories."""
+    scopes = [(start, end) for start, end in js.closes.items() if start < at < end and js.text(start) == "{"]
+    for start, end in sorted(scopes + [(-1, len(js.tokens))], reverse=True):
+        i = start + 1
+        while i < end:
+            word = js.text(i)
+            if js.text(i + 1) == name:
+                if word == "function":
+                    return _function_body(js, i)
+                if word == "const" and js.text(i + 2) == "=":
+                    return _function_body(js, i + 3)
+            i = js.closes.get(i, i) + 1
+    return None
+
+
+def _hook_bodies(js: JSSource) -> Iterator[tuple[str, int, int]]:
     for i, token in enumerate(js.tokens):
-        if token.text not in _HOOKS or js.text(i + 1) != "(":
+        if token.text not in _HOOKS:
             continue
-        close = js.closes.get(i + 1, i + 1)
-        server = js.text(i + 2)
-        body = close + 1
-        if not is_identifier(server) or js.text(body) != "{":
-            continue
-        for j in range(body + 1, js.closes.get(body, body)):
-            if js.words(j + 1, j + 6) == ("(", server, ".", "middlewares", ")"):
-                if js.text(j - 1) != "." and (target := module.imports.get(js.text(j))):
-                    yield target
+        if js.text(i + 1) == "(":
+            body = _function_body(js, i + 1)
+        elif js.text(i + 1) == ":":
+            name = js.text(i + 2)
+            body = _function_body(js, i + 2) or _local_helper(js, name, i)
+        else:
+            body = None
+        if body:
+            yield body
 
 
 def _method_guards(js: JSSource, req: str, start: int, end: int) -> Iterator[str]:
@@ -73,17 +88,27 @@ def _path_guard(js: JSSource, req: str, next_name: str, start: int, end: int) ->
     return paths[0] if len(paths) == 1 else None
 
 
-def _helper_routes(module: NodeModule, exported: str) -> Iterator[tuple[Token, str]]:
+def _stack_routes(
+    module: NodeModule, stack: tuple[str, ...], start: int, end: int,
+) -> Iterator[tuple[Token, str, bool]]:
     js = module.js
-    helper = module.functions.get(module.exports.get(exported, ""))
-    if not helper:
-        return
-    middlewares, start, end = helper
+    use = (*stack, ".", "use", "(")
     for i in range(start + 1, end):
-        if js.words(i, i + 5) != (middlewares, ".", "use", "(", "("):
+        if js.words(i, i + len(use)) != use or js.text(i - 1) == ".":
             continue
-        args = js.parts(i + 4)
-        body = js.closes.get(i + 4, i + 4) + 2
+        opening = i + len(use) - 1
+        parts = js.parts(opening)
+        if len(parts) >= 2 and (mount := js.literal(parts[0])):
+            path = mount.literal() or ""
+            if path.startswith("/") and len(path.strip("/")) > 0:
+                # shortcut: a Connect mount gives a prefix and no HTTP method; inspect its handler for more detail when needed.
+                yield mount, "ANY", True
+            continue
+        first = opening + 1
+        if js.text(first) != "(":
+            continue
+        args = js.parts(first)
+        body = js.closes.get(first, first) + 2
         body_end = js.closes.get(body, body)
         if len(args) != 3 or js.words(body - 1, body + 1) != ("=>", "{") or body_end <= body:
             continue
@@ -96,11 +121,11 @@ def _helper_routes(module: NodeModule, exported: str) -> Iterator[tuple[Token, s
             if js.text(j - 1) == "." or js.words(j + 1, j + 3) != ("(", req):
                 continue
             responder = module.functions.get(js.text(j))
-            if responder and responder != helper:
+            if responder and responder[1:] != (start, end):
                 param, first, last = responder
                 methods.update(_method_guards(js, param, first + 1, last))
         for method in sorted(methods):
-            yield path, method
+            yield path, method, False
 
 
 def _normalize_proxy_prefix(raw_key: str) -> str:
@@ -186,6 +211,7 @@ class ViteAdapter:
         sources = {rel_path(fp, root): fp for fp in files.js_non_vendor_files + files.ts_files}
         modules: dict[str, NodeModule] = {}
         targets = set()
+        routes: list[tuple[str, Token, str, bool]] = []
         for rel, fp in sources.items():
             if Path(fp).name not in _CONFIG_NAMES:
                 continue
@@ -196,7 +222,19 @@ class ViteAdapter:
                 continue
             js = cache.read_js(fp)
             if has_hooks and any(binding.module == "vite" for binding in js.bindings()):
-                targets.update(_mounted_helpers(NodeModule(rel, js, sources)))
+                module = NodeModule(rel, js, sources)
+                modules[rel] = module
+                for server, start, end in _hook_bodies(js):
+                    routes.extend((rel, *r) for r in _stack_routes(module, (server, ".", "middlewares"), start, end))
+                    for j in range(start + 1, end):
+                        if js.words(j + 1, j + 6) != ("(", server, ".", "middlewares", ")") or js.text(j - 1) == ".":
+                            continue
+                        name = js.text(j)
+                        if target := module.imports.get(name):
+                            targets.add(target)
+                        elif helper := _local_helper(js, name, j):
+                            receiver, first, last = helper
+                            routes.extend((rel, *r) for r in _stack_routes(module, (receiver,), first, last))
             if has_proxy:
                 prefixes, lit_tokens = _proxy_prefixes(js)
                 facts.proxy_prefixes.update(prefixes)
@@ -207,10 +245,18 @@ class ViteAdapter:
         for rel, exported in sorted(targets):
             if rel not in modules:
                 modules[rel] = NodeModule(rel, cache.read_js(sources[rel]), sources)
-            for token, method in _helper_routes(modules[rel], exported):
-                path = token.literal() or ""
-                facts.routes.append(RouteDef(
-                    method, path, normalize_api_path(path), rel, token.line,
-                    service=route_service_for(rel, config),
-                ))
+            module = modules[rel]
+            if helper := module.functions.get(module.exports.get(exported, "")):
+                receiver, first, last = helper
+                routes.extend((rel, *r) for r in _stack_routes(module, (receiver,), first, last))
+        for rel, token, method, is_mount in routes:
+            path = token.literal() or ""
+            if is_mount:
+                path = path.rstrip("/") + "/*"
+            facts.routes.append(RouteDef(
+                method, path, normalize_api_path(path), rel, token.line,
+                service=route_service_for(rel, config),
+            ))
+            if route_literals is not None:
+                route_literals.setdefault(rel, {}).setdefault(token.line, set()).add(token.column)
         return facts

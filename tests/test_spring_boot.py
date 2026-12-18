@@ -6,6 +6,54 @@ from tests.helpers import FakeRepoTestCase
 
 
 class SpringBootIntegrationTests(FakeRepoTestCase):
+    def test_config_reads_skip_commented_and_quoted_annotations(self) -> None:
+        self.write("src/main/resources/application.properties", "live.key=yes\n")
+        self.write("src/main/kotlin/Reader.kt", r'''
+            class Reader {
+                // @Value("\${comment.line}")
+                /*
+                 * @Value("\${comment.block}")
+                 * System.getenv("COMMENT_ENV")
+                 */
+                private val sample = "@Value('\${quoted.annotation}')"
+                @Value("\${live.key}") private val live: String
+                @Value("\${misspelled.key}") private val misspelled: String
+            }
+        ''')
+        result = CodeMapEngine(self.root).check()
+        self.assertEqual(result["unknown_setting_reads"], ["misspelled.key"])
+        self.assertEqual(result["undeclared_env_reads"], [])
+        self.assertEqual(result["unused_settings"], [])
+
+    def test_property_source_loads_only_referenced_module_resources(self) -> None:
+        self.write("service/src/main/java/AReader.java", '''
+            class AReader {
+                @Value("${info.build.version}")
+                private String version;
+                @Value("${another.setting}")
+                private String another;
+                @Value("${info.build.typo}")
+                private String typo;
+                @Value("${unreferenced.key}")
+                private String unreferenced;
+            }
+        ''')
+        self.write("service/src/main/java/ZApplication.java", '''
+            @PropertySource(
+                value = {"classpath:/appInfo.properties", "classpath:nested/extra.properties"},
+                ignoreResourceNotFound = true
+            )
+            // @PropertySource("classpath:unreferenced.properties")
+            class ZApplication {}
+        ''')
+        self.write("service/src/main/resources/appInfo.properties", "info.build.version=1\n")
+        self.write("service/src/main/resources/nested/extra.properties", "another.setting=1\n")
+        self.write("service/src/main/resources/unreferenced.properties", "unreferenced.key=1\n")
+        self.write("src/main/resources/appInfo.properties", "info.build.typo=1\n")
+        result = CodeMapEngine(self.root).check()
+        self.assertEqual(result["unknown_setting_reads"], ["info.build.typo", "unreferenced.key"])
+        self.assertEqual(result["unused_settings"], [])
+
     def test_pom_entries_and_kotlin_source_roots(self) -> None:
         self.write("pom.xml", """
             <project xmlns="http://maven.apache.org/POM/4.0.0">
@@ -65,6 +113,8 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
         self.assertEqual(result["calls"][0]["owner"], "Router.show")
         site, = result["contexts"][0]["calls"]
         self.assertEqual((site["type"], site["method"], site["line"]), ("OrderRepository", "load", 14))
+        operator_match, = engine.find("fromCallable", exact=True)["java"]["contexts"]
+        self.assertIn(site, operator_match["calls"])
 
     def test_webclient_templates_and_reactor_order(self) -> None:
         self.write("Api.java", """
@@ -90,6 +140,7 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
         ctx, = engine.find("retryWhen", exact=True)["java"]["contexts"]
         self.assertEqual((ctx["name"], ctx["line"], ctx["end"]), ("Api.request", 3, 8))
         self.assertEqual([op["name"] for op in ctx["operators"]], ["timeout", "retryWhen", "onErrorResume"])
+        self.assertIn(".retryWhen(Retry.max(2))", ctx["operators"][1]["text"])
 
     def test_webclient_config_reference_and_unrelated_client(self) -> None:
         self.write("Api.java", """
@@ -201,7 +252,8 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
                         .path("/api", b -> b.GET(
                             "/list", this::list))
                         .route(RequestPredicates.method(HttpMethod.PATCH)
-                            .and(RequestPredicates.path("/api/edit")), this::edit)
+                            .and(RequestPredicates.path("/api/edit"))
+                            .and(RequestPredicates.accept(MediaType.APPLICATION_JSON)), this::edit)
                         .build();
                 }
             }
@@ -216,10 +268,29 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
         for path, verb, line in [("list", "GET", 4), ("edit", "PATCH", 6)]:
             route, = engine.find("/api/" + path, exact=True)["routes"]
             self.assertEqual((route["method"], route["line"], route["handler"]), (verb, line, "this::" + path))
+            self.assertEqual(route.get("accept"), "MediaType.APPLICATION_JSON" if path == "edit" else None)
         result = engine.check()
         self.assertEqual([f["raw"] for f in result["unmapped_fetches"]], ["/api/missing"])
         mismatch, = result["method_mismatches"]
         self.assertEqual((mismatch["method"], mismatch["raw"], mismatch["allowed"]), ("DELETE", "/api/list", ["GET"]))
+
+    def test_spring_class_mapping_aliases_and_qualified_local_constant(self) -> None:
+        self.write("Controller.java", """
+            @RequestMapping(path = {"/api/v1", "/api/v2"})
+            class Controller {
+                private static final String PATH = "/orders";
+                @GetMapping(Controller.PATH)
+                public String read() { return "ok"; }
+            }
+        """)
+        self.write("ui.js", "fetch('/api/v1/orders'); fetch('/api/v2/orders');\n")
+        engine = CodeMapEngine(self.root)
+        self.assertEqual(engine.check()["unmapped_fetches"], [])
+        self.assertEqual(engine.check()["unresolved_routes"], [])
+        self.assertEqual(
+            engine.outline("Controller.java")["items"][-1]["route"],
+            "GET /api/v1/orders, GET /api/v2/orders",
+        )
 
     def test_same_line_webflux_accept_variants_preserve_order(self) -> None:
         self.write("Media.java", """

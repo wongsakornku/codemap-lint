@@ -52,7 +52,19 @@ history_patterns = ["legacy_note"]
 # Known accepted wiring issues ignored by --check so CI stays green
 unmapped_fetches = ["/api/legacy_endpoint"]
 missing_dom_ids = ["legacy-banner"]
+
+[external_api]
+# Exact request signatures and the name of the repo or service that owns them.
+"GET /api/catalog" = "catalog-service"
+"PATCH /api/items/{}" = "inventory-service"
+"/api/authorize" = "staff-app"
 ```
+
+## APIs owned by another repository
+
+Use `[external_api]` for endpoints that you have verified in another service. Use uppercase `METHOD /path` for a request with a known method or just `/path` for a URL reference whose method Codemap could not infer. Copy the normalized `norm` field from `--check --json`, including `{}` for a dynamic segment. Entries match exactly, with no prefix matching.
+
+Codemap checks local routes first. When a relative request has no local route and matches an entry, `--check` reports it under `external_api_requests` as info. It still counts as an unmatched local path in API coverage. Unlisted methods and paths follow the ordinary wiring rules. Codemap uses the table as a declaration of ownership and performs no network requests.
 
 ## Using `pyproject.toml`
 

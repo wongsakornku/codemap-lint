@@ -250,9 +250,35 @@ class NextJSIntegrationTests(FakeRepoTestCase):
         """)
         self.write("pages/api/log.ts", """
             export default function handler(req, res) {
-              if (req.method !== "GET") log(req);
+              if (req.method === "GET") log(req);
+              return res.status(200).end();
             }
         """)
-        self.write("ui.js", "fetch('/api/upload'); fetch('/api/log', {method: 'POST'});")
+        self.write("pages/api/fallback.ts", """
+            export default function handler(req, res) {
+              if (req.method !== "GET") return res.status(200).end();
+              return res.status(405).end();
+            }
+        """)
+        self.write("pages/api/rejected.ts", """
+            export default function handler(req, res) {
+              if (req.method === "GET") return res.status(405).end();
+              return res.status(200).end();
+            }
+        """)
+        self.write("ui.js", """
+            fetch('/api/upload');
+            fetch('/api/log', {method: 'POST'});
+            fetch('/api/fallback', {method: 'POST'});
+            fetch('/api/rejected', {method: 'POST'});
+        """)
         check = CodeMapEngine(self.root).check()
         self.assertEqual([f["allowed"] for f in check["method_mismatches"]], [["POST"]])
+        self.assertEqual(check["unmapped_fetches"], [])
+
+    def test_app_route_accepts_trailing_comma_in_export_list(self) -> None:
+        self.write("app/api/orders/route.ts", "const handler = () => Response.json({});\nexport { handler as GET, };\n")
+        self.write("ui.js", "fetch('/api/orders');\n")
+        engine = CodeMapEngine(self.root)
+        self.assertEqual(engine.check()["unmapped_fetches"], [])
+        self.assertEqual([r["method"] for r in engine.find("/api/orders", exact=True)["routes"]], ["GET"])

@@ -57,6 +57,7 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
     cross_port_fetches: list[dict[str, Any]] = []
     unresolved_api_origins: list[dict[str, Any]] = []
     proxied_fetches: list[dict[str, Any]] = []
+    external_api_requests: list[dict[str, Any]] = []
 
     base_unmapped = config.baseline.get("unmapped_fetches", set())
     base_method = config.baseline.get("method_mismatches", set())
@@ -75,6 +76,10 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
         checked += 1
         allowed = match_route_methods(f.norm, route_methods)
         if allowed is None:
+            signature = f"{f.method} {f.norm}" if f.method else f.norm
+            if f.is_relative and (target := config.external_api.get(signature)):
+                external_api_requests.append({**f.to_dict(), "target_service": target})
+                continue
             if f.is_relative and any(_matches_prefix(f.norm, pref) for pref in external_proxy_prefixes):
                 if f.norm not in base_proxied and f.raw not in base_proxied:
                     proxied_fetches.append(f.to_dict())
@@ -122,13 +127,14 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
             "checked_requests": checked,
             "matched_paths": matched,
             "unresolved_origins": len(unresolved_api_origins),
-        } if route_methods or checked or unresolved_api_origins else {},
+        },
         "unresolved_routes": [loc.to_dict() for loc in facts.unresolved_routes],
         "unmapped_fetches": unmapped_fetches,
         "method_mismatches": method_mismatches,
         "cross_port_fetches": cross_port_fetches,
         "unresolved_api_origins": unresolved_api_origins,
         "proxied_fetches": proxied_fetches,
+        "external_api_requests": external_api_requests,
         "missing_onclick_handlers": missing_onclick_handlers,
         "missing_dom_ids": missing_dom_ids,
         "unused_window_handlers": unused_window_handlers,

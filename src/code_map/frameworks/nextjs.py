@@ -41,20 +41,33 @@ def nextjs_route_path(rel: str, api_prefixes: tuple[str, ...] = ("/api/",)) -> s
 
 def _pages_methods(js: JSSource) -> dict[str, int]:
     export_line = 0
+    condition_end = -1
     methods: dict[str, int] = {}
     for i, token in enumerate(js.tokens):
         if token.text == "export" and js.text(i + 1) == "default":
             export_line = token.line
+        if token.text == "if" and js.text(i + 1) == "(":
+            condition_end = js.closes.get(i + 1, -1)
         if token.text not in ("req", "request") or js.words(i + 1, i + 3) != (".", "method"):
             continue
         op = js.words(i + 3, i + 5)
         if op in (("=", "="), ("!", "=")):
             value = i + 5 + (js.text(i + 5) == "=")
+            if value >= condition_end:
+                continue
+            body = condition_end + 1
+            braced = js.text(body) == "{"
+            body += braced
+            returns = js.text(body) == "return"
+            response = body + returns
+            sets_status = js.text(response) in ("res", "response") and js.words(response + 1, response + 4) == (".", "status", "(")
+            rejects = sets_status and js.words(response + 4, response + 8) == ("4", "0", "5", ")")
             if op[0] == "!":
-                # Infer only a rejecting guard such as if (req.method !== 'GET') return res.status(405).
-                body = value + 2
-                if js.text(value + 1) != ")" or js.text(body + (js.text(body) == "{")) not in ("return", "throw"):
+                # shortcut: infer direct 405 returns; extend when another rejection form can be resolved.
+                if not (js.words(i - 2, i) == ("if", "(") and value + 1 == condition_end and returns and rejects):
                     continue
+            elif rejects or not (braced or returns or sets_status):
+                continue
             verb = js.literal((value, value + 1))
             if verb and (name := verb.literal()) in _HTTP_VERBS:
                 methods.setdefault(name, token.line)
@@ -111,9 +124,9 @@ class NextJSAdapter:
                     lm = _EXPORT_LIST_PAT.match(line)
                     if lm:
                         for item in lm.group(1).split(","):
-                            tok = item.strip().split()[-1]
-                            if tok in _HTTP_VERBS:
-                                verbs.append(tok)
+                            names = item.split()
+                            if names and names[-1] in _HTTP_VERBS:
+                                verbs.append(names[-1])
                 for verb in verbs:
                     facts.routes.append(
                         RouteDef(

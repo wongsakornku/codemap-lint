@@ -14,7 +14,11 @@ from code_map.discovery import GitIgnoreMatcher, _glob_to_regex, is_worktree_rel
 from code_map.frameworks.common import match_route_methods, normalize_api_path, route_match_key
 
 _DOC_TICK_PAT = re.compile(r"`([^`\n]+)`")
-_DOC_PATH_EXT = (".py", ".js", ".mjs", ".ts", ".tsx", ".vue", ".html", ".htm", ".css", ".md", ".sh", ".toml", ".txt", ".json", ".yml", ".yaml", ".properties", ".go", ".gohtml", ".tmpl", ".templ")
+_DOC_EXTRA_SOURCE_EXT = (".dart", ".robot")
+_DOC_PATH_EXT = (
+    ".py", ".js", ".mjs", ".ts", ".tsx", ".vue", ".html", ".htm", ".css", ".md", ".sh",
+    ".toml", ".txt", ".json", ".yml", ".yaml", ".properties", ".go", ".gohtml", ".tmpl", ".templ",
+) + _DOC_EXTRA_SOURCE_EXT
 _DOC_PLACEHOLDERS = frozenset({"id", "dom_id", "x", "fn", "key", "name", "query", "file", "path"})
 _DOC_SKIP_WORDS = frozenset({"true", "false", "none", "null", "and", "or", "not", "all"})
 _DEFAULT_HISTORY_RE = re.compile(r"(?i)\b(?:removed|deleted|retired|deprecated|known gap)\b")
@@ -37,6 +41,7 @@ def _doc_corpus(discovered: DiscoveredFiles, cache: FileCache, root: Path) -> tu
         + discovered.spring_config_files
         + discovered.css_files
         + [fp for fp in discovered.other_files if not fp.endswith(".md")]
+        + [fp for fp in discovered.all_files if fp.endswith(_DOC_EXTRA_SOURCE_EXT)]
     )
     words: set[str] = set()
     for fp in files:
@@ -46,8 +51,12 @@ def _doc_corpus(discovered: DiscoveredFiles, cache: FileCache, root: Path) -> tu
     return words, rel_paths, basenames
 
 
+def _doc_file_path(tok: str) -> str:
+    return re.split(r"[#?:]", tok, maxsplit=1)[0]
+
+
 def _doc_path_exists(tok: str, root: Path, rel_paths: set[str], basenames: set[str]) -> bool:
-    t = tok.split("#")[0].split("?")[0].split(":")[0].rstrip("/")
+    t = _doc_file_path(tok).rstrip("/")
     if not t:
         return True
     if t in rel_paths:
@@ -92,7 +101,7 @@ def _doc_candidates(tok: str, root: Path, api_prefixes: tuple[str, ...]) -> list
         return [("dom_id", t[1:])] if t[1:] not in _DOC_PLACEHOLDERS else []
     if re.fullmatch(r"[A-Z0-9/]+", t):
         return []
-    if "/" in t or t.endswith(_DOC_PATH_EXT) or t.startswith("."):
+    if "/" in t or _doc_file_path(t).endswith(_DOC_PATH_EXT) or t.startswith("."):
         if t in _DOC_PATH_EXT:
             return []  # bare extension mention like `.py` or `.tsx`
         if re.fullmatch(r"\.[\w-]+", t) and not (root / t).exists() and not t.endswith(_DOC_PATH_EXT):

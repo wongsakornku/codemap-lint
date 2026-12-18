@@ -6,6 +6,21 @@ from tests.helpers import FakeRepoTestCase
 
 
 class CheckDocsTests(FakeRepoTestCase):
+    def test_reads_dart_and_robot_names_and_recognizes_their_paths(self) -> None:
+        self.write("lib/trip_controller.dart", "class TripController {}\n")
+        self.write("suites/merchant.robot", "*** Settings ***\nLibrary    RequestsLibrary\n")
+        self.write(
+            "AGENTS.md",
+            "`TripController` in `trip_controller.dart`, `RequestsLibrary` in `merchant.robot`.\n"
+            "Old entries: `OldTripController`, `old_merchant.robot:12`, `old_trip_controller.dart#setup`.\n",
+        )
+
+        res = CodeMapEngine(self.root).check_docs()
+        self.assertEqual(
+            [(m["kind"], m["missing"]) for m in res["missing"]],
+            [("name", "OldTripController"), ("path", "old_merchant.robot:12"), ("path", "old_trip_controller.dart#setup")],
+        )
+
     def test_flags_stale_names_paths_routes_and_ids(self) -> None:
         self.write(
             ".codemap.toml",

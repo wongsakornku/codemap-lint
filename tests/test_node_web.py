@@ -489,6 +489,42 @@ class NodeWebIntegrationTests(FakeRepoTestCase):
         self.assertFalse(engine.check()["method_mismatches"])
         self.assertFalse(engine.check()["unmapped_fetches"])
 
+    def test_vite_connect_mounts_count_as_prefixes_and_not_requests(self) -> None:
+        self.write("vite.config.js", """
+            import { defineConfig } from 'vite';
+            function handler(req, res) { res.end(); }
+            function plugin() {
+                function install(stack) { stack.use('/api/local', handler); }
+                return {
+                    configureServer(server) {
+                        server.middlewares.use('/api/direct', handler);
+                        install(server.middlewares);
+                    },
+                };
+            }
+            function another() {
+                const install = (server) => { server.middlewares.use('/api/preview', handler); };
+                return { configurePreviewServer: install };
+            }
+            function detached(stack) { stack.use('/api/detached', handler); }
+            export default defineConfig({ plugins: [plugin(), another()] });
+        """)
+        self.write("client.js", """
+            fetch('/api/local');
+            fetch('/api/direct/child');
+            fetch('/api/preview');
+            fetch('/api/direct-other');
+            fetch('/api/detached');
+        """)
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual([call["norm"] for call in check["unmapped_fetches"] if call["file"] == "client.js"],
+                         ["/api/direct-other", "/api/detached"])
+        self.assertEqual(check["coverage"]["matched_paths"], 3)
+        route_result = engine.find("/api/direct/child", exact=True)
+        self.assertEqual([route["path"] for route in route_result["routes"]], ["/api/direct/*"])
+        self.assertEqual([call["file"] for call in route_result["fetches"]], ["client.js"])
+
     def test_root_mount_and_typed_commonjs_require(self) -> None:
         self.write(
             "server.ts",
@@ -685,6 +721,22 @@ class NodeWebIntegrationTests(FakeRepoTestCase):
 
         self.assertEqual(init_count, 0)
         self.assertEqual(check["unmapped_fetches"], [])
+
+    def test_tanstack_counts_only_server_routes_and_real_requests(self) -> None:
+        self.write("src/routes/api.jobs.ts", """
+            export const Route = createFileRoute ('/api/jobs/$id')({
+              server: {handlers: {async GET() { return new Response('ok'); }}},
+            });
+        """)
+        self.write("src/routes/api.panel.ts", "export const Route = createFileRoute('/api/panel')({component: Panel});")
+        self.write("client.ts", "fetch('/api/jobs/123');\nfetch('/api/panel');\n")
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual([r["norm"] for r in check["unmapped_fetches"]], ["/api/panel"])
+        self.assertEqual(check["coverage"], {
+            "route_paths": 1, "checked_requests": 2, "matched_paths": 1, "unresolved_origins": 0,
+        })
+        self.assertEqual([r["method"] for r in engine.find("/api/jobs/123", exact=True)["routes"]], ["GET"])
 
     def test_tanstack_file_route_matches_and_localhost_keeps_origin(self) -> None:
         self.write(

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from itertools import islice
 from typing import Any
+
+from code_map.core.engine import INFO_KEYS
 
 
 def format_locs(locs: list[dict[str, Any]]) -> str:
@@ -19,7 +22,10 @@ def _context_lines(operators: list[dict[str, Any]], calls: list[dict[str, Any]])
     for op in operators:
         line = op["line"]
         span = f"{line}-{op['end']}" if op.get("end") and op["end"] != line else str(line)
-        by_line.setdefault(line, []).append(f"{span} {op['name']}")
+        entry = f"{span} {op.get('text') or op['name']}"
+        entries = by_line.setdefault(line, [])
+        if entry not in entries:
+            entries.append(entry)
     for site in calls:
         by_line.setdefault(site["line"], []).append(
             f"{site['receiver']}.{site['method']} ({site['type']})"
@@ -36,6 +42,10 @@ def format_outline(res: dict[str, Any]) -> str:
         modifier = "suspend " if it.get("suspend") else ""
         lines.append(f"{it['lines']}\t{modifier}{it['kind']}\t{it['name']}{suffix}")
         lines.extend(_context_lines(it.get("operators", []), []))
+    if res.get("parser_fallback"):
+        lines.append("(used JavaScript fallback parser)")
+    if not res.get("items"):
+        lines.append("(no symbols found)")
     return "\n".join(lines)
 
 
@@ -45,6 +55,7 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
         return lines[0] + "\n" + res["error"]
     if res.get("note"):
         lines.append(f"# note: {res['note']}")
+    header_lines = len(lines)
 
     if res.get("routes"):
         lines.append("[routes]")
@@ -140,25 +151,32 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
         symbols = res.get(language) or {}
         if symbols.get("contexts"):
             contexts = symbols["contexts"]
-            # A common name such as process() matches many methods. Their locations
-            # are already in defs, so expand bodies only for a few matches and keep
-            # a context section when it adds operator chains.
-            show_calls = len(contexts) <= 3
-            has_operators = any(ctx.get("operators") for ctx in contexts)
-            if show_calls or has_operators:
+            query = res["query"].casefold()
+            by_context_file = defaultdict(list)
+            hidden_calls = 0
+            for ctx in contexts:
+                operators = ctx.get("operators") or []
+                calls = ctx.get("calls") or []
+                # shortcut: summarize broad searches; use JSON for every typed call.
+                if len(contexts) > 3:
+                    kept = [
+                        call for call in calls
+                        if query in call["type"].casefold() or query in call["method"].casefold()
+                        or any(op["line"] <= call["line"] <= (op.get("end") or op["line"]) for op in operators)
+                    ]
+                    hidden_calls += len(calls) - len(kept)
+                    calls = kept
+                if operators or calls:
+                    by_context_file[ctx["file"]].append((ctx, operators, calls))
+            if by_context_file or hidden_calls:
                 lines.append("[java_contexts]")
-                hidden_calls = 0
-                for ctx in contexts:
-                    lines.append(f"  {ctx['name']} -> {ctx['file']}:{ctx['line']}-{ctx['end']}")
-                    calls = ctx.get("calls") or []
-                    if not show_calls:
-                        hidden_calls += len(calls)
-                        calls = []
-                    lines.extend(_context_lines(ctx.get("operators") or [], calls))
+                for file, methods in by_context_file.items():
+                    lines.append(f"  {file}")
+                    for ctx, operators, calls in methods:
+                        lines.append(f"    {ctx['name']}:{ctx['line']}-{ctx['end']}")
+                        lines.extend("  " + line for line in _context_lines(operators, calls))
                 if hidden_calls:
-                    lines.append(
-                        f"  ({hidden_calls} typed calls omitted; search one method name to expand its body)"
-                    )
+                    lines.append(f"  ({hidden_calls} typed calls omitted; use --json for all within the search limit)")
         if symbols.get("definitions"):
             lines.append(f"[{language}_defs]")
             by_file: dict[str, list[str]] = defaultdict(list)
@@ -171,10 +189,23 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
                 lines.append(f"[{language}_{key}]")
                 by_name = defaultdict(list)
                 candidates = {}
+                by_call_file = defaultdict(lambda: defaultdict(list))
                 for item in symbols[key]:
-                    by_name[fmt_key(item["name"])].append(item)
+                    label = fmt_key(item["name"])
+                    if language == "java" and key == "calls":
+                        if item.get("receiver_type"):
+                            label = f"{item['receiver_type']}.{label}"
+                        if item.get("owner"):
+                            label = f"{item['owner']} -> {label}"
+                        by_call_file[item["file"]][label].append(str(item["line"]))
+                    else:
+                        by_name[label].append(item)
                     if item.get("candidates"):
                         candidates[item["name"]] = item["candidates"]
+                for file, labels in by_call_file.items():
+                    lines.append(f"  {file}")
+                    for label, numbers in labels.items():
+                        lines.append(f"    {','.join(numbers)}: {label}")
                 for label, locs in by_name.items():
                     typed = [item["receiver_type"] for item in locs if item.get("receiver_type")]
                     prefix = f"{typed[0]}." if len(typed) == len(locs) and len(set(typed)) == 1 else ""
@@ -273,12 +304,24 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
             if len(items_f) > 2:
                 lines.append(f"  {f}: (+{len(items_f) - 2} more hits)")
 
-    if len(lines) == 1:
-        lines.append("(no matches)")
+    if len(lines) == header_lines:
+        lines.append("(no matches in scanned files)")
     return "\n".join(lines)
 
 
-def format_check(res: dict[str, Any]) -> str:
+def format_check(res: dict[str, Any], info_limit: int = 40) -> str:
+    omitted = []
+    if info_limit > 0:
+        res = res.copy()
+        for key in INFO_KEYS:
+            items = res.get(key)
+            if key == "nested_git_repos" or not items or len(items) <= info_limit:
+                continue
+            omitted.append(f"{key} +{len(items) - info_limit}")
+            if isinstance(items, dict):
+                res[key] = dict(islice(items.items(), info_limit))
+            else:
+                res[key] = items[:info_limit]
     lines: list[str] = []
     if res.get("unknown_setting_reads"):
         lines.append("unknown_setting_reads: " + ", ".join(res["unknown_setting_reads"]))
@@ -310,11 +353,14 @@ def format_check(res: dict[str, Any]) -> str:
         lines.append("OK (0 wiring issues)")
 
     if coverage := res.get("coverage"):
-        lines.append(
-            f"API coverage: {coverage['route_paths']} route paths, "
-            f"{coverage['matched_paths']}/{coverage['checked_requests']} requests matched by path, "
-            f"{coverage['unresolved_origins']} unresolved origins"
-        )
+        if any(coverage.values()):
+            lines.append(
+                f"API coverage: {coverage['route_paths']} route paths, "
+                f"{coverage['matched_paths']}/{coverage['checked_requests']} requests matched by path, "
+                f"{coverage['unresolved_origins']} unresolved origins"
+            )
+        else:
+            lines.append("API coverage: no routes or requests detected")
     if res.get("unresolved_routes"):
         lines.append("info unresolved_routes:")
         for route in res["unresolved_routes"]:
@@ -327,6 +373,16 @@ def format_check(res: dict[str, Any]) -> str:
         lines.append("info proxied_fetches:")
         for f in res["proxied_fetches"]:
             lines.append(f"  {f['raw']} -> {f['file']}:{f['line']}")
+    if res.get("external_api_requests"):
+        lines.append("info external_api_requests:")
+        external_groups = defaultdict(lambda: defaultdict(list))
+        for call in res["external_api_requests"]:
+            external_groups[call["target_service"]][call.get("method"), call["norm"]].append(call)
+        for target, signatures in external_groups.items():
+            lines.append(f"  {target}")
+            for (method, path), locs in signatures.items():
+                signature = f"{method} {path}" if method else path
+                lines.append(f"    {signature}: {format_locs(locs)}")
     if res.get("unused_settings"):
         lines.append("info unused_settings: " + ", ".join(res["unused_settings"]))
     if res.get("unused_window_handlers"):
@@ -350,6 +406,8 @@ def format_check(res: dict[str, Any]) -> str:
         lines.append(
             f"info nested_git_repos: root has no .git/.codemap.toml but contains {len(repos)} git repos ({shown}); rerun with --root <repo>"
         )
+    if omitted:
+        lines.append("# info omitted: " + ", ".join(omitted) + " (rerun with --all for details)")
     return "\n".join(lines)
 
 
@@ -360,9 +418,12 @@ def format_check_docs(res: dict[str, Any]) -> str:
     lines = [f"# check-docs ({count} {label})" + (f": {', '.join(checked)}" if checked else "")]
     for doc in res.get("missing_docs", []):
         lines.append(f"  document not found: {doc}")
+    findings: dict[tuple[str, str, str], dict[tuple[str, int], dict[str, Any]]] = defaultdict(dict)
     for m in res.get("missing") or []:
-        extra = f" ({m['missing']})" if m["missing"] != m["token"] else ""
-        lines.append(f"  {m['file']}:{m['line']}  {m['kind']}  `{m['token']}`{extra}")
-    if checked and not (res.get("missing") or res.get("missing_docs")):
+        findings[m["kind"], m["token"], m["missing"]][m["file"], m["line"]] = m
+    for (kind, token, missing), locs in findings.items():
+        extra = f" ({missing})" if missing != token else ""
+        lines.append(f"  {kind} `{token}`{extra} -> {format_locs(list(locs.values()))}")
+    if checked and not (findings or res.get("missing_docs")):
         lines.append("OK (every backticked name/path/route/#id exists)")
     return "\n".join(lines)

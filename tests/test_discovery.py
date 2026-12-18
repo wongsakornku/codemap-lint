@@ -84,6 +84,8 @@ class DiscoveryTests(FakeRepoTestCase):
             """,
         )
         self.assertEqual(CodeMapEngine(self.root).check()["unknown_setting_reads"], [])
+        self.write(".codemap.toml", '[project]\nexclude = ["**/application.yml"]\n')
+        self.assertEqual(discover_files(self.root, load_config(self.root)).spring_config_files, [])
 
     def test_config_exclude_and_find_root(self) -> None:
         self.write(".codemap.toml", '[project]\nexclude = ["legacy/**"]\n')
@@ -189,7 +191,7 @@ class DiscoveryTests(FakeRepoTestCase):
         self.assertEqual(find_nested_git_repos(self.root), [])
         single_check = CodeMapEngine(self.root).check()
         self.assertEqual(single_check["nested_git_repos"], [])
-        self.assertEqual(json.loads(format_json(single_check)), {})
+        self.assertNotIn("nested_git_repos", json.loads(format_json(single_check)))
 
         (self.root / "repo_b" / ".git").mkdir(parents=True)
         (self.root / ".git").mkdir()

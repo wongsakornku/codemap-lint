@@ -5,7 +5,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/wongsakornku/codemap-lint/ci.yml?label=CI)](#github-actions-ci)
 
-**Zero-dependency cross-layer wiring linter & instant code outline for humans and AI coding agents.**
+**Zero-dependency code navigation and wiring checks for humans and AI coding agents.**
+
+Start with a symbol or API path. Codemap shows definitions, callers, and related requests or routes with source locations. Use those locations to follow the next step in the flow or open the relevant lines.
 
 Runs in **~70–160 ms** using only the **Python 3.11+ standard library** (including built-in `tomllib`)—no database, no cache folder, no AST indexing daemon. Scans live across **Python (FastAPI / Flask)**, **Node.js (Express / Fastify / Hono / Vite)**, **Next.js (TS/React)**, **Vue**, **Go (Gin / Echo / Chi / Fiber / net/http)**, **Java / Kotlin (Spring Boot & WebFlux)**, and **HTML templates with HTMX**.
 
@@ -60,6 +62,9 @@ uvx codemap-lint --check
 pip install codemap-lint
 codemap --check
 
+# Refresh the copy installed with pipx (local checkout, or PyPI via `pipx upgrade`)
+codemap update
+
 # Try directly from GitHub before PyPI release
 uvx --from git+https://github.com/wongsakornku/codemap-lint codemap --check
 ```
@@ -94,14 +99,18 @@ codemap --outline app/routes.py
 40-62   method  OrderService.validate
 ```
 
+When no symbols are extracted, text output says `(no symbols found)`. For file extensions without a dedicated parser, the outline also identifies the JavaScript fallback. JSON identifies that fallback with `parser_fallback`.
+
 ### 2. `--find <query>` — Cross-layer trace in one command
 
-Traces a symbol, API route, DOM ID, config key, env var, or free-text string across backend code, JS/TS, HTML and Go templates, `.env.example`, shell scripts, tests, and docs — with `[unclassified]` fallback for 100% recall.
+Traces a symbol, API route, DOM ID, config key, env var, or free-text string across backend code, JS/TS, HTML and Go templates, `.env.example`, shell scripts, tests, and docs. The `[unclassified]` section can surface text that the parsers did not classify.
 
 - Filter results with `--kind definition`, `--kind caller`, `--kind route`, or `--kind text`. Repeat the flag to combine sections, e.g. `codemap --find '/api/users/[id]' --kind route --kind caller`.
 - Use `--exact` for whole-word matching and `-s` / `--case-sensitive` for short or uppercase identifiers (e.g. `PORT`).
+- Search for the full name of a JavaScript or TypeScript function or service method to see the API requests extracted inside it. Use `--kind definition --kind caller` to focus on connections, then search for the API path to see matching routes.
 - Use `--root <subdir>` to scope searches to a single subproject inside a monorepo.
 - Use `--json` for structured output (empty sections are omitted automatically to save agent tokens).
+- If text output says `(no matches in scanned files)`, use `rg -n -F -- 'query' path/to/source` to search a specific directory or a file outside Codemap's scan.
 
 For Java and Kotlin, `--find` shows enclosing methods, inferred receiver types, and Reactor operators in source order. `--outline` includes operator line ranges, Kotlin data classes, and suspend functions. Search Maven artifact IDs to see direct dependencies and plugin source roots from each `pom.xml`.
 
@@ -131,12 +140,18 @@ codemap --root services/orders --find OrderService --json
 
 Catches broken cross-layer contracts before they ship (exits `1` on errors):
 
-- **API coverage.** Counts distinct route paths, requests and URL references matched by path, and unresolved origins. A method mismatch still counts as a path match. Coverage does not affect the exit code.
+Text output shows up to 40 items per informational category and reports how many were omitted. Use `--limit` to adjust the limit, `--all` for details, or `-q` for errors only. Error details, JSON output, and exit codes are independent of this limit.
+
+For requests owned by another repo, declare exact signatures in `[external_api]`. The checker reports them as info after checking local routes. See the [configuration reference](docs/configuration.md#apis-owned-by-another-repository).
+
+- **API coverage.** Counts distinct route paths, requests and URL references matched by path, and unresolved origins. If all counts are zero, text says `API coverage: no routes or requests detected` and JSON returns zero counts in `coverage`. A method mismatch still counts as a path match. Coverage does not affect the exit code, and `-q` hides the summary.
 - **Unmapped requests.** Finds URLs in fetch, Axios, HTMX, Thymeleaf, and JSP that have no matching route in a supported framework.
 - **HTTP method mismatches:** `fetch('/api/orders', { method: 'DELETE' })` against a `GET`/`POST`-only route
 - **Missing event handlers:** `onclick` / `onchange` / `oninput` / `onsubmit` calling undefined JS functions
 - **Missing DOM IDs.** Checks JS ID lookups and HTMX `hx-target` values that use a single ID selector.
 - **Env and config contracts.** Checks `.env.example` against environment reads in Python, JS/TS (including Hono bindings), Go, and Java/Kotlin. Spring `@Value` keys are checked against `application.properties` and flattened `application.yml` keys, including a gitignored `application*.yml`. `@ConfigurationProperties` fields count as readers of those keys. Absolute fetch URLs, including `localhost`, keep their origin in the finding. TanStack Start `createFileRoute` server handlers are routes.
+
+  Spring config checks skip commented-out `@Value` reads and include discovered `.properties` files under `src/main/resources` referenced by literal `@PropertySource("classpath:...")` paths.
 - **Vite proxy awareness (`proxied_fetches`).** Frontend-only Vite repos using `server.proxy` or `preview.proxy` downgrade matching relative fetches to info findings, while fullstack repos with local backend routes under that prefix still enforce `unmapped_fetches` and `method_mismatches`.
 - **Multi-repo root hint (`nested_git_repos`).** Warns when run on a parent directory containing multiple git repositories without `.git`, `.codemap.toml`, or `pyproject.toml`, advising `--root <repo>`.
 - **Opt-in contracts (`.codemap.toml`):** multi-service cross-port checks, static AST settings validation + Levenshtein-1 typo detection, and canonical helper duplicate checks
@@ -158,7 +173,9 @@ missing_onclick_handlers:
 
 ### 4. `--check-docs` — Keep agent docs honest
 
-Verifies that backticked symbol names, file paths, API routes, and DOM IDs in `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, and `docs/*.md` actually exist in the codebase.
+Checks backticked names, file paths, API routes, and DOM IDs in `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, and `docs/*.md` against the codebase. Text output lists a repeated finding once with all its document locations. Use `--json` for one record per occurrence.
+
+Name matching includes word occurrences in Dart and Robot Framework source files. Route and DOM checks use the supported framework adapters.
 
 ```bash
 codemap --check-docs
@@ -168,17 +185,24 @@ codemap --check-docs
 
 ## Quick Setup for AI Agents
 
-Paste this short rule block into your `CLAUDE.md`, `AGENTS.md`, or `.cursorrules`:
+Choose a starting point based on what the project contains.
 
-```markdown
-## Code Navigation (`codemap`)
-- Large files (>150 lines): run `codemap --outline <file>` first, then read only needed lines.
-- Trace symbols, routes, DOM `#id`s, or env vars: `codemap --find <query>`.
-- Run `codemap --check` after editing routes, fetch or Axios calls, HTMX attributes, event handlers, or DOM IDs.
-- After renaming or removing files or symbols: `codemap --check-docs`.
+| Project | How to follow the code |
+| --- | --- |
+| Backend only | Find the route, then search each handler or callee by name. In Java and Kotlin, keep the default output to see typed receiver calls under `[java_contexts]` where available. |
+| UI only | Find the full name of a JS/TS handler or service method to see its definition, callers, and requests extracted from its body. Inspect the client configuration if the origin is unresolved. |
+| Full stack | Start at either end. Search the request path to see local route and caller candidates, then verify the HTTP method and handler in source. |
+
+```sh
+codemap --find loadOrders --exact --kind definition --kind caller --limit 8
+codemap --find '/api/orders' --exact --kind route --kind caller --limit 8
 ```
 
-See [docs/agent-templates.md](docs/agent-templates.md) for the full template.
+Open the relevant spans with `--outline` and read the source to confirm each connection. If a result is empty or a connection is missing, search the specific source directory with `rg -n -F`. Broaden a truncated result with `--all` only when you need the remaining locations.
+
+Run `--check` after wiring edits and read the coverage summary before drawing conclusions. With zero route paths or zero checked requests, verify the relevant source or tests separately. Use `-q` for brief error output after checking scope, and `--check-docs` after renaming documented symbols, paths, or routes.
+
+Copy the [agent template](docs/agent-templates.md) into your project's agent instructions.
 
 ---
 
@@ -214,7 +238,7 @@ Need multi-service boundaries, static settings key validation, or CI baselines? 
 
 - **Python + Web:** FastAPI (`@app` / `APIRouter` / `include_router` / `add_api_route`), Flask (`Blueprint`), HTML/Jinja2, Vanilla JS, `.env.example`, `*.sh`
 - **Next.js (TS/React).** App Router and Pages API routes under `pages/api` and `src/pages/api`, including index and dynamic paths. Direct `req.method` comparisons and switch cases supply verbs. Otherwise the method is `ANY`. Outlines include React handlers, wrapped callbacks and service methods. Axios clients imported through relative paths can use literal `baseURL` values in inline or local config objects.
-- **Node.js.** Express routers, Fastify plugins, and Hono sub-apps with static mount prefixes. CodeMap traces Vite Connect middleware registered by dev and preview hooks when the mount, path guard, and HTTP methods are visible in source, and recognizes Vite `server.proxy` / `preview.proxy` prefixes for safe info-downgrade on frontend-only repos. Client extraction includes generic Axios calls and same-class fetch wrappers with a literal base path.
+- **Node.js.** Express routers, Fastify plugins, and Hono sub-apps with static mount prefixes. CodeMap follows Vite Connect middleware registered by dev and preview hooks. Literal mounts such as `middlewares.use('/api/jobs', handler)` appear as `ANY /api/jobs/*` and match requests at or under that prefix. Supported exact path guards can also provide HTTP methods. Vite `server.proxy` / `preview.proxy` prefixes can downgrade matching requests to info in frontend-only repos. Client extraction includes generic Axios calls and same-class fetch wrappers with a literal base path.
 - **Go.** Gin and Echo route groups, Chi scoped routes and mounts to routers in the same package, Fiber route groups, and Go 1.22 method patterns in net/http. Outline and find cover Go symbols, test files, and environment reads.
 - **Vue.** Outline and find JavaScript or TypeScript symbols in inline script blocks. Wiring checks include API calls and DOM IDs.
 - **HTMX.** Checks root-relative request URLs in HTML and Go templates. In templ components it follows static format strings passed to fmt.Sprintf and reports the component in the outline.

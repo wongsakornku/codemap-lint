@@ -7,6 +7,45 @@ from tests.helpers import FakeRepoTestCase
 
 
 class FindTests(FakeRepoTestCase):
+    def test_find_links_service_method_to_requests_inside_it(self) -> None:
+        self.write("src/http.ts", """
+            import axios from 'axios';
+            export const jobs = axios.create({baseURL: '/api'});
+        """)
+        self.write("src/services/jobs.ts", """
+            import { jobs } from '../http';
+            export const Jobs = {
+              loadJobs: async () => {
+                const example = '/api/example';
+                await jobs.get('jobs');
+                await jobs.get('stats');
+              },
+              loadJobsLater: async () => {
+                await jobs.get('later');
+              },
+            };
+        """)
+        self.write("src/page.tsx", """
+            import { Jobs } from './services/jobs';
+            Jobs.loadJobs();
+        """)
+        engine = CodeMapEngine(self.root)
+        result = engine.find("loadJobs", limit=0, exact=True)
+        self.assertEqual(
+            [(f["method"], f["raw"], f["file"], f["fn"]) for f in result["fetches"]],
+            [
+                ("GET", "/api/jobs", "src/services/jobs.ts", "loadJobs"),
+                ("GET", "/api/stats", "src/services/jobs.ts", "loadJobs"),
+            ],
+        )
+        self.assertEqual([call["file"] for call in result["js"]["calls"]], ["src/page.tsx"])
+        self.assertEqual(engine.find("load")["fetches"], [])
+        self.assertEqual(engine.find("LOADJOBS", exact=True, case_sensitive=True)["fetches"], [])
+        limited = engine.find("loadJobs", limit=1)
+        self.assertEqual([f["raw"] for f in limited["fetches"]], ["/api/jobs"])
+        self.assertEqual(limited["truncated"]["fetches"], 1)
+        self.assertEqual(engine.find("/api/jobs", exact=True)["fetches"], result["fetches"][:1])
+
     def test_python_ast_js_props_sql_and_unclassified(self) -> None:
         self.write(
             "app/orders.py",
@@ -231,7 +270,7 @@ class FindTests(FakeRepoTestCase):
         self.assertEqual(len(many), 3)
         self.assertEqual(many[1]["env"], {})
         java_rendered = format_find(many[2])
-        self.assertIn("run_many(): Foo.java:3", java_rendered)
+        self.assertIn("[java_calls]\n  Foo.java\n    3: Foo.callIt -> run_many()", java_rendered)
 
     def test_typescript_find_symbols_obj_keys_and_single_line_arrow_calls(self) -> None:
         self.write(
