@@ -68,15 +68,17 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
     checked = matched = 0
     for f in facts.api_calls:
         if f.unresolved_arguments:
-            unresolved_api_wrappers.append(f.to_dict())
-            if "path" in f.unresolved_arguments:
+            missing_path = "path" in f.unresolved_arguments
+            reason = "path unavailable for route matching" if missing_path else "HTTP method unavailable for comparison"
+            unresolved_api_wrappers.append({**f.to_dict(), "reason": reason})
+            if missing_path:
                 continue
         if f.via == "path_ref" or _is_public_host(f.host):
             continue
         if f.via == "ref" and any(char.isspace() for char in f.norm):
             continue
         if f.origin_dynamic:
-            unresolved_api_origins.append(f.to_dict())
+            unresolved_api_origins.append({**f.to_dict(), "reason": "host or base URL could not be determined statically"})
             continue
         checked += 1
         allowed = match_route_methods(f.norm, route_methods)

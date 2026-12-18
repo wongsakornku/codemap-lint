@@ -48,12 +48,14 @@ def route_match_key(path: str, norm: str) -> str:
     return norm.rpartition("/")[0] + ("/{**}" if optional else "/{*}")
 
 
-def match_route_methods(norm: str, route_methods: dict[str, set[str]]) -> set[str] | None:
+def match_route_methods(
+    norm: str, route_methods: dict[str, set[str]], *, include_templates: bool = False,
+) -> set[str] | None:
     """Look up normalized routes with single-segment parameters and trailing catch-alls."""
-    if norm in route_methods:
-        return route_methods[norm]
+    found = route_methods.get(norm)
+    if found is not None and not include_templates:
+        return found
     segs = norm.split("/")
-    found: set[str] | None = None
     for rn, ms in route_methods.items():
         rs = rn.split("/")
         if rs[-1] in ("{*}", "{**}"):

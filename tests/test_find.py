@@ -105,7 +105,10 @@ class FindTests(FakeRepoTestCase):
         limited = engine.find("loadJobs", limit=1)
         self.assertEqual([f["raw"] for f in limited["fetches"]], ["/api/jobs"])
         self.assertEqual(limited["truncated"]["fetches"], 1)
-        self.assertEqual(engine.find("/api/jobs", exact=True)["fetches"], result["fetches"][:1])
+        self.assertEqual(
+            engine.find("/api/jobs", exact=True)["fetches"],
+            [{**result["fetches"][0], "route_trace": {"status": "no_match", "candidates": []}}],
+        )
 
     def test_python_ast_js_props_sql_and_unclassified(self) -> None:
         self.write(

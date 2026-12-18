@@ -70,6 +70,7 @@ class RouteDef:
     handler: str = ""
     accept: str = ""
     order: int = 0
+    handler_line: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -87,6 +88,8 @@ class RouteDef:
             out["order"] = self.order
         if self.handler:
             out["handler"] = self.handler
+        if self.handler_line:
+            out["handler_line"] = self.handler_line
         if self.mount_unresolved:
             out["mount_unresolved"] = True
         return out

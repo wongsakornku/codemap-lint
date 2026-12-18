@@ -68,6 +68,8 @@ def format_find(res: dict[str, Any], limit: int = DEFAULT_OUTPUT_LIMIT) -> str:
                 status += f" Accept={r['accept']}"
             if r.get("handler"):
                 status += f" ({r['handler']})"
+            if r.get("match"):
+                status += f" [match: {r['match']}]"
             lines.append(f"  {r['method']} {r['path']} -> {r['file']}:{r['line']}{status}")
 
     if res.get("fetches"):
@@ -85,6 +87,23 @@ def format_find(res: dict[str, Any], limit: int = DEFAULT_OUTPUT_LIMIT) -> str:
                 tag = "  (unresolved " + ", ".join(missing) + ")"
             destination = f["raw"] or f"{f['wrapper']}()"
             lines.append(f"  {method}{destination} -> {f['file']}:{f['line']}{fn}{tag}")
+            if trace := f.get("route_trace"):
+                status = {
+                    "matched": "route candidate",
+                    "ambiguous": "multiple route candidates",
+                    "no_match": "no matching local route",
+                    "explicit_origin": "request specifies an origin",
+                    "unresolved_origin": "request origin could not be resolved",
+                    "unresolved_request": "request path or method could not be resolved",
+                }[trace["status"]]
+                lines.append(f"    {status}")
+                for route in trace.get("candidates", ()):
+                    handler = f" ({route['handler']})" if route.get("handler") else ""
+                    line = route.get("handler_line", route["line"])
+                    lines.append(
+                        f"      {route['method']} {route['path']} -> {route['file']}:{line}"
+                        f"{handler} [match: {route['match']}]"
+                    )
 
     if res.get("includes"):
         lines.append("[template_includes]")
@@ -375,12 +394,14 @@ def format_check(res: dict[str, Any], info_limit: int = 40) -> str:
     if res.get("unresolved_api_origins"):
         lines.append("info unresolved_api_origins:")
         for f in res["unresolved_api_origins"]:
-            lines.append(f"  {f['norm']} -> {f['file']}:{f['line']}")
+            reason = f" ({f['reason']})" if f.get("reason") else ""
+            lines.append(f"  {f['norm']} -> {f['file']}:{f['line']}{reason}")
     if res.get("unresolved_api_wrappers"):
         lines.append("info unresolved_api_wrappers:")
         for f in res["unresolved_api_wrappers"]:
             missing = ", ".join(f["unresolved_arguments"])
-            lines.append(f"  {f['wrapper']}() unresolved {missing} -> {f['file']}:{f['line']}")
+            reason = f" ({f['reason']})" if f.get("reason") else ""
+            lines.append(f"  {f['wrapper']}() unresolved {missing} -> {f['file']}:{f['line']}{reason}")
     if res.get("proxied_fetches"):
         lines.append("info proxied_fetches:")
         for f in res["proxied_fetches"]:

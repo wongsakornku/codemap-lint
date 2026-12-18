@@ -1,8 +1,14 @@
-"""Per-command in-memory cache (cleared between runs; never persisted to disk)."""
+"""Per-command source cache with optional reuse of JS tokens across commands."""
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Optional
+
+from code_map import __version__
 
 if TYPE_CHECKING:
     from code_map.parsers.go_lang import GoSource
@@ -12,7 +18,8 @@ if TYPE_CHECKING:
 class FileCache:
     """Caches source text and parser results for one invocation."""
 
-    def __init__(self) -> None:
+    def __init__(self, parse_cache: Path | None = None) -> None:
+        self._parse_cache = parse_cache
         self._text: dict[str, str] = {}
         self._lines: dict[str, list[str]] = {}
         self._ast: dict[str, Optional[ast.AST]] = {}
@@ -68,5 +75,49 @@ class FileCache:
         from code_map.parsers.js_source import JSSource
 
         if fp not in self._js:
-            self._js[fp] = JSSource(self.read_text(fp))
+            source = self.read_text(fp)
+            self._js[fp] = JSSource(source) if self._parse_cache is None else self._cached_js(fp, source)
         return self._js[fp]
+
+    def _cached_js(self, fp: str, source: str) -> JSSource:
+        from code_map.parsers.js_source import JSSource, Token
+
+        assert self._parse_cache is not None
+        path_key = hashlib.sha256(str(Path(fp).absolute()).encode(errors="surrogatepass")).hexdigest()
+        entry = self._parse_cache / f"js-{path_key}.json"
+        # Bump the schema when tokenization or the stored representation changes.
+        key = ["js-1", __version__, hashlib.sha256(source.encode()).hexdigest()]
+        try:
+            stored_key, records, pairs = json.loads(entry.read_bytes())
+            if stored_key == key and isinstance(records, list) and isinstance(pairs, list):
+                tokens = [Token(*record) for record in records]
+                closes = dict(pairs)
+                if all(
+                    isinstance(t.text, str) and t.text and type(t.line) is int and type(t.column) is int
+                    and t.line >= 1 and t.column >= 0
+                    for t in tokens
+                ) and all(
+                    type(a) is int and type(b) is int and 0 <= a < b < len(tokens)
+                    for a, b in closes.items()
+                ):
+                    js = JSSource("")
+                    js.tokens, js.closes = tokens, closes
+                    return js
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass
+
+        js = JSSource(source)
+        temporary = None
+        try:
+            entry.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=entry.parent, mode="w", encoding="utf-8", delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.write(json.dumps([key, js.tokens, list(js.closes.items())], separators=(",", ":")))
+            temporary.replace(entry)
+        except OSError:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return js

@@ -9,7 +9,7 @@
 
 Start with a symbol or API path. Codemap shows definitions, callers, and related requests or routes with source locations. Use those locations to follow the next step in the flow or open the relevant lines.
 
-Runs in **~70–160 ms** using only the **Python 3.11+ standard library** (including built-in `tomllib`)—no database, no cache folder, no AST indexing daemon. Scans live across **Python (FastAPI / Flask)**, **Node.js (Express / Fastify / Hono / Vite)**, **Next.js (TS/React)**, **Vue**, **Go (Gin / Echo / Chi / Fiber / net/http)**, **Java / Kotlin (Spring Boot & WebFlux)**, and **HTML templates with HTMX**.
+Runs in **~70–160 ms** using only the **Python 3.11+ standard library** (including built-in `tomllib`)—no database, required cache folder, or AST indexing daemon. Scans live across **Python (FastAPI / Flask)**, **Node.js (Express / Fastify / Hono / Vite)**, **Next.js (TS/React)**, **Vue**, **Go (Gin / Echo / Chi / Fiber / net/http)**, **Java / Kotlin (Spring Boot & WebFlux)**, and **HTML templates with HTMX**.
 
 Compilers and import linters catch broken imports. **`codemap-lint` catches broken string bridges**—the API routes (`fetch`, Axios, HTMX, Thymeleaf, JSP ↔ FastAPI, Flask, Express/Fastify/Hono, Next.js App and Pages Routers, Go, Spring Boot & WebFlux), HTML `#id` / `hx-target` hooks, inline event handlers, env/config keys, and documentation references that AI agents silently break when editing one layer without updating the other.
 
@@ -105,11 +105,14 @@ When no symbols are extracted, text output says `(no symbols found)`. For file e
 
 Traces a symbol, API route, DOM ID, config key, env var, or free-text string across backend code, JS/TS, HTML and Go templates, `.env.example`, shell scripts, tests, and docs. The `[unclassified]` section can surface text that the parsers did not classify.
 
-- Filter results with `--kind definition`, `--kind caller`, `--kind route`, or `--kind text`. Repeat the flag to combine sections, e.g. `codemap-lint --find '/api/users/[id]' --kind route --kind caller`.
+- Filter results with `--kind definition`, `--kind caller`, `--kind route`, or `--kind text`. Repeat the flag to combine sections, e.g. `codemap-lint --find '/api/users/[id]' --kind route --kind caller`. When every query is an API path and only `--kind route` is selected, the search skips caller and symbol analysis.
+- For repeated scans of a large JS/TS project, pass `--parse-cache .cache/codemap-lint` to reuse tokens from unchanged files. Each run still discovers current files and resolves routes and imports using the current config. The optional cache contains source tokens. Keep it local and remove its directory to reclaim space.
 - Use `--exact` for whole-word matching and `-s` / `--case-sensitive` for short or uppercase identifiers (e.g. `PORT`).
 - Search for the full name of a JavaScript or TypeScript function or service method to see the API requests extracted inside it. Use `--kind definition --kind caller` to focus on connections, then search for the API path to see matching routes.
 - Use `--root <subdir>` to scope searches to a single subproject inside a monorepo.
 - Use `--json` for structured output (empty sections are omitted automatically to save agent tokens).
+- Route results explain how the query matched the route path. JSON reports `match` as `literal` for a direct path match, `normalized` when the normalized paths agree, `template` when a route parameter or catch-all covers the query, or `text` for a text match. These labels describe the path search; the HTTP method is shown separately.
+- When an API path search includes both routes and callers, each local request can show the routes that match its HTTP method and path. JSON includes these results in `route_trace`. Multiple matches are shown as candidates. The result includes a handler name and definition line where the framework adapter can resolve them.
 - If text output says `(no matches in scanned files)`, use `rg -n -F -- 'query' path/to/source` to search a specific directory or a file outside Codemap's scan.
 
 For Java and Kotlin, `--find` shows enclosing methods, inferred receiver types, and Reactor operators in source order. `--outline` includes operator line ranges, Kotlin data classes, and suspend functions. Search Maven artifact IDs to see direct dependencies and plugin source roots from each `pom.xml`.
@@ -129,8 +132,8 @@ codemap-lint --root services/orders --find OrderService --json
 ```text
 # find: /api/orders
 [routes]
-  GET /api/orders -> app/routes.py:12
-  POST /api/orders -> app/routes.py:20
+  GET /api/orders -> app/routes.py:12 [match: literal]
+  POST /api/orders -> app/routes.py:20 [match: literal]
 [fetches]
   /api/orders -> static/js/orders.js:18 (in loadOrders)
   /api/orders -> static/js/orders.js:42 (in deleteOrder)
@@ -147,6 +150,7 @@ Text output shows up to 40 items per informational category and reports how many
 For requests owned by another repo, declare exact signatures in `[external_api]`. The checker reports them as info after checking local routes. See the [configuration reference](docs/configuration.md#apis-owned-by-another-repository).
 
 - **API coverage.** Counts distinct route paths, requests and URL references matched by path, and unresolved origins. If all counts are zero, text says `API coverage: no routes or requests detected` and JSON returns zero counts in `coverage`. A method mismatch still counts as a path match. Coverage does not affect the exit code, and `-q` hides the summary.
+- **Unresolved requests.** Informational findings explain when a host or base URL could not be determined or when a wrapper argument was unavailable for route or method matching. JSON includes the explanation in `reason`.
 - **Unmapped requests.** Finds URLs in fetch, Axios, HTMX, Thymeleaf, and JSP that have no matching route in a supported framework.
 - **HTTP method mismatches:** `fetch('/api/orders', { method: 'DELETE' })` against a `GET`/`POST`-only route
 - **Missing event handlers:** `onclick` / `onchange` / `oninput` / `onsubmit` calling undefined JS functions

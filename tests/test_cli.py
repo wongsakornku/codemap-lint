@@ -23,6 +23,46 @@ class CLITests(FakeRepoTestCase):
             env=env,
         )
 
+    def test_route_search_reuses_tokens_and_refreshes_cross_file_mounts(self) -> None:
+        mount = self.write("src/app.js", '''
+            import express from "express";
+            import router from "./routes.js";
+            const app = express();
+            app.use("/api/old", router);
+        ''')
+        child = self.write("src/routes.js", '''
+            import express from "express";
+            const router = express.Router();
+            router.get("/items/:id", handler);
+            export default router;
+        ''')
+        cache = self.root / ".cache" / "tokens"
+
+        def search(prefix: str, *options: str):
+            return self._run_cli("--find", f"/api/{prefix}/items/42", "--exact", "--json", *options)
+
+        flags = ("--kind", "route", "--parse-cache", str(cache))
+        initial = search("old", *flags)
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        self.assertEqual(json.loads(initial.stdout)["routes"], json.loads(search("old").stdout)["routes"])
+        entries = list(cache.glob("js-*.json"))
+        self.assertEqual(len(entries), 2)
+        before = {entry: entry.stat().st_mtime_ns for entry in entries}
+        self.assertEqual(search("old", *flags).stdout, initial.stdout)
+        self.assertEqual({entry: entry.stat().st_mtime_ns for entry in entries}, before)
+
+        mount.write_text(mount.read_text().replace("/api/old", "/api/new"))
+        self.assertNotIn("routes", json.loads(search("old", *flags).stdout))
+        self.assertEqual(json.loads(search("new", *flags).stdout)["routes"][0]["path"], "/api/new/items/:id")
+        self.assertEqual(sum(entry.stat().st_mtime_ns != before[entry] for entry in entries), 1)
+        config = self.write("scan.toml", '[project]\nexclude = ["src/routes.js"]\n')
+        self.assertNotIn("routes", json.loads(search("new", *flags, "--config", str(config)).stdout))
+        for entry in entries:
+            entry.write_text("{")
+        self.assertEqual(json.loads(search("new", *flags).stdout)["routes"][0]["path"], "/api/new/items/:id")
+        child.unlink()
+        self.assertNotIn("routes", json.loads(search("new", *flags).stdout))
+
     def test_cli_check_exit_codes_and_json(self) -> None:
         self.write(
             "server.py",
@@ -135,6 +175,14 @@ class CLITests(FakeRepoTestCase):
         self.assertEqual(
             [(call["line"], call["unresolved_arguments"]) for call in report["unresolved_api_wrappers"]],
             [(9, ["path"]), (10, ["method"]), (11, ["method", "path"])],
+        )
+        self.assertEqual(
+            [call["reason"] for call in report["unresolved_api_wrappers"]],
+            [
+                "path unavailable for route matching",
+                "HTTP method unavailable for comparison",
+                "path unavailable for route matching",
+            ],
         )
         result = self._run_cli("--find", "/api/accounts", "--exact", "--kind", "caller", "--json")
         calls = json.loads(result.stdout)["fetches"]
@@ -379,7 +427,80 @@ class CLITests(FakeRepoTestCase):
         self.assertEqual(checked.returncode, 0)
         self.assertIn("0/0 requests matched by path, 1 unresolved origins", checked.stdout)
         self.assertIn("info unresolved_api_origins:", checked.stdout)
+        reason = "host or base URL could not be determined statically"
+        self.assertIn(reason, checked.stdout)
+        result = self._run_cli("--check", "--json")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)["unresolved_api_origins"][0]["reason"], reason)
         self.assertEqual(self._run_cli("--check", "--strict").returncode, 1)
+
+    def test_cli_explains_how_route_matches_were_found(self) -> None:
+        self.write("app.py", '''
+            from fastapi import FastAPI
+            app = FastAPI()
+
+            @app.get("/api/items/{item_id}")
+            def item(): pass
+
+            @app.get("/api/files/{name:path}")
+            def files(): pass
+
+            @app.get("/api/files/{name}")
+            def file(): pass
+        ''')
+        for query, exact, path, match in (
+            ("/api/items/{item_id}", True, "/api/items/{item_id}", "literal"),
+            ("/api/items/42?view=full", True, "/api/items/{item_id}", "template"),
+            ("/api/items/{key}", True, "/api/items/{item_id}", "normalized"),
+            ("/api/items", False, "/api/items/{item_id}", "text"),
+            ("/api/files/a/b", True, "/api/files/{name:path}", "template"),
+        ):
+            with self.subTest(query=query):
+                args = ["--find", query, "--kind", "route"]
+                if exact:
+                    args.append("--exact")
+                result = self._run_cli(*args, "--json")
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual([(r["path"], r["match"]) for r in json.loads(result.stdout)["routes"]], [(path, match)])
+                result = self._run_cli(*args)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn(f"[match: {match}]", result.stdout)
+
+    def test_api_search_traces_requests_to_handler_candidates(self) -> None:
+        self.write("server.py", '''
+            from fastapi import FastAPI
+            app = FastAPI()
+
+            @app.get("/api/items/{key}")
+            def first(): pass
+
+            @app.get("/api/items/{other}")
+            def second(): pass
+
+            @app.post("/api/items/42")
+            def create(): pass
+        ''')
+        self.write("client.js", '''
+            import axios from "axios";
+            fetch("/api/items/42", { method: "GET" });
+            fetch("/api/items/42", { method: "POST" });
+            fetch("/api/items/42", { method: "PATCH" });
+            axios.get("/api/items/42", { baseURL: host });
+        ''')
+        args = ("--find", "/api/items/42", "--exact", "--kind", "route", "--kind", "caller")
+        result = self._run_cli(*args, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        traces = [f["route_trace"] for f in json.loads(result.stdout)["fetches"] if "route_trace" in f]
+        self.assertEqual([trace["status"] for trace in traces], ["ambiguous", "matched", "no_match", "unresolved_origin"])
+        self.assertEqual(
+            [(r["handler"], r["handler_line"], r["match"]) for r in traces[0]["candidates"]],
+            [("first", 5, "template"), ("second", 8, "template")],
+        )
+        self.assertEqual([r["handler"] for r in traces[1]["candidates"]], ["create"])
+        rendered = self._run_cli(*args)
+        self.assertEqual(rendered.returncode, 0)
+        self.assertIn("GET /api/items/{key} -> server.py:5 (first) [match: template]", rendered.stdout)
+        self.assertIn("no matching local route", rendered.stdout)
 
     def test_cli_errors_only_and_compact_find_json(self) -> None:
         self.write("mod.py", "def my_helper():\n    return 1\n")

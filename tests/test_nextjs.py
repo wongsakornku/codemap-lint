@@ -226,7 +226,8 @@ class NextJSIntegrationTests(FakeRepoTestCase):
         self.assertEqual([r["method"] for r in result["routes"]], ["GET"])
         self.assertEqual([f["method"] for f in result["fetches"]], ["DELETE"])
         concrete = engine.find("/api/jobs/42", exact=True)
-        self.assertEqual(concrete["routes"], result["routes"])
+        self.assertEqual(result["routes"][0]["match"], "literal")
+        self.assertEqual(concrete["routes"], [{**result["routes"][0], "match": "template"}])
         self.assertEqual(concrete["fetches"], result["fetches"])
         check = engine.check()
         self.assertEqual(check["coverage"], {

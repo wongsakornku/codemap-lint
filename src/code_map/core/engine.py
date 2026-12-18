@@ -18,7 +18,7 @@ from code_map.core.constants import (
     JVM_EXTS,
     TS_EXTS,
 )
-from code_map.core.models import ApiCall, DiscoveredFiles, LayerFacts, ProjectConfig
+from code_map.core.models import ApiCall, DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import discover_files, find_nested_git_repos, rel_path
 
 if TYPE_CHECKING:
@@ -98,10 +98,12 @@ def _has_structured(res: dict[str, Any]) -> bool:
 class CodeMapEngine:
     """Zero-cache live code map & cross-layer wiring linter."""
 
-    def __init__(self, root: Path, config: ProjectConfig | None = None) -> None:
+    def __init__(
+        self, root: Path, config: ProjectConfig | None = None, *, parse_cache: Path | None = None,
+    ) -> None:
         self.root = root.resolve()
         self.config = config if config is not None else load_config(self.root)
-        self.cache = FileCache()
+        self.cache = FileCache(parse_cache)
         self._framework_adapters: tuple[Any, ...] | None = None
 
     @property
@@ -192,11 +194,11 @@ class CodeMapEngine:
         hono_files: set[str] = set()
         for adapter in self._adapters_for(discovered):
             adapter_name = getattr(adapter, "name", "")
-            if mode != "docs" and adapter_name == "node_web":
+            if mode in ("check", "find") and adapter_name == "node_web":
                 facts.merge(adapter.extract_facts(
                     discovered, self.root, self.cache, self.config, route_literals=route_literals, hono_files=hono_files,
                 ))
-            elif mode != "docs" and adapter_name in ("vite", "tanstack"):
+            elif mode in ("check", "find") and adapter_name in ("vite", "tanstack"):
                 facts.merge(adapter.extract_facts(
                     discovered, self.root, self.cache, self.config, route_literals=route_literals,
                 ))
@@ -222,7 +224,7 @@ class CodeMapEngine:
                 from code_map.parsers.html_templates import extract_html_facts
 
                 facts.merge(extract_html_facts(html_and_jsp, self.root, self.cache, self.config, mode="docs"))
-        else:
+        elif mode != "routes":
             # Resolve enclosing JS function lazily in find() so unrelated JS files are skipped.
             include_enclosing = False
             py_files = discovered.py_files
@@ -526,8 +528,11 @@ class CodeMapEngine:
         if has_valid:
             discovered = self._discover()
             needles, has_slash = self._query_needles(queries)
-            facts = self._collect_facts(discovered, mode="find", needles=None if has_slash else needles)
-            if self.config.settings.sources:
+            routes_only = kinds and set(kinds) == {"route"} and all(q.startswith("/") for q in queries)
+            facts = self._collect_facts(
+                discovered, mode="routes" if routes_only else "find", needles=None if has_slash else needles,
+            )
+            if self.config.settings.sources and not routes_only:
                 from code_map.parsers.python_ast import extract_static_setting_keys
 
                 static_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
@@ -602,6 +607,45 @@ class CodeMapEngine:
             if cand.lower() == q:
                 return 1
             return 2
+
+        path_matches: set[str] = set()
+        matched_templates: set[str] = set()
+        path_query = None
+        if query.startswith("/"):
+            from code_map.frameworks.common import match_route_methods, normalize_api_path, route_match_key
+
+            path_query = normalize_api_path(needle)
+            path_matches.add(path_query)
+            if "{}" not in path_query:
+                templates: dict[str, set[str]] = defaultdict(set)
+                for route in facts.routes:
+                    key = route_match_key(route.path, route.norm)
+                    templates[key if case_sensitive else key.lower()].add(route.norm if case_sensitive else route.norm.lower())
+                matched_templates = match_route_methods(path_query, {key: {key} for key in templates}) or set()
+                for key in matched_templates:
+                    path_matches.update(templates[key])
+
+        def _path_match(path: str) -> bool:
+            return (path if case_sensitive else path.lower()) in path_matches
+
+        routes = []
+        for route in facts.routes:
+            path = route.path if case_sensitive else route.path.lower()
+            norm = route.norm if case_sensitive else route.norm.lower()
+            if path == needle:
+                match = "literal"
+            elif norm == path_query:
+                match = "normalized"
+            elif matched_templates and route_match_key(route.path, norm) in matched_templates:
+                match = "template"
+            elif _match(route.path) or _match(route.norm):
+                match = "text"
+            else:
+                continue
+            routes.append({**route.to_dict(), "match": match})
+        routes.sort(key=lambda r: (min(_rank(r["path"]), _rank(r["norm"])), r["file"], r["line"]))
+        if query.startswith("/") and kinds and set(kinds) == {"route"}:
+            return {"query": query, "routes": routes, "truncated": {}}
 
         py_files = [
             fp
@@ -699,31 +743,35 @@ class CodeMapEngine:
                         if wpat.search(line):
                             settings_web[k].append({"file": rel, "line": lineno})
 
-        path_matches: set[str] = set()
-        if query.startswith("/"):
-            from code_map.frameworks.common import match_route_methods, normalize_api_path, route_match_key
-
-            path_query = normalize_api_path(needle)
-            path_matches.add(path_query)
-            if "{}" not in path_query:
-                templates: dict[str, set[str]] = defaultdict(set)
-                for route in facts.routes:
-                    key = route_match_key(route.path, route.norm)
-                    templates[key if case_sensitive else key.lower()].add(route.norm if case_sensitive else route.norm.lower())
-                path_matches.update(match_route_methods(path_query, templates) or ())
-
-        def _path_match(path: str) -> bool:
-            return (path if case_sensitive else path.lower()) in path_matches
-
-        routes = sorted(
-            (
-                r.to_dict()
-                for r in facts.routes
-                if _match(r.path) or _match(r.norm) or _path_match(r.norm)
-            ),
-            key=lambda r: (min(_rank(r["path"]), _rank(r["norm"])), r["file"], r["line"]),
-        )
         web_rel_set = {rel_path(fp, self.root) for fp in web_files}
+        trace_routes = path_query is not None and (kinds is None or {"route", "caller"} <= set(kinds))
+        routes_by_key: dict[str, list[RouteDef]] = defaultdict(list)
+        if trace_routes:
+            for route in facts.routes:
+                if not route.mount_unresolved:
+                    routes_by_key[route_match_key(route.path, route.norm)].append(route)
+        route_keys = {key: {key} for key in routes_by_key}
+        traces: dict[tuple[str, str], dict[str, Any]] = {}
+
+        def _route_trace(call: ApiCall) -> dict[str, Any]:
+            if call.origin_dynamic:
+                return {"status": "unresolved_origin"}
+            if not call.is_relative or call.host or call.raw.startswith("//"):
+                return {"status": "explicit_origin"}
+            if not call.method or call.unresolved_arguments:
+                return {"status": "unresolved_request"}
+            signature = (call.method, call.norm)
+            if signature not in traces:
+                keys = match_route_methods(call.norm, route_keys, include_templates=True) or ()
+                candidates = [
+                    {**route.to_dict(), "match": "normalized" if call.norm == key else "template"}
+                    for key in sorted(keys)
+                    for route in routes_by_key[key]
+                    if any(method.strip().upper() in (call.method.upper(), "ANY") for method in route.method.split(","))
+                ]
+                status = "ambiguous" if len(candidates) > 1 else "matched" if candidates else "no_match"
+                traces[signature] = {"status": status, "candidates": candidates}
+            return traces[signature]
 
         def _with_enclosing_fn(call: ApiCall) -> ApiCall:
             if call.enclosing_fn or not call.file.endswith(JS_TS_EXTS):
@@ -737,7 +785,10 @@ class CodeMapEngine:
         owned_fetches: list[dict[str, Any]] = []
         for f in facts.api_calls:
             if f.norm and (_match(f.raw) or _match(f.norm) or _path_match(f.norm)):
-                fetches.append(_with_enclosing_fn(f).to_dict())
+                result = _with_enclosing_fn(f).to_dict()
+                if trace_routes and f.via not in ("ref", "path_ref"):
+                    result["route_trace"] = _route_trace(f)
+                fetches.append(result)
             elif f.via == "call":
                 if f.wrapper and _match(f.wrapper):
                     owned_fetches.append(_with_enclosing_fn(f).to_dict())

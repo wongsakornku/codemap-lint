@@ -21,6 +21,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--version", action="version", version=f"codemap-lint {__version__}")
     ap.add_argument("--root", default="", help="Project root directory (auto-detected if omitted)")
     ap.add_argument("--config", default="", metavar="FILE", help="Path to a .codemap.toml (or pyproject.toml) config file")
+    ap.add_argument("--parse-cache", type=Path, metavar="DIR", help="Reuse JS/TS tokenization across commands in DIR")
     ap.add_argument("--explain-config", action="store_true", help="Show the selected config and effective output limit")
     ap.add_argument("--outline", default="", metavar="FILE", help="Print compact symbol/line-range outline for a file")
     ap.add_argument(
@@ -60,6 +61,7 @@ def _update_mixed(args: argparse.Namespace) -> bool:
     return any((
         args.root,
         args.config,
+        args.parse_cache,
         args.explain_config,
         args.outline,
         args.find,
@@ -152,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     from code_map.core.engine import ERROR_KEYS, INFO_KEYS, CodeMapEngine
 
-    engine = CodeMapEngine(root, config=config)
+    engine = CodeMapEngine(root, config=config, parse_cache=args.parse_cache)
 
     if args.check_docs is not None:
         res = engine.check_docs(args.check_docs or None)

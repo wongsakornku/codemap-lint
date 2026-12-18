@@ -165,6 +165,8 @@ class FlaskAdapter:
                                 file=rel,
                                 line=dec.lineno,
                                 service=svc,
+                                handler=node.name,
+                                handler_line=node.lineno,
                             )
                         )
         return facts
