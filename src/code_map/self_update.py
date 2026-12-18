@@ -1,4 +1,4 @@
-"""Reinstall the pipx copy of codemap that is currently running."""
+"""Reinstall the pipx copy of codemap-lint that is currently running."""
 from __future__ import annotations
 
 import json
@@ -58,9 +58,9 @@ def _editable(direct_url_json: str | None) -> bool:
 def plan_update(prefix: Path, direct_url_json: str | None, pipx: str | None) -> UpdatePlan:
     """Decide how to refresh this install. ``code`` applies when there is no command."""
     if not in_pipx_venv(prefix):
-        return UpdatePlan((), f"codemap update refreshes a pipx install. This copy's prefix is {prefix}.", 2)
+        return UpdatePlan((), f"codemap-lint update refreshes a pipx install. This copy's prefix is {prefix}.", 2)
     if pipx is None:
-        return UpdatePlan((), "codemap update needs the pipx executable on PATH.", 2)
+        return UpdatePlan((), "codemap-lint update needs the pipx executable on PATH.", 2)
     if _editable(direct_url_json):
         path = local_install_path(direct_url_json)
         where = str(path) if path else "its checkout"
@@ -84,11 +84,11 @@ def read_direct_url() -> str | None:
 def run_self_update() -> int:
     plan = plan_update(Path(sys.prefix), read_direct_url(), shutil.which("pipx"))
     stream = sys.stdout if plan.code == 0 else sys.stderr
-    print(f"codemap: {plan.message}", file=stream)
+    print(f"codemap-lint: {plan.message}", file=stream)
     if not plan.argv:
         return plan.code
     try:
         return subprocess.run(plan.argv).returncode
     except OSError as exc:
-        print(f"codemap: could not run pipx: {exc}", file=sys.stderr)
+        print(f"codemap-lint: could not run pipx: {exc}", file=sys.stderr)
         return 2

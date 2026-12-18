@@ -29,7 +29,6 @@ Repository = "https://github.com/wongsakornku/codemap-lint"
 Issues = "https://github.com/wongsakornku/codemap-lint/issues"
 
 [project.scripts]
-codemap = "code_map.cli:main"
 codemap-lint = "code_map.cli:main"
 
 [tool.setuptools.packages.find]

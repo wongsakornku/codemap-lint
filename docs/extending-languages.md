@@ -1,6 +1,6 @@
-# Extending `codemap` with New Languages & Frameworks
+# Extending `codemap-lint` with New Languages & Frameworks
 
-`codemap` separates parsing from contract checking via a 3-layer pipeline defined in [interfaces.py](../src/code_map/core/interfaces.py) and [models.py](../src/code_map/core/models.py):
+`codemap-lint` separates parsing from contract checking via a 3-layer pipeline defined in [interfaces.py](../src/code_map/core/interfaces.py) and [models.py](../src/code_map/core/models.py):
 
 1. **Adapters (`LanguageAdapter` / `FrameworkAdapter`)** inspect files and emit normalized facts into `LayerFacts` (`RouteDef`, `ApiCall`, `dom_defs`, `dom_refs`, `event_refs`, `handler_defs`, `env_reads`, `env_decls`, etc.).
 2. **Checkers (`src/code_map/checkers/`)** validate contracts purely on `LayerFacts`, so new languages automatically inherit route↔fetch, method mismatch, env var, and docs checking.

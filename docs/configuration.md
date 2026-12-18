@@ -1,10 +1,10 @@
 # Configuration Reference
 
-`codemap` works with zero configuration by auto-discovering Python, HTML/Jinja2, Vanilla JS, `.env.example`, `*.sh`, and Markdown files while respecting `.gitignore`.
+`codemap-lint` works with zero configuration by auto-discovering Python, HTML/Jinja2, Vanilla JS, `.env.example`, `*.sh`, and Markdown files while respecting `.gitignore`.
 
 To enable project-specific checks or baselines, create `.codemap.toml` in your repository root or add a `[tool.codemap]` section to `pyproject.toml`.
 
-Codemap selects a config each time it runs. An explicit `--config FILE` wins, followed by `.codemap.toml` at the project root and then `[tool.codemap]` in the root `pyproject.toml`. Use `--root` to select another project or package. Run `codemap --explain-config --json` to see the selected root, config file, effective output limit, and wrapper rules.
+Codemap selects a config each time it runs. An explicit `--config FILE` wins, followed by `.codemap.toml` at the project root and then `[tool.codemap]` in the root `pyproject.toml`. Use `--root` to select another project or package. Run `codemap-lint --explain-config --json` to see the selected root, config file, effective output limit, and wrapper rules.
 
 ## Full `.codemap.toml` Example
 

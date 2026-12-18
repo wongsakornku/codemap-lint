@@ -14,7 +14,7 @@ Runs in **~70–160 ms** using only the **Python 3.11+ standard library** (inclu
 Compilers and import linters catch broken imports. **`codemap-lint` catches broken string bridges**—the API routes (`fetch`, Axios, HTMX, Thymeleaf, JSP ↔ FastAPI, Flask, Express/Fastify/Hono, Next.js App and Pages Routers, Go, Spring Boot & WebFlux), HTML `#id` / `hx-target` hooks, inline event handlers, env/config keys, and documentation references that AI agents silently break when editing one layer without updating the other.
 
 ```text
-$ codemap --check
+$ codemap-lint --check
 unmapped_fetches:
   /api/orders/export -> static/js/orders.js:31
 method_mismatches:
@@ -58,25 +58,25 @@ Drop it into `CLAUDE.md` or `AGENTS.md` so your coding agent verifies cross-laye
 # Run directly without installing (PyPI package: codemap-lint)
 uvx codemap-lint --check
 
-# Or install into your environment (provides the `codemap` CLI)
+# Or install into your environment (provides the `codemap-lint` CLI)
 pip install codemap-lint
-codemap --check
+codemap-lint --check
 
 # Refresh the copy installed with pipx (local checkout, or PyPI via `pipx upgrade`)
-codemap update
+codemap-lint update
 
 # Try directly from GitHub before PyPI release
-uvx --from git+https://github.com/wongsakornku/codemap-lint codemap --check
+uvx --from git+https://github.com/wongsakornku/codemap-lint codemap-lint --check
 ```
 
-> **Agent Sandbox tip:** When an AI coding agent runs inside a restricted sandbox where directories outside the active workspace aren't mounted, install non-editably (`pip install /path/to/codemap-lint` or `pip install git+https://github.com/wongsakornku/codemap-lint.git`) instead of `pip install -e ...` so `codemap` works immediately inside any project environment.
+> **Agent Sandbox tip:** When an AI coding agent runs inside a restricted sandbox where directories outside the active workspace aren't mounted, install non-editably (`pip install /path/to/codemap-lint` or `pip install git+https://github.com/wongsakornku/codemap-lint.git`) instead of `pip install -e ...` so `codemap-lint` works immediately inside any project environment.
 >
 > **Standalone `zipapp` for Node.js, Go, and Java projects**
 > ```bash
 > git clone https://github.com/wongsakornku/codemap-lint.git
 > mkdir -p ~/.local/bin
-> python3 -m zipapp codemap-lint/src -p "/usr/bin/env python3" -m "code_map.cli:run" -c -o ~/.local/bin/codemap
-> chmod +x ~/.local/bin/codemap
+> python3 -m zipapp codemap-lint/src -p "/usr/bin/env python3" -m "code_map.cli:run" -c -o ~/.local/bin/codemap-lint
+> chmod +x ~/.local/bin/codemap-lint
 > ```
 
 ---
@@ -88,7 +88,7 @@ uvx --from git+https://github.com/wongsakornku/codemap-lint codemap --check
 Returns symbols and exact line ranges for Python (FastAPI/Flask route badges + constants), Next.js TS/React (`component`, `hook`, `fn`, `interface`, `type`, `route.ts` verb badges), Vue (`.vue` `<script>` blocks), Java/Kotlin/Spring Boot (`class`, `interface`, `object`, `method`, `fn`, `@RestController`, `@RequestMapping`/`@GetMapping` badges), Go (types, structs, interfaces, functions, and receiver methods), HTML and templates (script blocks, template references, and landmark IDs), and JavaScript.
 
 ```bash
-codemap --outline app/routes.py
+codemap-lint --outline app/routes.py
 ```
 
 ```text
@@ -105,7 +105,7 @@ When no symbols are extracted, text output says `(no symbols found)`. For file e
 
 Traces a symbol, API route, DOM ID, config key, env var, or free-text string across backend code, JS/TS, HTML and Go templates, `.env.example`, shell scripts, tests, and docs. The `[unclassified]` section can surface text that the parsers did not classify.
 
-- Filter results with `--kind definition`, `--kind caller`, `--kind route`, or `--kind text`. Repeat the flag to combine sections, e.g. `codemap --find '/api/users/[id]' --kind route --kind caller`.
+- Filter results with `--kind definition`, `--kind caller`, `--kind route`, or `--kind text`. Repeat the flag to combine sections, e.g. `codemap-lint --find '/api/users/[id]' --kind route --kind caller`.
 - Use `--exact` for whole-word matching and `-s` / `--case-sensitive` for short or uppercase identifiers (e.g. `PORT`).
 - Search for the full name of a JavaScript or TypeScript function or service method to see the API requests extracted inside it. Use `--kind definition --kind caller` to focus on connections, then search for the API path to see matching routes.
 - Use `--root <subdir>` to scope searches to a single subproject inside a monorepo.
@@ -119,11 +119,11 @@ Use `--kind caller` with the receiver and method name joined by a dot to find ma
 WebFlux routes show handler references, Accept predicates, and registration order within each file. WebClient calls appear under `webclient` with URI templates and any resolved base URL, arguments, and query keys. Spring route search and wiring checks resolve explicitly imported literal Kotlin constants. `--check` reports unresolved routes with their mapping expressions under `unresolved_routes`.
 
 ```bash
-codemap --find /api/orders
-codemap --find on_message --exact
-codemap --find PORT --exact -s
-codemap --find create_order,OrderService --all
-codemap --root services/orders --find OrderService --json
+codemap-lint --find /api/orders
+codemap-lint --find on_message --exact
+codemap-lint --find PORT --exact -s
+codemap-lint --find create_order,OrderService --all
+codemap-lint --root services/orders --find OrderService --json
 ```
 
 ```text
@@ -159,9 +159,9 @@ For requests owned by another repo, declare exact signatures in `[external_api]`
 - **Opt-in contracts (`.codemap.toml`):** multi-service cross-port checks, static AST settings validation + Levenshtein-1 typo detection, and canonical helper duplicate checks
 
 ```bash
-codemap --check
-codemap --check -q            # errors only (hide info findings)
-codemap --check --json
+codemap-lint --check
+codemap-lint --check -q            # errors only (hide info findings)
+codemap-lint --check --json
 ```
 
 ```text
@@ -180,7 +180,7 @@ Checks backticked names, file paths, API routes, and DOM IDs in `AGENTS.md`, `CL
 Name matching includes word occurrences in Dart and Robot Framework source files. Route and DOM checks use the supported framework adapters.
 
 ```bash
-codemap --check-docs
+codemap-lint --check-docs
 ```
 
 ---
@@ -196,8 +196,8 @@ Choose a starting point based on what the project contains.
 | Full stack | Start at either end. Search the request path to see local route and caller candidates, then verify the HTTP method and handler in source. |
 
 ```sh
-codemap --find loadOrders --exact --kind definition --kind caller --limit 8
-codemap --find '/api/orders' --exact --kind route --kind caller --limit 8
+codemap-lint --find loadOrders --exact --kind definition --kind caller --limit 8
+codemap-lint --find '/api/orders' --exact --kind route --kind caller --limit 8
 ```
 
 Open the relevant spans with `--outline` and read the source to confirm each connection. If a result is empty or a connection is missing, search the specific source directory with `rg -n -F`. Broaden a truncated result with `--all` only when you need the remaining locations.
@@ -222,7 +222,7 @@ Copy the [agent template](docs/agent-templates.md) into your project's agent ins
 
 ## Zero Config by Default (Optional `.codemap.toml`)
 
-`codemap` auto-discovers your repository layout from the project root while respecting `.gitignore` (plus `.venv`, `node_modules`, `__pycache__`, `dist`, `build`, standard ecosystem caches like `.cache`/`.vite`/`.output`/`.astro`, vendored Go files, AI/Git worktree directories like `.worktrees` and `.<tool>/worktrees`, and generated minified/HTML bundles).
+`codemap-lint` auto-discovers your repository layout from the project root while respecting `.gitignore` (plus `.venv`, `node_modules`, `__pycache__`, `dist`, `build`, standard ecosystem caches like `.cache`/`.vite`/`.output`/`.astro`, vendored Go files, AI/Git worktree directories like `.worktrees` and `.<tool>/worktrees`, and generated minified/HTML bundles).
 
 Need multi-service boundaries, static settings key validation, or CI baselines? Add `.codemap.toml` or `[tool.codemap]` in `pyproject.toml`. See [docs/configuration.md](docs/configuration.md).
 
@@ -249,10 +249,10 @@ Need multi-service boundaries, static settings key validation, or CI baselines? 
 For a Go and HTMX project, pass a Go source file to outline and search an endpoint to trace its callers.
 
 ```bash
-codemap --outline internal/orders/routes.go
-codemap --find /api/orders
-codemap --check
-codemap --check-docs
+codemap-lint --outline internal/orders/routes.go
+codemap-lint --find /api/orders
+codemap-lint --check
+codemap-lint --check-docs
 ```
 
 The project API prefixes control generic JavaScript URL extraction. Root-relative HTMX requests are checked across all path prefixes. See [the configuration reference](docs/configuration.md).

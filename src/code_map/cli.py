@@ -15,10 +15,10 @@ from code_map.formatters.json_fmt import format_json
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="codemap",
+        prog="codemap-lint",
         description="Zero-dependency cross-layer code map & wiring linter for AI coding agents",
     )
-    ap.add_argument("--version", action="version", version=f"codemap {__version__}")
+    ap.add_argument("--version", action="version", version=f"codemap-lint {__version__}")
     ap.add_argument("--root", default="", help="Project root directory (auto-detected if omitted)")
     ap.add_argument("--config", default="", metavar="FILE", help="Path to a .codemap.toml (or pyproject.toml) config file")
     ap.add_argument("--explain-config", action="store_true", help="Show the selected config and effective output limit")
@@ -80,7 +80,7 @@ def _input_error(message: str, as_json: bool) -> int:
     if as_json:
         print(format_json({"error": message}))
     else:
-        print(f"codemap: {message}", file=sys.stderr)
+        print(f"codemap-lint: {message}", file=sys.stderr)
     return 2
 
 
