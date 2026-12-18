@@ -6,14 +6,17 @@ from bisect import bisect_right
 from pathlib import Path
 
 from code_map.core.cache import FileCache
-from code_map.core.models import DiscoveredFiles, LayerFacts, Location, ProjectConfig, RouteDef
+from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import normalize_api_path, route_service_for
 from code_map.parsers.java_spring import (
+    UnresolvedSpringPath,
     extract_spring_mapping_specs,
+    index_kotlin_string_constants,
     iter_java_members,
     join_spring_paths,
     jvm_source_lines,
+    kotlin_mapping_imports,
 )
 
 _WEBFLUX_ROUTER_HINT_TOKENS = (
@@ -167,6 +170,7 @@ class SpringBootAdapter:
         config: ProjectConfig,
     ) -> LayerFacts:
         facts = LayerFacts()
+        constants = index_kotlin_string_constants(files.java_files, cache)
         for fp in files.java_files:
             txt = cache.read_text(fp)
             has_mapping = bool(_MAPPING_RE.search(txt))
@@ -177,16 +181,27 @@ class SpringBootAdapter:
             svc = route_service_for(rel, config)
             lines = cache.read_lines(fp)
             if has_mapping:
-                for _lineno, kind, name, cls_prefixes, _end, ann_entries in iter_java_members(lines, include_end=False):
+                imports = kotlin_mapping_imports(lines, constants) if constants and fp.endswith(".kt") else None
+                for _lineno, kind, name, cls_prefixes, _end, ann_entries in iter_java_members(
+                    lines, include_end=False, mapping_imports=imports,
+                ):
                     if kind != "method" or not ann_entries:
                         continue
                     for ann_lineno, ann_text in ann_entries:
                         specs = extract_spring_mapping_specs(ann_text)
-                        if specs and (None in cls_prefixes or any(path is None for _, path in specs)):
-                            facts.unresolved_routes.append(Location(rel, ann_lineno, name))
+                        if not specs:
+                            continue
+                        unresolved = list(dict.fromkeys(
+                            path.expression for path in (*cls_prefixes, *(path for _, path in specs))
+                            if isinstance(path, UnresolvedSpringPath)
+                        ))
+                        if unresolved:
+                            facts.unresolved_routes.append({
+                                "file": rel, "line": ann_lineno, "fn": name, "expressions": unresolved,
+                            })
                         for verb, subpath in specs:
                             for prefix in cls_prefixes:
-                                if prefix is None or subpath is None:
+                                if not isinstance(prefix, str) or not isinstance(subpath, str):
                                     continue
                                 full_path = join_spring_paths(prefix, subpath)
                                 facts.routes.append(

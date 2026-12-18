@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -23,6 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--version", action="version", version=f"codemap {__version__}")
     ap.add_argument("--root", default="", help="Project root directory (auto-detected if omitted)")
     ap.add_argument("--config", default="", metavar="FILE", help="Path to a .codemap.toml (or pyproject.toml) config file")
+    ap.add_argument("--explain-config", action="store_true", help="Show the selected config and effective output limit")
     ap.add_argument("--outline", default="", metavar="FILE", help="Print compact symbol/line-range outline for a file")
     ap.add_argument(
         "--find",
@@ -38,8 +40,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DOC",
         help="Check backticked names/paths/routes/#ids in docs (AGENTS.md, CLAUDE.md, docs/*.md)",
     )
-    ap.add_argument("--limit", type=int, default=40,
-                    help="Max items per --find section or text --check info section (0 = unlimited, default 40)")
+    ap.add_argument("--limit", type=int,
+                    help="Max items per --find section or text --check info section (0 = unlimited, config default or 40)")
     ap.add_argument("--all", action="store_true", help="Lift result limits (alias for --limit 0)")
     ap.add_argument("--kind", action="append", choices=("definition", "caller", "route", "text"),
                     help="Show only this kind of --find result (repeatable)")
@@ -61,6 +63,7 @@ def _update_mixed(args: argparse.Namespace) -> bool:
     return any((
         args.root,
         args.config,
+        args.explain_config,
         args.outline,
         args.find,
         args.check,
@@ -72,7 +75,7 @@ def _update_mixed(args: argparse.Namespace) -> bool:
         args.errors_only,
         args.all,
         args.as_json,
-        args.limit != 40,
+        args.limit is not None,
     ))
 
 
@@ -114,6 +117,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.kind and not args.find:
         return _input_error("--kind requires --find", args.as_json)
+    if args.limit is not None and args.limit < 0:
+        return _input_error("--limit must be a non-negative integer", args.as_json)
+    if args.explain_config and (args.check or args.find or args.outline or args.check_docs is not None):
+        return _input_error("--explain-config cannot be combined with a search or check", args.as_json)
     root = Path(args.root).resolve() if args.root else find_project_root(Path.cwd())
     if not root.is_dir():
         return _input_error(f"project root is not a directory: {root}", args.as_json)
@@ -129,8 +136,22 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(root, config_path=cfg_cand)
     except (ValueError, OSError, AttributeError, TypeError) as exc:
         return _input_error(f"invalid configuration in {cfg_cand or root}: {exc}", args.as_json)
+    limit = config.output_limit if args.limit is None else args.limit
+    if args.all:
+        limit = 0
+    if args.explain_config:
+        source = str(config.source) if config.source else "defaults"
+        if args.as_json:
+            print(format_json({
+                "root": str(root), "config": source, "limit": limit,
+                "http_wrappers": [asdict(rule) for rule in config.http_wrappers],
+            }))
+        else:
+            print(f"root: {root}\nconfig: {source}\nlimit: {limit}")
+            for rule in config.http_wrappers:
+                print(f"wrapper: {rule.module}:{rule.symbol} (method_arg={rule.method_arg}, path_arg={rule.path_arg})")
+        return 0
     engine = CodeMapEngine(root, config=config)
-    limit = 0 if args.all else args.limit
 
     if args.check_docs is not None:
         res = engine.check_docs(args.check_docs or None)

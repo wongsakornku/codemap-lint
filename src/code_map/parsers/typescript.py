@@ -10,6 +10,7 @@ from code_map.discovery import rel_path
 from code_map.parsers.javascript import (
     _JS_LINE_STR_PAT,
     AxiosClients,
+    ImportedHttpWrappers,
     _is_class_or_obj_header,
     extract_api_calls_from_lines,
     extract_js_env_reads,
@@ -237,6 +238,7 @@ def extract_ts_facts(
     route_literals: dict[str, LiteralPositions] | None = None,
     hono_files: set[str] | None = None,
     axios_imports: dict[str, AxiosClients] | None = None,
+    http_imports: ImportedHttpWrappers | None = None,
 ) -> LayerFacts:
     """Extract fetch() API calls, JS/TS definitions, and environment reads."""
     facts = LayerFacts()
@@ -245,7 +247,8 @@ def extract_ts_facts(
         rel = rel_path(fp, root)
         src = cache.read_text(fp)
         imported = axios_imports.get(rel) if axios_imports else None
-        has_api = imported or has_js_api_signal(src, config.api_prefixes)
+        wrappers = http_imports.get(rel) if http_imports else None
+        has_api = imported or wrappers or has_js_api_signal(src, config.api_prefixes)
         for key, locs in extract_js_env_reads(
             src, rel, include_hono_c_env=hono_files is not None and rel in hono_files,
         ).items():
@@ -263,6 +266,7 @@ def extract_ts_facts(
                     config.api_prefixes,
                     is_js_file=True,
                     imported=imported,
+                    http_wrappers=wrappers,
                     include_enclosing_fn=include_enclosing_fn,
                     route_literals=route_literals.get(rel) if route_literals else None,
                 )

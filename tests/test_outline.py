@@ -6,6 +6,27 @@ from tests.helpers import FakeRepoTestCase
 
 
 class OutlineTests(FakeRepoTestCase):
+    def test_outline_reads_edits_between_calls_on_the_same_engine(self) -> None:
+        engine = CodeMapEngine(self.root)
+        self.write("service.py", "def before(): pass")
+        self.assertEqual(engine.outline("service.py")["items"][0]["name"], "before")
+        self.write("service.py", "def after(): pass")
+        self.assertEqual(engine.outline("service.py")["items"][0]["name"], "after")
+
+    def test_kotlin_outline_skips_expression_body_call_between_overloads(self) -> None:
+        self.write("EntryStore.kt", """
+            class EntryStore {
+                fun loadEntries(id: String): List<String> =
+                    loadEntries(id, false)
+
+                fun loadEntries(id: String, includeArchived: Boolean): List<String> {
+                    return listOf(id)
+                }
+            }
+        """)
+        items = CodeMapEngine(self.root).outline("EntryStore.kt")["items"]
+        self.assertEqual([item["lines"] for item in items if item["name"] == "EntryStore.loadEntries"], ["2-3", "5-7"])
+
     def test_outline_python_with_routes_and_consts(self) -> None:
         self.write(
             "api.py",

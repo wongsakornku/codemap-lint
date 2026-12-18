@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_right
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
@@ -44,6 +45,12 @@ _PROPERTY_SOURCE = re.compile(
     r'(?P<locations>"[^"\\]*"|\{[^{}]*\}|\[[^\[\]]*\])\s*[,)]'
 )
 _PROPERTY_LOCATION = re.compile(r'"classpath:/?([\w./-]+\.properties)"')
+_CONDITIONAL_PROPERTY = re.compile(
+    r'@(?:org\.springframework\.boot\.autoconfigure\.condition\.)?ConditionalOnProperty\s*\('
+)
+_CONDITIONAL_ARG = re.compile(r'\b(prefix|name|value)\s*=')
+_PROPERTY_KEY_LITERAL = r'"([A-Za-z0-9_.-]+)"'
+_CONDITIONAL_VALUE = re.compile(r'\s*("([A-Za-z0-9_.-]*)"|\[[^\[\]]*\]|\{[^{}]*\})\s*(?=,|$)')
 
 _SPRING_CLASS_BADGE_ANNS = ("@RestController", "@Controller", "@Service", "@Repository", "@Component", "@Configuration")
 _SPRING_METHOD_MAP_RE = re.compile(
@@ -69,6 +76,61 @@ def join_spring_paths(prefix: str, subpath: str) -> str:
 
 _STRING_FIELD = re.compile(r'^\s*(?:(?:public|private|protected|static)\s+)*final\s+(?:static\s+)?String\s+(\w+)\s*=\s*("[^"]*")\s*;')
 _PATH_ARG = re.compile(r'(?:^|,)\s*(?:path|value)\s*=\s*')
+_KOTLIN_PACKAGE = re.compile(r"^\s*package\s+([\w.]+)\s*;?\s*$")
+_KOTLIN_OBJECT = re.compile(r"^\s*(?:public\s+|internal\s+)?object\s+(\w+)\s*\{")
+_KOTLIN_CONST = re.compile(
+    r'^\s*(?:public\s+|internal\s+)?const\s+val\s+(\w+)\s*(?::\s*String\s*)?=\s*("[^"\\$]*")\s*;?\s*$'
+)
+_KOTLIN_IMPORT = re.compile(r"^\s*import\s+([\w.]+)(?:\s+as\s+(\w+))?\s*;?\s*$")
+
+
+@dataclass(frozen=True)
+class UnresolvedSpringPath:
+    expression: str
+
+
+def kotlin_string_constants(lines: list[str]) -> Iterator[tuple[str, str]]:
+    # shortcut: index literal top-level and object constants, leaving computed and nested values unresolved.
+    package = owner = ""
+    depth = 0
+    code, masks = jvm_source_lines(lines)
+    nonempty = [i for i, line in enumerate(code) if line.strip()]
+    for index, i in enumerate(nonempty):
+        line, mask = code[i], masks[i]
+        if depth == 0:
+            owner = ""
+            if match := _KOTLIN_PACKAGE.fullmatch(line):
+                package = match[1] + "."
+            elif match := _KOTLIN_OBJECT.match(mask):
+                owner = match[1] + "."
+        if (depth == 0 or (depth == 1 and owner)) and (match := _KOTLIN_CONST.fullmatch(line)):
+            if index + 1 == len(nonempty) or not code[nonempty[index + 1]].lstrip().startswith("+"):
+                yield package + owner + match[1], match[2]
+        depth += mask.count("{") - mask.count("}")
+
+
+def index_kotlin_string_constants(files: list[str], cache: FileCache) -> dict[str, list[str]]:
+    constants: dict[str, list[str]] = {}
+    for fp in files:
+        if fp.endswith(".kt") and re.search(r"\bconst\s+val\b", cache.read_text(fp)):
+            for name, value in kotlin_string_constants(cache.read_lines(fp)):
+                constants.setdefault(name, []).append(value)
+    return constants
+
+
+def kotlin_mapping_imports(lines: list[str], constants: dict[str, list[str]]) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for line in jvm_source_lines(lines)[0]:
+        if match := _KOTLIN_IMPORT.fullmatch(line):
+            target, alias = match.groups()
+            short = alias or target.rsplit(".", 1)[-1]
+            if len(values := constants.get(target, ())) == 1:
+                fields[short] = values[0]
+            prefix = target + "."
+            for name, values in constants.items():
+                if len(values) == 1 and name.startswith(prefix):
+                    fields[short + name[len(target):]] = values[0]
+    return fields
 
 
 def _class_strings(lines: list[str], start: int) -> dict[str, str]:
@@ -91,9 +153,11 @@ def _resolve_mapping(ann: str, fields: dict[str, str]) -> str:
     return re.sub(r'"[^"]*"|[\w.]+', lambda m: fields.get(m[0], m[0]), ann)
 
 
-def extract_spring_mapping_specs(ann_text: str, default_method: str | None = None) -> list[tuple[str, str | None]]:
+def extract_spring_mapping_specs(
+    ann_text: str, default_method: str | None = None,
+) -> list[tuple[str, str | UnresolvedSpringPath]]:
     """Parse one or more @*Mapping(...) annotations into [(METHOD, path), ...]."""
-    out: list[tuple[str, str | None]] = []
+    out: list[tuple[str, str | UnresolvedSpringPath]] = []
     for m in _SPRING_METHOD_MAP_RE.finditer(ann_text):
         kind = m.group(1).upper()
         args = (m.group(2) or "").strip()
@@ -113,7 +177,7 @@ def extract_spring_mapping_specs(ann_text: str, default_method: str | None = Non
             paths = []
             for token in re.findall(r'(?:[^,"]|"[^"]*")+', value):
                 literal = _QUOTED_STR_RE.fullmatch(token.strip())
-                paths.append(literal[1] if literal else None)
+                paths.append(literal[1] if literal else UnresolvedSpringPath(token.strip()))
         for path in paths:
             for verb in methods:
                 out.append((verb, path))
@@ -261,37 +325,50 @@ def _strip_yaml_comment(line: str) -> str:
     return line
 
 
-def parse_spring_yaml(lines: list[str]) -> set[str]:
-    """Flatten Spring application*.yml/.yaml keys into dot-separated names.
+def spring_yaml_key_lines(lines: list[str]) -> dict[str, list[int]]:
+    """Locate dot-separated keys in Spring application*.yml/.yaml.
 
     A key whose only same-line text is a comment (``aig: #placeholder#``) is a
     scalar. An empty value is a map only when a later line is indented under it.
     """
-    keys: set[str] = set()
+    keys: dict[str, list[int]] = {}
     stack: list[tuple[int, str]] = []
-    parsed: list[tuple[int, str, str]] = []
-    for raw in lines:
+    parsed: list[tuple[int, int, str, str]] = []
+    block_indent: int | None = None
+    for lineno, raw in enumerate(lines, 1):
         cleaned = _strip_yaml_comment(raw).rstrip()
         stripped = cleaned.strip()
-        if not stripped or stripped in ("---", "..."):
+        if not stripped:
             continue
+        if stripped in ("---", "..."):
+            parsed.append((lineno, -1, "", ""))
+            block_indent = None
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip())
+        if block_indent is not None and indent > block_indent:
+            continue
+        block_indent = None
         if stripped.startswith("-"):
             continue
-        match = re.match(r"^(\s*)([A-Za-z0-9_.\[\]-]+)\s*:(?:\s*(.*))?$", cleaned)
+        match = re.match(r"""^\s*(?P<quote>["']?)([A-Za-z0-9_.\[\]-]+)(?P=quote)\s*:\s*(.*)$""", cleaned)
         if not match:
             continue
-        indent = len(match.group(1).expandtabs(2))
-        parsed.append((indent, match.group(2), (match.group(3) or "").strip()))
-    for index, (indent, key, val) in enumerate(parsed):
+        val = (match.group(3) or "").strip()
+        if val.startswith(("|", ">")):
+            block_indent = indent
+        parsed.append((lineno, indent, match.group(2), val))
+    for index, (lineno, indent, key, val) in enumerate(parsed):
         while stack and stack[-1][0] >= indent:
             stack.pop()
+        if not key:
+            continue
         full_key = ".".join([*(part for _, part in stack), key])
-        child_indent = parsed[index + 1][0] if index + 1 < len(parsed) else -1
+        child_indent = parsed[index + 1][1] if index + 1 < len(parsed) else -1
         nested = not val and child_indent > indent
-        if nested or val.startswith(("|", ">")):
+        if nested:
             stack.append((indent, key))
             continue
-        keys.add(full_key)
+        keys.setdefault(full_key, []).append(lineno)
     return keys
 
 
@@ -531,6 +608,37 @@ def configuration_property_keys(lines: list[str]) -> set[str]:
     return keys
 
 
+def conditional_property_reads(lines: list[str]) -> Iterator[tuple[int, str]]:
+    code_lines, masks = jvm_source_lines(lines)
+    code = "\n".join(code_lines)
+    masked = "\n".join(masks)
+    newlines = [match.start() for match in re.finditer("\n", code)]
+    for annotation in _CONDITIONAL_PROPERTY.finditer(masked):
+        end, depth = _paren_end(masked, annotation.end() - 1, 0)
+        if depth:
+            continue
+        start = annotation.end()
+        args = code[start : end - 1]
+        names: set[str] = set()
+        prefix = ""
+        for arg in _CONDITIONAL_ARG.finditer(masked[start : end - 1]):
+            value = _CONDITIONAL_VALUE.match(args, arg.end())
+            if arg[1] == "prefix":
+                if value is None or value[2] is None:
+                    break
+                prefix = value[2].rstrip(".") + "." if value[2] else ""
+            elif value:
+                items = [value[1]] if value[2] is not None else value[1][1:-1].rstrip().rstrip(",").split(",")
+                if all(re.fullmatch(_PROPERTY_KEY_LITERAL, item.strip()) for item in items):
+                    names.update(item.strip()[1:-1] for item in items)
+        else:
+            if not names and (value := _CONDITIONAL_VALUE.match(args)) and value[2]:
+                names.add(value[2])
+            lineno = bisect_right(newlines, annotation.start()) + 1
+            for name in sorted(names):
+                yield lineno, prefix + name
+
+
 def _java_block_end(lines: list[str], start_idx: int) -> int:
     brace_depth = 0
     paren_depth = 0
@@ -570,7 +678,9 @@ def _match_jvm_class(line: str) -> re.Match[str] | None:
     return _JAVA_CLASS_RE.match(line) or _KOTLIN_CLASS_RE.match(line)
 
 
-def iter_java_members(lines: list[str], *, include_end: bool = True):
+def iter_java_members(
+    lines: list[str], *, include_end: bool = True, mapping_imports: dict[str, str] | None = None,
+):
     """Yield (lineno, kind, name, cls_prefix, end_line, ann_entries) for Java/Kotlin types & methods.
 
     ``ann_entries`` is a list of ``(start_lineno, full_annotation_text)``.
@@ -578,9 +688,9 @@ def iter_java_members(lines: list[str], *, include_end: bool = True):
     pending_anns: list[tuple[int, str]] = []
     in_ann_parens = 0
     brace_depth = 0
-    class_stack: list[tuple[int, str, tuple[str | None, ...], dict[str, str]]] = []
+    class_stack: list[tuple[int, str, tuple[str | UnresolvedSpringPath, ...], dict[str, str]]] = []
     has_fields = any("Mapping" in line for line in lines) and any(_STRING_FIELD.match(line) for line in lines)
-    pending_class: tuple[int, str, tuple[str | None, ...], dict[str, str]] | None = None
+    pending_class: tuple[int, str, tuple[str | UnresolvedSpringPath, ...], dict[str, str]] | None = None
     in_block_comment = False
 
     def _advance_braces(delta: int) -> None:
@@ -636,6 +746,7 @@ def iter_java_members(lines: list[str], *, include_end: bool = True):
             end = _java_block_end(lines, idx) if include_end else lineno
             fields = _class_strings(lines, idx) if has_fields else {}
             fields.update({f"{name}.{field}": value for field, value in fields.items()})
+            fields = (mapping_imports or {}) | fields
             ann_blob = " ".join(_resolve_mapping(txt, fields) for _, txt in pending_anns)
             class_specs = extract_spring_mapping_specs(ann_blob)
             class_prefixes = tuple(dict.fromkeys(path for _, path in class_specs)) or ("",)
@@ -673,7 +784,10 @@ def iter_java_members(lines: list[str], *, include_end: bool = True):
         in_class_body = bool(class_stack and brace_depth == class_stack[-1][0])
         if in_class_body and "=" not in code_line.split("(", 1)[0]:
             mm = _JAVA_METHOD_RE.match(code_line)
-            if mm and mm.group(1) not in _JAVA_CONTROL:
+            if (
+                mm and mm[1] not in _JAVA_CONTROL
+                and (mm[1] == class_stack[-1][1] or code_line[:mm.start(1)].strip())
+            ):
                 mname = mm.group(1)
                 cls_name = class_stack[-1][1]
                 cls_prefix = class_stack[-1][2]
@@ -761,22 +875,22 @@ def maven_entries(text: str, rel: str) -> list[dict[str, Any]]:
     return result
 
 
-def outline_java(lines: list[str]) -> list[OutlineItem]:
+def outline_java(lines: list[str], *, mapping_imports: dict[str, str] | None = None) -> list[OutlineItem]:
     """Extract Java classes, interfaces, enums, records, methods, and Spring annotations."""
     items: list[OutlineItem] = []
     masked = jvm_source_lines(lines)[1]
-    for lineno, kind, name, cls_prefixes, end, ann_entries in iter_java_members(lines):
+    for lineno, kind, name, cls_prefixes, end, ann_entries in iter_java_members(lines, mapping_imports=mapping_imports):
         ann_blob = " ".join(txt for _, txt in ann_entries)
         if kind not in ("method", "fn"):
             badges = [a for a in _SPRING_CLASS_BADGE_ANNS if a in ann_blob]
-            badges.extend(prefix for prefix in cls_prefixes if prefix)
+            badges.extend(prefix for prefix in cls_prefixes if isinstance(prefix, str) and prefix)
             items.append(OutlineItem(kind, name, lineno, end, extra=" ".join(badges)))
         else:
             specs = extract_spring_mapping_specs(ann_blob)
             badge_parts = ["@Deprecated"] if "@Deprecated" in ann_blob else []
             for verb, sub in specs:
                 for prefix in cls_prefixes:
-                    path = join_spring_paths(prefix, sub) if prefix is not None and sub is not None else "(unresolved)"
+                    path = join_spring_paths(prefix, sub) if isinstance(prefix, str) and isinstance(sub, str) else "(unresolved)"
                     badge_parts.append(f"{verb} {path}")
             suspend = bool(re.search(r"\bsuspend\s+fun\b", lines[lineno - 1]))
             items.append(OutlineItem(kind, name, lineno, end, extra=", ".join(badge_parts),
@@ -793,6 +907,18 @@ _OPERATOR_NAMES = frozenset(
 _TYPE_KT = re.compile(r"\b(\w+)\s*:\s*([A-Z]\w*)\b")
 _TYPE_JAVA = re.compile(r"\b([A-Z]\w*)\s+([a-z]\w*)\s*[,;)=]")
 _RECEIVER_CALL = re.compile(r"\b(\w+)\s*(?:\?\.|\.|::)\s*(\w+)\s*(?:\(|$)")
+
+
+def jvm_dotted_call_pattern(query: str, *, case_sensitive: bool = False) -> re.Pattern[str] | None:
+    parts = query.split(".")
+    if len(parts) < 2 or not all(part.isidentifier() for part in parts):
+        return None
+    separator = r"\s*\??\.\s*"
+    receiver = separator.join(re.escape(part) for part in parts[:-1])
+    return re.compile(
+        rf"(?<![\w$])({receiver}){separator}({re.escape(parts[-1])})\s*\(",
+        0 if case_sensitive else re.IGNORECASE,
+    )
 
 
 def _query_hits_operator(query: str, q: str, *, exact: bool, case_sensitive: bool) -> bool:
@@ -855,6 +981,7 @@ def find_java_symbols(
     methods_by_file: dict[str, list[tuple[int, str]]] = {}
     lines_by_file: dict[str, list[str]] = {}
     exact_methods: list[tuple[str, int, str]] = []
+    qualified = jvm_dotted_call_pattern(query, case_sensitive=case_sensitive)
 
     def _file_has_needle(lines: list[str]) -> bool:
         if case_sensitive:
@@ -864,7 +991,7 @@ def find_java_symbols(
     for fp in files:
         rel = rel_path(fp, root)
         lines = cache.read_lines(fp)
-        if not _file_has_needle(lines):
+        if not _file_has_needle(lines) and not (qualified and qualified.search(cache.read_text(fp))):
             continue
         lines_by_file[rel] = lines
         for lineno, kind, name, _cls_prefixes, _end, _anns in iter_java_members(lines, include_end=False):
@@ -896,10 +1023,29 @@ def find_java_symbols(
     calls: list[dict[str, Any]] = []
     alt = "|".join(re.escape(n) for n in def_names)
     call_pat = re.compile(rf"(?:(?<!\w)`?({alt})`?\s*\(|::`?({alt})`?\b)") if def_names else None
+    masks: dict[str, list[str]] = {}
+
+    def _masked(rel: str) -> list[str]:
+        if rel not in masks:
+            masks[rel] = jvm_source_lines(lines_by_file[rel])[1]
+        return masks[rel]
+
+    if qualified:
+        for rel in lines_by_file:
+            source = "\n".join(_masked(rel))
+            newlines = [match.start() for match in re.finditer("\n", source)]
+            seen_lines: set[int] = set()
+            for site in qualified.finditer(source):
+                lineno = bisect_right(newlines, site.start(2)) + 1
+                if lineno in seen_lines:
+                    continue
+                seen_lines.add(lineno)
+                receiver = re.sub(r"[\s?]+", "", site[1])
+                calls.append({"name": site[2], "receiver": receiver, "file": rel, "line": lineno})
     text_pat = exact_text_pattern(query, case_sensitive=case_sensitive) if exact else None
     def_locs = {(d["file"], d["line"]) for d in defs}
 
-    if call_pat is not None:
+    if not qualified and call_pat is not None:
         for rel, lines in lines_by_file.items():
             in_block = False
             for lineno, raw_line in enumerate(lines, 1):
@@ -917,13 +1063,6 @@ def find_java_symbols(
                     if len(candidates.get(cname, ())) > 1:
                         call["candidates"] = sorted(candidates[cname])
                     calls.append(call)
-
-    masks: dict[str, list[str]] = {}
-
-    def _masked(rel: str) -> list[str]:
-        if rel not in masks:
-            masks[rel] = jvm_source_lines(lines_by_file[rel])[1]
-        return masks[rel]
 
     ends_by_file: dict[str, dict[int, int]] = {}
 
@@ -946,7 +1085,7 @@ def find_java_symbols(
     # Receiver types are useful for a handful of call sites. A substring such as
     # "get" matches hundreds of .get() calls, and resolving each one costs more
     # than the text can usefully show.
-    exact_calls = [call for call in calls if _name_equals(call["name"])]
+    exact_calls = calls if qualified else [call for call in calls if _name_equals(call["name"])]
     types_by_file: dict[str, dict[str, set[str]]] = {}
 
     def _types(rel: str) -> dict[str, set[str]]:
@@ -957,11 +1096,12 @@ def find_java_symbols(
     if 0 < len(exact_calls) <= 40:
         for call in exact_calls:
             rel = call["file"]
-            code = _joined_call(_masked(rel), call["line"])
-            for site in _RECEIVER_CALL.finditer(code):
-                receiver, method = site.groups()
-                if method != call["name"]:
-                    continue
+            if qualified:
+                receivers = [call["receiver"].rsplit(".", 1)[-1]]
+            else:
+                code = _joined_call(_masked(rel), call["line"])
+                receivers = [site[1] for site in _RECEIVER_CALL.finditer(code) if site[2] == call["name"]]
+            for receiver in receivers:
                 possible = _types(rel).get(receiver, ())
                 if len(possible) == 1:
                     call["receiver_type"] = next(iter(possible))
@@ -1172,7 +1312,7 @@ def extract_java_facts(
     facts = LayerFacts()
     def _add_defs(fp: str) -> None:
         lines = cache.read_lines(fp)
-        keys = parse_spring_properties(lines) if fp.endswith(".properties") else parse_spring_yaml(lines)
+        keys = parse_spring_properties(lines) if fp.endswith(".properties") else spring_yaml_key_lines(lines)
         for k in keys:
             facts.config_defs.add(k)
             if k.startswith(_SPRING_BUILTIN_PREFIXES):
@@ -1197,6 +1337,12 @@ def extract_java_facts(
         if "ConfigurationProperties" in src:
             for key in configuration_property_keys(cache.read_lines(fp)):
                 facts.config_used_keys.add(key)
+        if "ConditionalOnProperty" in src:
+            for lineno, key in conditional_property_reads(cache.read_lines(fp)):
+                facts.config_used_keys.add(key)
+                facts.config_reads.setdefault(key, []).append({
+                    "file": rel, "line": lineno, "via": "@ConditionalOnProperty",
+                })
         has_val = "Value(" in src
         has_env = "System.getenv" in src
         if not has_val and not has_env:

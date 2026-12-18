@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 
@@ -100,6 +101,8 @@ class ApiCall:
     dynamic: bool = False
     host: str = ""
     origin_dynamic: bool = False
+    wrapper: str = ""
+    unresolved_arguments: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -119,6 +122,10 @@ class ApiCall:
             out["dynamic"] = True
         if self.enclosing_fn:
             out["fn"] = self.enclosing_fn
+        if self.wrapper:
+            out["wrapper"] = self.wrapper
+        if self.unresolved_arguments:
+            out["unresolved_arguments"] = list(self.unresolved_arguments)
         return out
 
 
@@ -140,7 +147,7 @@ class LayerFacts:
     routes: list[RouteDef] = field(default_factory=list)
     maven: list[dict[str, Any]] = field(default_factory=list)
     webclient: list[dict[str, Any]] = field(default_factory=list)
-    unresolved_routes: list[Location] = field(default_factory=list)
+    unresolved_routes: list[dict[str, Any]] = field(default_factory=list)
     proxy_prefixes: set[str] = field(default_factory=set)
     api_calls: list[ApiCall] = field(default_factory=list)
     dom_defs: dict[str, list[Location]] = field(default_factory=dict)
@@ -238,6 +245,16 @@ class DocsConfig:
 
 
 @dataclass(frozen=True)
+class HttpWrapper:
+    """Positional HTTP arguments on a project's imported JavaScript function."""
+
+    module: str
+    symbol: str
+    method_arg: int
+    path_arg: int
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
     """Resolved codemap configuration."""
 
@@ -250,6 +267,9 @@ class ProjectConfig:
     docs: DocsConfig = field(default_factory=DocsConfig)
     baseline: dict[str, set[str]] = field(default_factory=dict)
     external_api: dict[str, str] = field(default_factory=dict)
+    output_limit: int = 40
+    http_wrappers: tuple[HttpWrapper, ...] = ()
+    source: Path | None = None
 
 
 @dataclass

@@ -80,7 +80,10 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
                 tag = ""
             fn = f" (in {f['fn']})" if f.get("fn") else ""
             method = f"{f['method']} " if f.get("method") else ""
-            lines.append(f"  {method}{f['raw']} -> {f['file']}:{f['line']}{fn}{tag}")
+            if missing := f.get("unresolved_arguments"):
+                tag = "  (unresolved " + ", ".join(missing) + ")"
+            destination = f["raw"] or f"{f['wrapper']}()"
+            lines.append(f"  {method}{destination} -> {f['file']}:{f['line']}{fn}{tag}")
 
     if res.get("includes"):
         lines.append("[template_includes]")
@@ -193,8 +196,8 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
                 for item in symbols[key]:
                     label = fmt_key(item["name"])
                     if language == "java" and key == "calls":
-                        if item.get("receiver_type"):
-                            label = f"{item['receiver_type']}.{label}"
+                        if receiver := item.get("receiver_type") or item.get("receiver"):
+                            label = f"{receiver}.{label}"
                         if item.get("owner"):
                             label = f"{item['owner']} -> {label}"
                         by_call_file[item["file"]][label].append(str(item["line"]))
@@ -354,21 +357,29 @@ def format_check(res: dict[str, Any], info_limit: int = 40) -> str:
 
     if coverage := res.get("coverage"):
         if any(coverage.values()):
+            count = coverage.get("unresolved_wrapper_calls", 0)
+            wrapper_info = f", {count} wrapper calls with unresolved arguments" if count else ""
             lines.append(
                 f"API coverage: {coverage['route_paths']} route paths, "
                 f"{coverage['matched_paths']}/{coverage['checked_requests']} requests matched by path, "
-                f"{coverage['unresolved_origins']} unresolved origins"
+                f"{coverage['unresolved_origins']} unresolved origins{wrapper_info}"
             )
         else:
             lines.append("API coverage: no routes or requests detected")
     if res.get("unresolved_routes"):
         lines.append("info unresolved_routes:")
         for route in res["unresolved_routes"]:
-            lines.append(f"  {route['fn']} -> {route['file']}:{route['line']}")
+            expressions = ", ".join(route["expressions"])
+            lines.append(f"  {route['fn']} -> {route['file']}:{route['line']} ({expressions})")
     if res.get("unresolved_api_origins"):
         lines.append("info unresolved_api_origins:")
         for f in res["unresolved_api_origins"]:
             lines.append(f"  {f['norm']} -> {f['file']}:{f['line']}")
+    if res.get("unresolved_api_wrappers"):
+        lines.append("info unresolved_api_wrappers:")
+        for f in res["unresolved_api_wrappers"]:
+            missing = ", ".join(f["unresolved_arguments"])
+            lines.append(f"  {f['wrapper']}() unresolved {missing} -> {f['file']}:{f['line']}")
     if res.get("proxied_fetches"):
         lines.append("info proxied_fetches:")
         for f in res["proxied_fetches"]:

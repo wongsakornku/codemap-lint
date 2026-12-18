@@ -19,7 +19,7 @@ class PlanUpdateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             url = json.dumps({"dir_info": {}, "url": Path(tmp).as_uri()})
             plan = plan_update(
-                Path("/Users/me/Library/Application Support/pipx/venvs/codemap-lint"),
+                Path("/home/example/Library/Application Support/pipx/venvs/sample-package"),
                 url,
                 "/opt/homebrew/bin/pipx",
             )
@@ -30,27 +30,27 @@ class PlanUpdateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "absent"
             url = json.dumps({"dir_info": {}, "url": missing.as_uri()})
-            plan = plan_update(Path("/opt/pipx/venvs/codemap-lint"), url, "pipx")
+            plan = plan_update(Path("/opt/pipx/venvs/sample-package"), url, "pipx")
         self.assertEqual(plan.code, 2)
         self.assertEqual(plan.argv, ())
         self.assertIn("missing", plan.message)
 
     def test_pypi_url_upgrades_the_pipx_package(self) -> None:
-        url = json.dumps({"url": "https://files.pythonhosted.org/packages/ab/codemap_lint-0.1.0.whl"})
-        plan = plan_update(Path("/opt/pipx/venvs/codemap-lint"), url, "pipx")
-        self.assertEqual(plan.argv, ("pipx", "upgrade", "codemap-lint"))
+        url = json.dumps({"url": "https://files.pythonhosted.org/packages/ab/sample_package-0.1.0.whl"})
+        plan = plan_update(Path("/opt/pipx/venvs/sample-package"), url, "pipx")
+        self.assertEqual(plan.argv, ("pipx", "upgrade", "sample-package"))
 
     def test_index_install_without_direct_url_in_custom_pipx_home(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            prefix = Path(tmp) / "codemap-lint"
+            prefix = Path(tmp) / "sample-package"
             prefix.mkdir()
             (prefix / "pipx_metadata.json").write_text("{}", encoding="utf-8")
             plan = plan_update(prefix, None, "pipx")
-        self.assertEqual(plan.argv, ("pipx", "upgrade", "codemap-lint"))
+        self.assertEqual(plan.argv, ("pipx", "upgrade", "sample-package"))
 
     def test_editable_install_does_not_reinstall(self) -> None:
-        url = json.dumps({"dir_info": {"editable": True}, "url": "file:///Users/me/Projects/codemap-lint"})
-        plan = plan_update(Path("/opt/pipx/venvs/codemap-lint"), url, "pipx")
+        url = json.dumps({"dir_info": {"editable": True}, "url": "file:///home/example/Projects/sample-package"})
+        plan = plan_update(Path("/opt/pipx/venvs/sample-package"), url, "pipx")
         self.assertEqual(plan.code, 0)
         self.assertEqual(plan.argv, ())
         self.assertIn("editable", plan.message)
@@ -62,8 +62,8 @@ class PlanUpdateTests(unittest.TestCase):
         self.assertFalse(in_pipx_venv(Path("/usr/local")))
 
     def test_file_url_decodes_the_path(self) -> None:
-        raw = json.dumps({"url": "file:///Users/me/My%20Projects/codemap-lint"})
-        self.assertEqual(local_install_path(raw), Path("/Users/me/My Projects/codemap-lint"))
+        raw = json.dumps({"url": "file:///home/example/My%20Projects/sample-package"})
+        self.assertEqual(local_install_path(raw), Path("/home/example/My Projects/sample-package"))
 
 
 class UpdateCliTests(unittest.TestCase):

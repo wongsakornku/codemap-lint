@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from code_map.core.cache import FileCache
-from code_map.core.models import ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig
+from code_map.core.models import ApiCall, HttpWrapper, LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
 from code_map.frameworks.common import join_url_prefix, normalize_api_path
 from code_map.parsers.js_source import (
@@ -473,6 +473,7 @@ def _axios_base(js: JSSource, fields: dict[str, tuple[int, int]], literals: Lite
 
 
 AxiosClients = dict[str, str | None]
+ImportedHttpWrappers = dict[str, dict[str, HttpWrapper]]
 
 
 def _axios_clients(js: JSSource) -> tuple[AxiosClients, AxiosClients, LiteralPositions]:
@@ -552,6 +553,56 @@ def imported_axios_clients(files: list[str], root: Path, cache: FileCache) -> di
                 target = resolve_module(rel, binding.module, sources)
                 if binding.member in exports.get(target, {}):
                     imports.setdefault(rel, {})[binding.local] = exports[target][binding.member]
+    return imports
+
+
+def _shadowed_wrapper_names(js: JSSource, names: set[str]) -> set[str]:
+    # shortcut: skip aliases with detectable rebinding until JS scope tracking is available.
+    rebound = set()
+    for i, token in enumerate(js.tokens):
+        if token.text in ("const", "let", "var", "function", "class"):
+            start = i + 1
+            end = js.closes.get(start, start)
+            rebound.update(names.intersection(js.words(start, end + 1)))
+        if token.text in names and js.text(i + 1) == "=>":
+            rebound.add(token.text)
+        if token.text != "(" or i not in js.closes or js.text(js.closes[i] + 1) not in ("=>", "{", ":"):
+            continue
+        if js.text(i - 1) in ("if", "while", "for", "switch", "with"):
+            continue
+        for start, _ in js.parts(i):
+            if js.words(start, start + 3) == (".", ".", "."):
+                start += 3
+            end = js.closes.get(start, start) if js.text(start) in ("{", "[") else start
+            if js.text(start + 1) not in ("(", "."):
+                rebound.update(names.intersection(js.words(start, end + 1)))
+    return rebound
+
+
+def imported_http_wrappers(
+    files: list[str], root: Path, cache: FileCache, rules: tuple[HttpWrapper, ...],
+) -> ImportedHttpWrappers:
+    """Resolve direct ES module imports against configured JS/TS exports."""
+    if not rules:
+        return {}
+    sources = {rel_path(fp, root): fp for fp in files}
+    configured = {(rule.module, rule.symbol): rule for rule in rules}
+    imports = {}
+    for rel, fp in sources.items():
+        source = cache.read_text(fp)
+        if "import" not in source or "./" not in source:
+            continue
+        js = cache.read_js(fp)
+        bindings = {
+            binding.local: rule
+            for binding in js.bindings(esm_only=True)
+            if (rule := configured.get((resolve_module(rel, binding.module, sources), binding.member)))
+        }
+        if bindings:
+            for name in _shadowed_wrapper_names(js, set(bindings)):
+                del bindings[name]
+            if bindings:
+                imports[rel] = bindings
     return imports
 
 
@@ -694,6 +745,60 @@ def _api_host(url: str) -> str:
         return ""
 
 
+def _configured_http_calls(
+    js: JSSource, wrappers: dict[str, HttpWrapper], rel: str, fp: str, cache: FileCache,
+    literals: LiteralPositions, *, include_enclosing_fn: bool,
+) -> list[ApiCall]:
+    calls = []
+    for i, token in enumerate(js.tokens):
+        rule = wrappers.get(token.text)
+        if rule is None or js.text(i - 1) in (".", "new", "function"):
+            continue
+        # Optional invocation of the imported function uses the same arguments.
+        start = i + 3 if js.words(i + 1, i + 3) == ("?", ".") else i + 1
+        opening = js.call_opening(start)
+        if opening < 0 or js.text(js.closes[opening] + 1) == "{":
+            continue
+        args = js.parts(opening)
+        spread = next(
+            (index for index, (start, _) in enumerate(args) if js.words(start, start + 3) == (".", ".", ".")),
+            len(args),
+        )
+        values = {}
+        for kind, index in (("method", rule.method_arg), ("path", rule.path_arg)):
+            spans = args[index:index + 1] if index < spread else args[spread:]
+            for start, end in spans:
+                for arg in js.tokens[start:end]:
+                    if arg.literal(template=True) is not None:
+                        literals.setdefault(arg.line, set()).add(arg.column)
+            if index < spread and (value := js.literal(args[index])):
+                values[kind] = value.literal()
+        verb = values.get("method") or ""
+        method = verb.upper() if re.fullmatch(r"[A-Za-z]+", verb) else None
+        raw = values.get("path") or ""
+        norm = host = ""
+        if "\\" not in raw and not any(char.isspace() for char in raw):
+            if raw.startswith("/") and not raw.startswith("//"):
+                norm = normalize_api_path(raw)
+            elif raw.startswith(("http://", "https://", "//")) and (host := _api_host(raw)):
+                norm = normalize_api_path(urlsplit(raw).path)
+        unresolved = tuple(kind for kind, value in (("method", method), ("path", norm)) if not value)
+        calls.append(ApiCall(
+            raw=raw if norm else "",
+            norm=norm,
+            method=method,
+            file=rel,
+            line=token.line,
+            via="call",
+            enclosing_fn=js_fn_at(fp, token.line, cache) if include_enclosing_fn else "",
+            is_relative=not host,
+            host=host,
+            wrapper=token.text,
+            unresolved_arguments=unresolved,
+        ))
+    return calls
+
+
 def _module_literals(js: JSSource) -> LiteralPositions:
     out: LiteralPositions = {}
     for i, token in enumerate(js.tokens):
@@ -727,6 +832,7 @@ def extract_api_calls_from_lines(
     include_enclosing_fn: bool = True,
     route_literals: LiteralPositions | None = None,
     imported: AxiosClients | None = None,
+    http_wrappers: dict[str, HttpWrapper] | None = None,
 ) -> list[ApiCall]:
     """Extract fetch, Axios, and other API URL references from JavaScript or HTML."""
     call_pat, str_pat = _compile_api_pats(api_prefixes)
@@ -740,9 +846,9 @@ def extract_api_calls_from_lines(
         has_axios = bool(imported) or "axios" in src
         has_wrappers = "class " in src and "fetch" in src and "${this." in src
         has_modules = has_prefix and "./" in src and any(word in src for word in ("import", "export", "require"))
-        if not has_prefix and not has_axios and not has_wrappers:
+        if not (has_prefix or has_axios or has_wrappers or http_wrappers):
             return out
-        if has_axios or has_modules or has_wrappers:
+        if has_axios or has_modules or has_wrappers or http_wrappers:
             js = JSSource(src) if is_vue else cache.read_js(fp)
             if has_modules:
                 module_literals = _module_literals(js)
@@ -771,8 +877,12 @@ def extract_api_calls_from_lines(
                     host=_api_host(raw),
                     origin_dynamic=raw.startswith("${"),
                 ))
+            if http_wrappers:
+                out.extend(_configured_http_calls(
+                    js, http_wrappers, rel, fp, cache, client_literals, include_enclosing_fn=include_enclosing_fn,
+                ))
         if not has_prefix:
-            return out
+            return sorted(out, key=lambda call: call.line) if http_wrappers else out
     in_block = False
     for lineno, raw_line in enumerate(lines, 1):
         line, in_block = strip_js_comments(raw_line, in_block)
@@ -846,7 +956,7 @@ def extract_api_calls_from_lines(
                     origin_dynamic=origin_dynamic,
                 )
             )
-    return sorted(out, key=lambda call: call.line) if client_literals else out
+    return sorted(out, key=lambda call: call.line) if client_literals or http_wrappers else out
 
 
 def find_js_symbols(
@@ -985,6 +1095,7 @@ def extract_js_facts(
     route_literals: dict[str, LiteralPositions] | None = None,
     hono_files: set[str] | None = None,
     axios_imports: dict[str, AxiosClients] | None = None,
+    http_imports: ImportedHttpWrappers | None = None,
 ) -> LayerFacts:
     """Extract JS API calls, DOM wiring, window global usage, and env reads."""
     facts = LayerFacts()
@@ -1012,7 +1123,8 @@ def extract_js_facts(
             ).items():
                 facts.env_reads.setdefault(key, []).extend(locs)
         imported = axios_imports.get(rel) if axios_imports else None
-        if need_find_or_check and (imported or has_js_api_signal(src, config.api_prefixes)):
+        wrappers = http_imports.get(rel) if http_imports else None
+        if need_find_or_check and (imported or wrappers or has_js_api_signal(src, config.api_prefixes)):
             facts.api_calls.extend(
                 extract_api_calls_from_lines(
                     lines,
@@ -1022,6 +1134,7 @@ def extract_js_facts(
                     config.api_prefixes,
                     is_js_file=True,
                     imported=imported,
+                    http_wrappers=wrappers,
                     include_enclosing_fn=include_enclosing_fn,
                     route_literals=route_literals.get(rel) if route_literals else None,
                 )

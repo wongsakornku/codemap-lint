@@ -138,7 +138,7 @@ class JSSource:
                 return module.literal()
         return None
 
-    def bindings(self) -> Iterator[ModuleBinding]:
+    def bindings(self, *, esm_only: bool = False) -> Iterator[ModuleBinding]:
         for index, token in enumerate(self.tokens):
             if token.text == "import" and self.text(index + 1) not in (".", "(", "type"):
                 start = index + 1
@@ -153,7 +153,7 @@ class JSSource:
                     end += 3
                 if self.text(end) == "from" and (module := self.literal((end + 1, end + 2))):
                     yield from self._bindings(start, end, module.literal() or "", "as")
-            elif token.text in ("const", "let", "var"):
+            elif not esm_only and token.text in ("const", "let", "var"):
                 start = index + 1
                 end = self.closes.get(start, start) + 1
                 assign = end
@@ -190,7 +190,7 @@ class JSSource:
             yield ModuleBinding(self.text(start + 2), module, "*")
 
 
-_EXTENSIONS = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+_EXTENSIONS = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".jsx")
 
 
 def resolve_module(rel: str, specifier: str, sources: Collection[str]) -> str:

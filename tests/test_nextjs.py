@@ -6,6 +6,35 @@ from tests.helpers import FakeRepoTestCase
 
 
 class NextJSIntegrationTests(FakeRepoTestCase):
+    def test_route_exports_ignore_comments_and_handle_multiline_aliases(self) -> None:
+        self.write("app/api/orders/route.ts", """
+            /*
+            export function DELETE() {}
+            */
+            function list() {}
+            export {
+                list as GET,
+            };
+        """)
+        self.write("pages/api/orders/[id].ts", """
+            function handler(req, res) {
+                if (req.method === 'POST') return res.status(200).end();
+            }
+            export { handler as default };
+        """)
+        self.write("client.js", """
+            fetch('/api/orders');
+            fetch('/api/orders', {method: 'DELETE'});
+            fetch('/api/orders/42', {method: 'POST'});
+        """)
+        engine = CodeMapEngine(self.root)
+        self.assertEqual([route["method"] for route in engine.find("/api/orders", exact=True)["routes"]], ["GET"])
+        report = engine.check()
+        self.assertEqual(report["unmapped_fetches"], [])
+        self.assertEqual([(call["method"], call["allowed"]) for call in report["method_mismatches"]], [
+            ("DELETE", ["GET"]),
+        ])
+
     def test_app_router_routes_fetches_and_process_env(self) -> None:
         self.write(
             "app/api/orders/route.ts",
@@ -15,8 +44,8 @@ class NextJSIntegrationTests(FakeRepoTestCase):
             const API_VERSION = 1;
 
             export async function GET() {
-              const stripe = process.env.STRIPE_KEY;
-              return NextResponse.json({ version: API_VERSION, ok: Boolean(stripe) });
+              const apiKey = process.env.SAMPLE_API_KEY;
+              return NextResponse.json({ version: API_VERSION, ok: Boolean(apiKey) });
             }
 
             export const POST = async (req: Request) => {
@@ -72,12 +101,12 @@ class NextJSIntegrationTests(FakeRepoTestCase):
         self.write(
             "src/components/__tests__/OrdersPanel.test.tsx",
             """
-            test('reads STRIPE_KEY flow', () => {
-              expect('STRIPE_KEY').toBeTruthy();
+            test('reads SAMPLE_API_KEY flow', () => {
+              expect('SAMPLE_API_KEY').toBeTruthy();
             });
             """,
         )
-        self.write(".env.example", "STRIPE_KEY=\nPUBLIC_URL=\nDB_URL=\nSTALE_NEXT_VAR=1\n")
+        self.write(".env.example", "SAMPLE_API_KEY=\nPUBLIC_URL=\nDB_URL=\nSTALE_NEXT_VAR=1\n")
 
         engine = CodeMapEngine(self.root)
 
@@ -109,9 +138,9 @@ class NextJSIntegrationTests(FakeRepoTestCase):
         self.assertEqual(chk["undeclared_env_reads"], ["UNDECLARED_SECRET"])
 
         # --find traces across TS route + .env.example + TS tests
-        fnd = engine.find("STRIPE_KEY", exact=True)
-        self.assertTrue(fnd["env"]["STRIPE_KEY"]["reads"])
-        self.assertTrue(fnd["env"]["STRIPE_KEY"]["example"])
+        fnd = engine.find("SAMPLE_API_KEY", exact=True)
+        self.assertTrue(fnd["env"]["SAMPLE_API_KEY"]["reads"])
+        self.assertTrue(fnd["env"]["SAMPLE_API_KEY"]["example"])
         self.assertEqual([t["file"] for t in fnd["tests"]], ["src/components/__tests__/OrdersPanel.test.tsx"])
 
     def test_concat_fetch_window_fetch_comments_multiline_arrow_and_env(self) -> None:

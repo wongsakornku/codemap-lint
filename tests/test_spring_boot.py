@@ -6,6 +6,75 @@ from tests.helpers import FakeRepoTestCase
 
 
 class SpringBootIntegrationTests(FakeRepoTestCase):
+    def test_kotlin_imported_mapping_constants_and_unresolved_expressions(self) -> None:
+        self.write("src/main/kotlin/Paths.kt", """
+            package fixtures
+            object Paths {
+                const val PREFIX: String = "/api/v1/catalog"
+                const val LIST = "/items"
+                const val COMPUTED = "/com"
+                    + "puted"
+            }
+        """)
+        self.write("src/main/kotlin/ItemController.kt", """
+            import fixtures.Paths.PREFIX as BASE
+            import fixtures.Paths as Routes
+            @RequestMapping(BASE)
+            class ItemController {
+                @PostMapping(Routes.LIST)
+                fun list() {}
+                @GetMapping(Routes.COMPUTED)
+                fun unknown() {}
+            }
+        """)
+        engine = CodeMapEngine(self.root)
+        route, = engine.find("/api/v1/catalog/items", exact=True)["routes"]
+        self.assertEqual((route["method"], route["handler"]), ("POST", "ItemController.list"))
+        unresolved, = engine.check()["unresolved_routes"]
+        self.assertEqual(unresolved["expressions"], ["Routes.COMPUTED"])
+        items = {item["name"]: item for item in engine.outline("src/main/kotlin/ItemController.kt")["items"]}
+        self.assertEqual(items["ItemController.list"]["route"], "POST /api/v1/catalog/items")
+        self.assertEqual(items["ItemController.unknown"]["route"], "GET (unresolved)")
+
+    def test_yaml_key_locations_and_conditional_property_reads(self) -> None:
+        self.write("src/main/resources/application.yml", """
+            search:
+              retention-days: 10
+            cache:
+              "retention-days": 30
+            app:
+              features-toggle:
+                cache-enabled: true
+                index-enabled: true
+                commented-enabled: false
+            ---
+            cache:
+              'retention-days': 60
+        """)
+        self.write("src/main/kotlin/Features.kt", '''
+            // @ConditionalOnProperty(name = ["app.features-toggle.commented-enabled"])
+            @ConditionalOnProperty(
+                name = ["cache-enabled", "index-enabled"],
+                prefix = "app.features-toggle."
+            )
+            class Features
+        ''')
+        engine = CodeMapEngine(self.root)
+        result = engine.find("retention-days")
+        self.assertEqual(
+            {key: [loc["line"] for loc in locs] for key, locs in result["settings_decl"].items()},
+            {"search.retention-days": [2], "cache.retention-days": [4, 12]},
+        )
+        result = engine.find("app.features-toggle")
+        self.assertEqual(
+            set(result["settings_uses"]),
+            {"app.features-toggle.cache-enabled", "app.features-toggle.index-enabled"},
+        )
+        self.assertEqual(
+            engine.check()["unused_settings"],
+            ["app.features-toggle.commented-enabled", "cache.retention-days", "search.retention-days"],
+        )
+
     def test_config_reads_skip_commented_and_quoted_annotations(self) -> None:
         self.write("src/main/resources/application.properties", "live.key=yes\n")
         self.write("src/main/kotlin/Reader.kt", r'''
@@ -40,16 +109,16 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
         ''')
         self.write("service/src/main/java/ZApplication.java", '''
             @PropertySource(
-                value = {"classpath:/appInfo.properties", "classpath:nested/extra.properties"},
+                value = {"classpath:/build-metadata.properties", "classpath:nested/extra.properties"},
                 ignoreResourceNotFound = true
             )
             // @PropertySource("classpath:unreferenced.properties")
             class ZApplication {}
         ''')
-        self.write("service/src/main/resources/appInfo.properties", "info.build.version=1\n")
+        self.write("service/src/main/resources/build-metadata.properties", "info.build.version=1\n")
         self.write("service/src/main/resources/nested/extra.properties", "another.setting=1\n")
         self.write("service/src/main/resources/unreferenced.properties", "unreferenced.key=1\n")
-        self.write("src/main/resources/appInfo.properties", "info.build.typo=1\n")
+        self.write("src/main/resources/build-metadata.properties", "info.build.typo=1\n")
         result = CodeMapEngine(self.root).check()
         self.assertEqual(result["unknown_setting_reads"], ["info.build.typo", "unreferenced.key"])
         self.assertEqual(result["unused_settings"], [])
@@ -237,7 +306,7 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
         self.assertEqual([(r["method"], r["line"]) for r in routes], [("GET", 3), ("PUT", 7)])
         self.assertFalse(engine.find("/api", exact=True)["routes"])
         self.assertEqual(engine.check()["unresolved_routes"], [
-            {"file": "Controller.java", "line": 14, "fn": "Other.unknown"},
+            {"file": "Controller.java", "line": 14, "fn": "Other.unknown", "expressions": ["PATH"]},
         ])
         items = engine.outline("Controller.java")["items"]
         badges = {item["name"]: item.get("route") for item in items}
@@ -763,10 +832,10 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
 
             @ConfigurationProperties(prefix = "application")
             public class ApplicationConfig {
-                private AccountBalance accountBalance;
+                private WorkerPool workerPool;
                 private String secret;
 
-                public static class AccountBalance {
+                public static class WorkerPool {
                     private int requestTimeOutInMs;
                 }
             }
@@ -794,11 +863,11 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
             import org.springframework.beans.factory.annotation.Value;
 
             public class Reader {
-                @Value("${application.account-balance.request-timeout-in-ms}")
+                @Value("${application.worker-pool.request-timeout-in-ms}")
                 private int wrongSpelling;
 
-                @Value("${encryptPassword.aig}")
-                private String encryptPassword;
+                @Value("${sampleSettings.label}")
+                private String sampleSettings;
             }
             """,
         )
@@ -806,21 +875,21 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
             "src/main/resources/application.yml",
             """
             application:
-              account-balance:
+              worker-pool:
                 request-time-out-in-ms: 3000
               secret: kept
               unused-leaf: 1
             rabbitmq:
               username: app
               password: hidden
-            encryptPassword:
-              aig: #placeholder#
+            sampleSettings:
+              label: #placeholder#
             """,
         )
         chk = CodeMapEngine(self.root).check()
         self.assertEqual(
             chk["unknown_setting_reads"],
-            ["application.account-balance.request-timeout-in-ms"],
+            ["application.worker-pool.request-timeout-in-ms"],
         )
         self.assertEqual(chk["unused_settings"], ["application.unused-leaf"])
-        self.assertNotIn("encryptPassword.aig", chk["unknown_setting_reads"])
+        self.assertNotIn("sampleSettings.label", chk["unknown_setting_reads"])

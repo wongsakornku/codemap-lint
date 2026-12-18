@@ -229,7 +229,7 @@ class NodeWebIntegrationTests(FakeRepoTestCase):
             """
             import { Hono as Web } from 'hono';
             const hooks = new Web().basePath('/v2');
-            hooks.on(['GET', 'POST'], '/line', (c) => c.env.LINE_SECRET);
+            hooks.on(['GET', 'POST'], '/events', (c) => c.env.HOOK_SECRET);
             hooks.get('/ready', (c) => c.env.UNDECLARED_WORKER_SECRET);
             export default hooks;
             """,
@@ -245,18 +245,18 @@ class NodeWebIntegrationTests(FakeRepoTestCase):
             const unrelated = c.env.IGNORE_THIS;
             """,
         )
-        self.write(".env.example", "LINE_SECRET=\nBOT_TOKEN=\nWEBHOOK_SECRET=\nCHANNEL_SECRET=\n")
-        self.write("client.js", "fetch('/api/webhooks/v2/line', { method: 'POST' });\n")
+        self.write(".env.example", "HOOK_SECRET=\nBOT_TOKEN=\nWEBHOOK_SECRET=\nCHANNEL_SECRET=\n")
+        self.write("client.js", "fetch('/api/webhooks/v2/events', { method: 'POST' });\n")
         engine = CodeMapEngine(self.root)
         check = engine.check()
         self.assertEqual(check["unmapped_fetches"], [])
         self.assertEqual(check["method_mismatches"], [])
         self.assertEqual(check["undeclared_env_reads"], ["UNDECLARED_WORKER_SECRET"])
         self.assertEqual(check["unused_env_example"], [])
-        self.assertEqual([r["method"] for r in engine.find("/api/webhooks/v2/line", exact=True)["routes"]], ["GET", "POST"])
+        self.assertEqual([r["method"] for r in engine.find("/api/webhooks/v2/events", exact=True)["routes"]], ["GET", "POST"])
         self.assertTrue(engine.find("/api/api/repeated", exact=True)["routes"])
-        line_secret = engine.find("LINE_SECRET", exact=True)["env"]["LINE_SECRET"]
-        self.assertEqual([loc["file"] for loc in line_secret["reads"]], ["hooks.mts"])
+        hook_secret = engine.find("HOOK_SECRET", exact=True)["env"]["HOOK_SECRET"]
+        self.assertEqual([loc["file"] for loc in hook_secret["reads"]], ["hooks.mts"])
         self.assertFalse(engine.find("IGNORE_THIS", exact=True).get("env"))
 
     def test_mount_cycle_terminates_without_unprefixed_aliases(self) -> None:

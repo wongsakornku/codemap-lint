@@ -114,7 +114,9 @@ Traces a symbol, API route, DOM ID, config key, env var, or free-text string acr
 
 For Java and Kotlin, `--find` shows enclosing methods, inferred receiver types, and Reactor operators in source order. `--outline` includes operator line ranges, Kotlin data classes, and suspend functions. Search Maven artifact IDs to see direct dependencies and plugin source roots from each `pom.xml`.
 
-WebFlux routes show handler references, Accept predicates, and registration order within each file. WebClient calls appear under `webclient` with URI templates and any resolved base URL, arguments, and query keys. `--check` reports unresolved Spring mapping expressions under `unresolved_routes`.
+Use `--kind caller` with the receiver and method name joined by a dot to find matching Java and Kotlin call sites, including calls in tests.
+
+WebFlux routes show handler references, Accept predicates, and registration order within each file. WebClient calls appear under `webclient` with URI templates and any resolved base URL, arguments, and query keys. Spring route search and wiring checks resolve explicitly imported literal Kotlin constants. `--check` reports unresolved routes with their mapping expressions under `unresolved_routes`.
 
 ```bash
 codemap --find /api/orders

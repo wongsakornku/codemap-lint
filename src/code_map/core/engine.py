@@ -25,8 +25,23 @@ from code_map.frameworks.vite import ViteAdapter
 from code_map.parsers.env_shell import extract_env_shell_facts
 from code_map.parsers.go_lang import extract_go_facts, find_go_symbols, outline_go
 from code_map.parsers.html_templates import extract_html_facts, outline_html
-from code_map.parsers.java_spring import extract_java_facts, find_java_symbols, maven_entries, outline_java
-from code_map.parsers.javascript import extract_js_facts, find_js_symbols, imported_axios_clients, outline_js
+from code_map.parsers.java_spring import (
+    extract_java_facts,
+    find_java_symbols,
+    index_kotlin_string_constants,
+    jvm_dotted_call_pattern,
+    kotlin_mapping_imports,
+    maven_entries,
+    outline_java,
+    spring_yaml_key_lines,
+)
+from code_map.parsers.javascript import (
+    extract_js_facts,
+    find_js_symbols,
+    imported_axios_clients,
+    imported_http_wrappers,
+    outline_js,
+)
 from code_map.parsers.js_source import LiteralPositions
 from code_map.parsers.python_ast import (
     exact_text_pattern,
@@ -52,6 +67,7 @@ ERROR_KEYS: tuple[str, ...] = (
 INFO_KEYS: tuple[str, ...] = (
     "unresolved_routes",
     "unresolved_api_origins",
+    "unresolved_api_wrappers",
     "proxied_fetches",
     "external_api_requests",
     "unused_settings",
@@ -63,8 +79,8 @@ INFO_KEYS: tuple[str, ...] = (
     "nested_git_repos",
 )
 
-_DOTTED_PAT = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.([A-Za-z_]\w{2,})")
-_FILE_EXTS = frozenset({"py", "js", "mjs", "ts", "tsx", "html", "htm", "css", "md", "json", "sh", "txt", "toml", "db", "env", "go", "gohtml", "tmpl", "templ", "vue"})
+_DOTTED_PAT = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.([A-Za-z_]\w*)")
+_FILE_EXTS = frozenset({"py", "js", "mjs", "ts", "tsx", "html", "htm", "css", "md", "json", "sh", "sql", "txt", "toml", "db", "env", "go", "gohtml", "tmpl", "templ", "vue"})
 _IDENT_QUERY_PAT = re.compile(r"[A-Za-z0-9_./:#$-]+")
 
 
@@ -156,6 +172,9 @@ class CodeMapEngine:
             axios_imports = imported_axios_clients(
                 discovered.ts_files + discovered.js_non_vendor_files, self.root, self.cache,
             )
+            http_imports = imported_http_wrappers(
+                discovered.ts_files + discovered.js_non_vendor_files, self.root, self.cache, self.config.http_wrappers,
+            )
             if discovered.py_files:
                 facts.merge(extract_python_facts(discovered.py_files, self.root, self.cache, self.config))
             if discovered.js_files or (mode == "check" and html_and_jsp):
@@ -172,6 +191,7 @@ class CodeMapEngine:
                         route_literals=route_literals,
                         hono_files=hono_files,
                         axios_imports=axios_imports,
+                        http_imports=http_imports,
                     )
                 )
             if discovered.ts_files:
@@ -185,6 +205,7 @@ class CodeMapEngine:
                         route_literals=route_literals,
                         hono_files=hono_files,
                         axios_imports=axios_imports,
+                        http_imports=http_imports,
                     )
                 )
             if discovered.go_files:
@@ -223,6 +244,7 @@ class CodeMapEngine:
 
     def outline(self, filepath: str) -> dict[str, Any]:
         """Return compact structural outline (symbols + line ranges) for a file."""
+        self.cache.clear()
         p = Path(filepath)
         abs_path = p if p.is_absolute() else self.root / filepath
         if not abs_path.is_file():
@@ -240,7 +262,14 @@ class CodeMapEngine:
             rpath = nextjs_route_path(rel, self.config.api_prefixes) or ""
             items = outline_ts_react(lines, route_path=rpath)
         elif rel.endswith((".java", ".kt")):
-            items = outline_java(lines)
+            imports = None
+            if (
+                rel.endswith(".kt") and any("Mapping" in line for line in lines)
+                and any(line.lstrip().startswith("import ") for line in lines)
+            ):
+                constants = index_kotlin_string_constants(self._discover().java_files, self.cache)
+                imports = kotlin_mapping_imports(lines, constants)
+            items = outline_java(lines, mapping_imports=imports)
         elif rel.endswith(".go"):
             items = outline_go(lines)
         else:
@@ -323,7 +352,7 @@ class CodeMapEngine:
     def find(
         self,
         query: str,
-        limit: int = 40,
+        limit: int | None = None,
         exact: bool = False,
         case_sensitive: bool = False,
     ) -> dict[str, Any]:
@@ -333,12 +362,14 @@ class CodeMapEngine:
     def find_many(
         self,
         queries: list[str],
-        limit: int = 40,
+        limit: int | None = None,
         exact: bool = False,
         case_sensitive: bool = False,
     ) -> list[dict[str, Any]]:
         """Trace multiple queries sharing discovery, file cache, and extracted facts."""
         self.cache.clear()
+        if limit is None:
+            limit = self.config.output_limit
         has_valid = any(len(q.strip()) >= MIN_QUERY_LEN for q in queries)
         discovered: DiscoveredFiles | None = None
         facts: LayerFacts | None = None
@@ -383,6 +414,7 @@ class CodeMapEngine:
     ) -> dict[str, Any]:
         q = query.lower()
         needle = query if case_sensitive else q
+        dotted = _DOTTED_PAT.fullmatch(query)
         text_pat = exact_text_pattern(query, case_sensitive=case_sensitive) if exact else None
         if discovered is None:
             discovered = self._discover()
@@ -414,22 +446,26 @@ class CodeMapEngine:
             for fp in discovered.web_files
             if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
         ]
-        java_files = [
-            fp
-            for fp in discovered.java_files
-            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
-        ]
+        jvm_call = jvm_dotted_call_pattern(query, case_sensitive=case_sensitive) if dotted else None
 
+        def _jvm_candidate(source: str, searchable: str) -> bool:
+            return needle in searchable or bool(jvm_call and jvm_call.search(source))
+
+        java_files = []
+        for fp in discovered.java_files:
+            source = self.cache.read_text(fp)
+            if _jvm_candidate(source, source if case_sensitive else source.lower()):
+                java_files.append(fp)
         for fp in discovered.java_test_files:
             source = self.cache.read_text(fp)
             searchable = source if case_sensitive else source.lower()
-            if needle not in searchable:
+            if not _jvm_candidate(source, searchable):
                 continue
             # A short query such as "get" matches dozens of *Test stems. Index symbols
             # only when the file name itself is the query; the [tests] section still lists hits.
             stem = Path(fp).stem
             stem_hit = stem == query if case_sensitive else stem.lower() == q
-            if stem_hit or "StepVerifier" in source or f"`{needle}`" in searchable:
+            if dotted or stem_hit or "StepVerifier" in source or f"`{needle}`" in searchable:
                 java_files.append(fp)
 
         go_files = [
@@ -448,6 +484,15 @@ class CodeMapEngine:
         settings_decl: dict[str, list[dict[str, Any]]] = defaultdict(list)
         settings_web: dict[str, list[dict[str, Any]]] = defaultdict(list)
         if matched_keys:
+            spring_properties = []
+            for fp in discovered.spring_config_files:
+                if fp.endswith(".properties"):
+                    spring_properties.append(fp)
+                    continue
+                rel = rel_path(fp, self.root)
+                key_lines = spring_yaml_key_lines(self.cache.read_lines(fp))
+                for key in matched_keys:
+                    settings_decl[key].extend({"file": rel, "line": line} for line in key_lines.get(key, ()))
             read_locs: set[tuple[str, int]] = set()
             for k in matched_keys:
                 if k in facts.config_reads:
@@ -456,18 +501,16 @@ class CodeMapEngine:
                         read_locs.add((u["file"], u["line"]))
                 qpat = re.compile(r"""["']""" + re.escape(k) + r"""["']|^\s*""" + re.escape(k) + r"""\s*:\s*\S""")
                 wpat = re.compile(r"""(?<![\w-])""" + re.escape(k) + r"""(?![\w-])""")
-                leaf_pat = re.compile(r"""^\s*""" + re.escape(k.rsplit(".", 1)[-1]) + r"""\s*:""")
                 prop_pat = re.compile(r"""^\s*""" + re.escape(k) + r"""\s*[=:]""")
                 for fp in py_files:
                     rel = rel_path(fp, self.root)
                     for lineno, line in enumerate(self.cache.read_lines(fp), 1):
                         if (rel, lineno) not in read_locs and qpat.search(line):
                             settings_decl[k].append({"file": rel, "line": lineno})
-                for fp in discovered.spring_config_files:
+                for fp in spring_properties:
                     rel = rel_path(fp, self.root)
-                    pat = prop_pat if fp.endswith(".properties") else leaf_pat
                     for lineno, line in enumerate(self.cache.read_lines(fp), 1):
-                        if pat.search(line):
+                        if prop_pat.search(line):
                             settings_decl[k].append({"file": rel, "line": lineno})
                 for fp in web_files:
                     rel = rel_path(fp, self.root)
@@ -500,9 +543,12 @@ class CodeMapEngine:
         fetches: list[dict[str, Any]] = []
         owned_fetches: list[dict[str, Any]] = []
         for f in facts.api_calls:
-            if _match(f.raw) or _match(f.norm) or _path_match(f.norm):
+            if f.norm and (_match(f.raw) or _match(f.norm) or _path_match(f.norm)):
                 fetches.append(f.to_dict())
-            elif f.via == "call" and (f.enclosing_fn if case_sensitive else f.enclosing_fn.lower()) == needle:
+            elif f.via == "call" and (
+                (f.wrapper and _match(f.wrapper))
+                or (f.enclosing_fn if case_sensitive else f.enclosing_fn.lower()) == needle
+            ):
                 owned_fetches.append(f.to_dict())
         fetches.sort(key=lambda f: (min(_rank(f["raw"]), _rank(f["norm"])), f["file"], f["line"]))
         owned_fetches.sort(key=lambda f: (f["file"], f["line"]))
@@ -621,9 +667,12 @@ class CodeMapEngine:
             query, go_files, self.root, self.cache, limit,
             exact=exact, case_sensitive=case_sensitive, covered_locs=covered_all,
         )
+        test_files = discovered.all_test_files
+        if any("receiver" in call for call in java_res["calls"]):
+            test_files = discovered.py_test_files + discovered.ts_test_files + discovered.go_test_files
         tests_list, tests_total = self._scan_tests(
             needle,
-            discovered.all_test_files,
+            test_files,
             limit=sub_lim,
             text_pat=text_pat,
             case_sensitive=case_sensitive,
@@ -663,7 +712,7 @@ class CodeMapEngine:
             "query": query,
             "py_path_refs": py_path_capped,
             "settings_uses": settings_uses,
-            "settings_decl": dict(settings_decl),
+            "settings_decl": {k: settings_decl[k] for k in matched_keys if settings_decl.get(k)},
             "settings_web": dict(settings_web),
             "routes": routes,
             "maven": maven,
@@ -703,10 +752,12 @@ class CodeMapEngine:
             py_res["strings"] = [x for x in py_res["strings"] if (x["file"], x["line"]) not in other_locs]
 
         # Dotted fallback (`obj.attr` -> `attr`)
-        m = _DOTTED_PAT.fullmatch(query)
-        if m and not _has_structured(res) and m.group(1).lower() not in _FILE_EXTS:
+        if (
+            dotted and len(dotted[1]) >= MIN_QUERY_LEN and not _has_structured(res)
+            and dotted[1].lower() not in _FILE_EXTS
+        ):
             sub = self._find_inner(
-                m.group(1),
+                dotted[1],
                 limit=limit,
                 exact=exact,
                 case_sensitive=case_sensitive,
@@ -716,7 +767,7 @@ class CodeMapEngine:
             )
             sub["query"] = query
             sub["note"] = (
-                f"no symbol named '{query}': showing '{m.group(1)}' "
+                f"no symbol named '{query}': showing '{dotted[1]}' "
                 f"(filter by '{query.rsplit('.', 1)[0]}' yourself)"
             )
             return sub

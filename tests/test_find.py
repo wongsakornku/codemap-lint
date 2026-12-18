@@ -7,6 +7,67 @@ from tests.helpers import FakeRepoTestCase
 
 
 class FindTests(FakeRepoTestCase):
+    def test_find_column_in_sql_migration_and_kotlin_entity(self) -> None:
+        self.write("db/migrations/V001.sql", "ALTER TABLE items ADD archived_on date;\n")
+        self.write("src/main/kotlin/Item.kt", '''
+            data class Item(
+                @Column(name = "archived_on") val archivedOn: String
+            )
+        ''')
+        result = CodeMapEngine(self.root).find("archived_on", exact=True)
+        self.assertEqual([(hit["file"], hit["line"]) for hit in result["other"]], [("db/migrations/V001.sql", 1)])
+        self.assertIn("src/main/kotlin/Item.kt", {hit["file"] for hit in result["text"]})
+
+    def test_jvm_find_qualified_calls_without_widening_to_other_receivers(self) -> None:
+        self.write("src/main/kotlin/ItemService.kt", '''
+            class ItemService(private val itemClient: ItemClient) {
+                fun process() {
+                    otherClient.loadItem()
+                    oldItemClient.loadItem()
+                    itemClient.loadItemLater()
+                    println("itemClient.loadItem()")
+                    // itemClient.loadItem()
+                    itemClient.loadItem(
+                        request
+                    )
+                }
+            }
+        ''')
+        self.write("src/test/kotlin/ItemServiceTest.kt", '''
+            class ItemServiceTest {
+                fun verifyLoad() {
+                    verify {
+                        itemClient
+                            ?.loadItem(request)
+                    }
+                }
+            }
+        ''')
+        self.write("src/main/java/LegacyItemService.java", '''
+            class LegacyItemService {
+                void process() { otherClient.loadItem(); }
+            }
+        ''')
+        engine = CodeMapEngine(self.root)
+        query = "itemClient.loadItem"
+        result = engine.find(query)
+        self.assertNotIn("note", result)
+        self.assertEqual(result["tests"], [])
+        calls = result["java"]["calls"]
+        self.assertEqual(
+            [(call["file"], call["line"], call["receiver"]) for call in calls],
+            [
+                ("src/main/kotlin/ItemService.kt", 8, "itemClient"),
+                ("src/test/kotlin/ItemServiceTest.kt", 5, "itemClient"),
+            ],
+        )
+        self.assertEqual(calls[0]["receiver_type"], "ItemClient")
+        self.assertEqual(engine.find(query.upper(), exact=True)["java"]["calls"], calls)
+        self.assertEqual(engine.find(query.upper(), case_sensitive=True)["java"]["calls"], [])
+        limited = engine.find(query, limit=1)
+        self.assertEqual(limited["java"]["calls"], calls[:1])
+        self.assertEqual(limited["truncated"]["java_calls"], 1)
+
     def test_find_links_service_method_to_requests_inside_it(self) -> None:
         self.write("src/http.ts", """
             import axios from 'axios';

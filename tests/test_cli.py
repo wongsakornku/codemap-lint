@@ -51,6 +51,168 @@ class CLITests(FakeRepoTestCase):
         data = json.loads(broken.stdout)
         self.assertEqual(data["unmapped_fetches"][0]["norm"], "/api/broken")
 
+    def test_project_output_limit_and_explain_config_follow_root_and_cli(self) -> None:
+        self.write("one/.codemap.toml", "[output]\nlimit = 1\n")
+        self.write("one/pyproject.toml", "[tool.codemap.output]\nlimit = 9\n")
+        self.write("two/pyproject.toml", "[tool.codemap.output]\nlimit = 2\n")
+        for name, filename, limit in (("one", ".codemap.toml", 1), ("two", "pyproject.toml", 2)):
+            self.write(f"{name}/notes.md", "tracking\ntracking\ntracking\n")
+            root = str((self.root / name).resolve())
+            explain = self._run_cli("--root", root, "--explain-config", "--json")
+            self.assertEqual(explain.returncode, 0)
+            self.assertEqual(json.loads(explain.stdout), {
+                "root": root, "config": str(Path(root) / filename), "limit": limit,
+            })
+            result = self._run_cli("--root", root, "--find", "tracking", "--json")
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(len(json.loads(result.stdout)["other"]), limit)
+            nested = Path(root) / "nested"
+            nested.mkdir()
+            auto = subprocess.run(
+                [sys.executable, "-m", "code_map", "--explain-config", "--json"],
+                cwd=nested, env={**os.environ, "PYTHONPATH": _SRC_DIR}, capture_output=True, text=True,
+            )
+            self.assertEqual(auto.returncode, 0)
+            self.assertEqual(json.loads(auto.stdout), json.loads(explain.stdout))
+        root = str((self.root / "one").resolve())
+        override = self.write("override.toml", "[output]\nlimit = 3\n")
+        result = self._run_cli("--root", root, "--config", str(override), "--explain-config", "--limit", "5", "--json")
+        self.assertEqual(json.loads(result.stdout), {"root": root, "config": str(override.resolve()), "limit": 5})
+        result = self._run_cli("--root", root, "--find", "tracking", "--limit", "1", "--all", "--json")
+        self.assertEqual(len(json.loads(result.stdout)["other"]), 3)
+
+    def test_configured_http_wrappers_match_import_and_report_unresolved_arguments(self) -> None:
+        self.write(".codemap.toml", '''
+            [[wrappers.http]]
+            module = "src/http.ts"
+            symbol = "requestApi"
+            method_arg = 0
+            path_arg = 1
+        ''')
+        self.write("src/http.ts", "export function requestApi(method: string, path: string) {}")
+        self.write("src/other.ts", "export function requestApi(method: string, path: string) {}")
+        self.write("server.py", '''
+            from fastapi import FastAPI
+            app = FastAPI()
+            @app.post("/api/accounts")
+            def create_account(): return {}
+        ''')
+        self.write("src/client.ts", '''
+            import { requestApi as send } from "./http.js";
+            export function loadAccounts(method: string, path: string) {
+                send(
+                    "post",
+                    "/api/accounts",
+                    { data: [1, 2] },
+                );
+                send("GET", "/api/accounts");
+                send("POST", path + "/api/unknown");
+                send(method, "/api/accounts");
+                send(...args);
+            }
+        ''')
+        self.write("src/client.js", '''
+            import { requestApi } from "./http";
+            requestApi("POST", "/outside-default-prefix");
+        ''')
+        self.write("src/unrelated.js", '''
+            import { requestApi } from "./other";
+            requestApi("POST", "/also-not-an-api-reference");
+        ''')
+        self.write("src/shadowed.ts", '''
+            import { requestApi } from "./http";
+            function run(requestApi: unknown) {
+                requestApi("POST", "/do-not-infer");
+            }
+        ''')
+        result = self._run_cli("--check", "--json")
+        self.assertEqual(result.returncode, 1)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["coverage"]["checked_requests"], 4)
+        self.assertEqual(report["coverage"]["matched_paths"], 3)
+        self.assertEqual([(call["method"], call["line"]) for call in report["method_mismatches"]], [("GET", 8)])
+        self.assertEqual([call["norm"] for call in report["unmapped_fetches"]], ["/outside-default-prefix"])
+        self.assertEqual(
+            [(call["line"], call["unresolved_arguments"]) for call in report["unresolved_api_wrappers"]],
+            [(9, ["path"]), (10, ["method"]), (11, ["method", "path"])],
+        )
+        result = self._run_cli("--find", "/api/accounts", "--exact", "--kind", "caller", "--json")
+        calls = json.loads(result.stdout)["fetches"]
+        self.assertEqual([(call["line"], call.get("method"), call["fn"], call["via"]) for call in calls], [
+            (3, "POST", "loadAccounts", "call"),
+            (8, "GET", "loadAccounts", "call"),
+            (10, None, "loadAccounts", "call"),
+        ])
+        result = self._run_cli("--find", "send", "--kind", "caller")
+        self.assertIn("send() -> src/client.ts:9 (in loadAccounts)  (unresolved path)", result.stdout)
+        explain = self._run_cli("--explain-config")
+        self.assertIn("src/http.ts:requestApi (method_arg=0, path_arg=1)", explain.stdout)
+
+    def test_invalid_output_limit_and_wrapper_positions_are_input_errors(self) -> None:
+        result = self._run_cli("--limit", "-1", "--explain-config", "--json")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--limit", json.loads(result.stdout)["error"])
+        for config in (
+            "[output]\nlimit = false\n",
+            '[wrappers]\nhttp = "wrong shape"\n',
+            '[[wrappers.http]]\nmodule = "../http.ts"\nsymbol = "send"\nmethod_arg = 0\npath_arg = 1\n',
+            '[[wrappers.http]]\nmodule = "http.ts"\nsymbol = "send"\nmethod_arg = 0\npath_arg = 0\n',
+        ):
+            with self.subTest(config=config):
+                self.write(".codemap.toml", config)
+                result = self._run_cli("--explain-config", "--json")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("invalid configuration", json.loads(result.stdout)["error"])
+
+    def test_pyproject_rejects_a_scalar_codemap_section(self) -> None:
+        config = self.write("pyproject.toml", '[tool]\ncodemap = "invalid"')
+        for args in ((), ("--config", str(config))):
+            result = self._run_cli("--explain-config", "--json", *args)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("tool.codemap must be a table", json.loads(result.stdout)["error"])
+
+    def test_http_wrapper_argument_positions_follow_each_project(self) -> None:
+        for name, method_arg, path_arg, args in (
+            ("one", 0, 1, '"POST", "/accounts"'),
+            ("two", 1, 0, '"/accounts", "POST"'),
+        ):
+            self.write(f"{name}/.codemap.toml", f'''
+                [[wrappers.http]]
+                module = "http.ts"
+                symbol = "default"
+                method_arg = {method_arg}
+                path_arg = {path_arg}
+            ''')
+            self.write(f"{name}/http.ts", "export default function request(...args: string[]) {}")
+            self.write(f"{name}/client.ts", f'import request from "./http";\nrequest({args});')
+            result = self._run_cli("--root", str(self.root / name), "--find", "/accounts", "--kind", "caller", "--json")
+            self.assertEqual(result.returncode, 0)
+            call, = json.loads(result.stdout)["fetches"]
+            self.assertEqual((call["method"], call["norm"], call["file"]), ("POST", "/accounts", "client.ts"))
+
+    def test_http_wrapper_resolves_jsx_module_and_ignores_conditional_guard(self) -> None:
+        self.write(".codemap.toml", '''
+            [[wrappers.http]]
+            module = "http.jsx"
+            symbol = "send"
+            method_arg = 0
+            path_arg = 1
+        ''')
+        self.write("http.jsx", "export function send(method, path) {}")
+        self.write("client.ts", '''
+            import { send } from "./http";
+            if (send) {
+                send("POST", "/orders");
+            }
+            send?.("DELETE", "/orders");
+        ''')
+        result = self._run_cli("--find", "/orders", "--kind", "caller", "--json")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(
+            [(call["method"], call["line"]) for call in json.loads(result.stdout)["fetches"]],
+            [("POST", 3), ("DELETE", 5)],
+        )
+
     def test_cli_reports_invalid_root_and_config(self) -> None:
         root_error = self._run_cli("--root", str(self.root / "absent"), "--check", "--json")
         self.assertEqual(root_error.returncode, 2)
@@ -97,20 +259,20 @@ class CLITests(FakeRepoTestCase):
             "docs_checked": ["notes.md"], "missing_docs": ["missing.md", "*.txt"],
         })
 
-    def test_cli_groups_stale_staff_doc_references_with_all_locations(self) -> None:
-        route = "/api/v1/organization/[orgId]/employees/[empId]/assigned-branches"
-        method = "getAssignedBranches"
-        self.write("pages/api/v1/organization/[orgId]/employees/[empId]/branches.ts", "export default function handler() {}")
-        self.write("src/client.ts", "export function getAssignedMerchantAndShopByEmployeeId() {}")
-        self.write("docs/integration-branches.md", f"# Branch assignment\n\nUse `{method}` via `{route}`.\nRepeat `{method}`.\n")
+    def test_cli_groups_stale_doc_references_with_all_locations(self) -> None:
+        route = "/api/v1/catalogs/[catalogId]/items/[itemId]/old-tags"
+        method = "getOldTags"
+        self.write("pages/api/v1/catalogs/[catalogId]/items/[itemId]/tags.ts", "export default function handler() {}")
+        self.write("src/client.ts", "export function listItemTags() {}")
+        self.write("docs/item-tags.md", f"# Item tags\n\nUse `{method}` via `{route}`.\nRepeat `{method}`.\n")
         self.write("AGENTS.md", f"Call `{method}`.\n")
 
-        args = ("--check-docs", "docs/integration-branches.md", "AGENTS.md")
+        args = ("--check-docs", "docs/item-tags.md", "AGENTS.md")
         compact = self._run_cli(*args)
         self.assertEqual(compact.returncode, 1)
         self.assertEqual(compact.stdout.count(method), 1)
-        self.assertIn(f"name `{method}` -> docs/integration-branches.md:3,4, AGENTS.md:1", compact.stdout)
-        self.assertIn(f"route `{route}` -> docs/integration-branches.md:3", compact.stdout)
+        self.assertIn(f"name `{method}` -> docs/item-tags.md:3,4, AGENTS.md:1", compact.stdout)
+        self.assertIn(f"route `{route}` -> docs/item-tags.md:3", compact.stdout)
 
         full = self._run_cli(*args, "--json")
         self.assertEqual(full.returncode, 1)

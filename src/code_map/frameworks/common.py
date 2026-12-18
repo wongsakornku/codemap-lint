@@ -98,6 +98,8 @@ def iter_func_defs(stmts: list[ast.stmt]) -> Iterator[ast.FunctionDef | ast.Asyn
         for stmt in stack.pop():
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 yield stmt
+            if isinstance(stmt, ast.Match):
+                stack.extend(case.body for case in reversed(stmt.cases))
             if not isinstance(stmt, _COMPOUND_STMT_TYPES):
                 continue
             body = getattr(stmt, "body", None)

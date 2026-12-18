@@ -56,6 +56,7 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
     method_mismatches: list[dict[str, Any]] = []
     cross_port_fetches: list[dict[str, Any]] = []
     unresolved_api_origins: list[dict[str, Any]] = []
+    unresolved_api_wrappers: list[dict[str, Any]] = []
     proxied_fetches: list[dict[str, Any]] = []
     external_api_requests: list[dict[str, Any]] = []
 
@@ -66,6 +67,10 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
 
     checked = matched = 0
     for f in facts.api_calls:
+        if f.unresolved_arguments:
+            unresolved_api_wrappers.append(f.to_dict())
+            if "path" in f.unresolved_arguments:
+                continue
         if f.via == "path_ref" or _is_public_host(f.host):
             continue
         if f.via == "ref" and any(char.isspace() for char in f.norm):
@@ -127,12 +132,14 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
             "checked_requests": checked,
             "matched_paths": matched,
             "unresolved_origins": len(unresolved_api_origins),
+            **({"unresolved_wrapper_calls": len(unresolved_api_wrappers)} if unresolved_api_wrappers else {}),
         },
-        "unresolved_routes": [loc.to_dict() for loc in facts.unresolved_routes],
+        "unresolved_routes": facts.unresolved_routes,
         "unmapped_fetches": unmapped_fetches,
         "method_mismatches": method_mismatches,
         "cross_port_fetches": cross_port_fetches,
         "unresolved_api_origins": unresolved_api_origins,
+        "unresolved_api_wrappers": unresolved_api_wrappers,
         "proxied_fetches": proxied_fetches,
         "external_api_requests": external_api_requests,
         "missing_onclick_handlers": missing_onclick_handlers,

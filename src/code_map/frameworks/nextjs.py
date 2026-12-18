@@ -2,21 +2,18 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import normalize_api_path
-from code_map.parsers.js_source import JSSource
+from code_map.parsers.js_source import JSSource, is_identifier
 
 PAGES_API_RE = re.compile(r"(?:^|/)pages/(api/.+)(?<!\.d)\.(?:tsx?|jsx?|mjs)$")
 NEXT_ROUTE_FILE_RE = re.compile(r"(?:^|/)app/(?:(.+)/)?route\.(?:ts|tsx|js|mjs)$")
 _HTTP_VERBS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
-_VERB_ALT = "|".join(_HTTP_VERBS)
-_EXPORT_FN_PAT = re.compile(rf"^\s*export\s+(?:async\s+)?function\s+({_VERB_ALT})\b")
-_EXPORT_CONST_PAT = re.compile(rf"^\s*export\s+(?:const|let|var)\s+({_VERB_ALT})\s*(?::[^=]+)?=")
-_EXPORT_LIST_PAT = re.compile(r"^\s*export\s*\{([^}]+)\}")
 _ROUTE_GROUP_RE = re.compile(r"^\([^)]+\)$")
 
 
@@ -39,13 +36,35 @@ def nextjs_route_path(rel: str, api_prefixes: tuple[str, ...] = ("/api/",)) -> s
     return None
 
 
+def _value_exports(js: JSSource) -> Iterator[tuple[str, int]]:
+    for i, token in enumerate(js.tokens):
+        if token.text != "export":
+            continue
+        start = i + 1
+        kind = js.text(start)
+        if kind == "default":
+            yield kind, token.line
+        elif kind == "{":
+            for first, end in js.parts(start):
+                names = js.words(first, end)
+                if len(names) == 1 or (len(names) == 3 and names[1] == "as"):
+                    if is_identifier(names[-1]):
+                        yield names[-1], js.tokens[first].line
+        else:
+            start += kind == "async"
+            if js.text(start) in ("function", "const", "let", "var"):
+                name = js.text(start + 1)
+                if is_identifier(name):
+                    yield name, token.line
+
+
 def _pages_methods(js: JSSource) -> dict[str, int]:
-    export_line = 0
+    export_line = next((line for name, line in _value_exports(js) if name == "default"), 0)
+    if not export_line:
+        return {}
     condition_end = -1
     methods: dict[str, int] = {}
     for i, token in enumerate(js.tokens):
-        if token.text == "export" and js.text(i + 1) == "default":
-            export_line = token.line
         if token.text == "if" and js.text(i + 1) == "(":
             condition_end = js.closes.get(i + 1, -1)
         if token.text not in ("req", "request") or js.words(i + 1, i + 3) != (".", "method"):
@@ -78,8 +97,6 @@ def _pages_methods(js: JSSource) -> dict[str, int]:
                     if (name := verb.literal()) in _HTTP_VERBS:
                         methods.setdefault(name, js.tokens[j].line)
                 j = js.closes.get(j, j) + 1
-    if not export_line:
-        return {}
     return methods or {"ANY": export_line}
 
 
@@ -111,30 +128,11 @@ class NextJSAdapter:
             if not url_path:
                 continue
             norm = normalize_api_path(url_path)
+            js = cache.read_js(fp)
             if PAGES_API_RE.search(rel):
-                for verb, line_no in _pages_methods(cache.read_js(fp)).items():
-                    facts.routes.append(RouteDef(method=verb, path=url_path, norm=norm, file=rel, line=line_no))
-                continue
-            for lineno, line in enumerate(cache.read_lines(fp), 1):
-                verbs: list[str] = []
-                m = _EXPORT_FN_PAT.match(line) or _EXPORT_CONST_PAT.match(line)
-                if m:
-                    verbs.append(m.group(1))
-                else:
-                    lm = _EXPORT_LIST_PAT.match(line)
-                    if lm:
-                        for item in lm.group(1).split(","):
-                            names = item.split()
-                            if names and names[-1] in _HTTP_VERBS:
-                                verbs.append(names[-1])
-                for verb in verbs:
-                    facts.routes.append(
-                        RouteDef(
-                            method=verb,
-                            path=url_path,
-                            norm=norm,
-                            file=rel,
-                            line=lineno,
-                        )
-                    )
+                methods = _pages_methods(js).items()
+            else:
+                methods = ((name, line) for name, line in _value_exports(js) if name in _HTTP_VERBS)
+            for method, line in methods:
+                facts.routes.append(RouteDef(method=method, path=url_path, norm=norm, file=rel, line=line))
         return facts

@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import re
 import tomllib
-from pathlib import Path
+from dataclasses import replace
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from code_map.core.models import (
     DocsConfig,
     DuplicateHelpersConfig,
+    HttpWrapper,
     ProjectConfig,
     ServiceConfig,
     SettingsConfig,
 )
+from code_map.parsers.js_source import is_identifier
 
 
 def _str_tuple(val: Any, default: tuple[str, ...] = ()) -> tuple[str, ...]:
@@ -92,6 +95,38 @@ def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
         ):
             raise ValueError("external_api entries must use an exact path or 'METHOD /path' and a service name")
 
+    output = raw.get("output", {})
+    if not isinstance(output, dict) or any(key != "limit" for key in output):
+        raise ValueError("output must be a table with an optional limit")
+    output_limit = output.get("limit", 40)
+    if type(output_limit) is not int or output_limit < 0:
+        raise ValueError("output.limit must be a non-negative integer")
+
+    wrappers = raw.get("wrappers", {})
+    if not isinstance(wrappers, dict) or any(key != "http" for key in wrappers) or not isinstance(wrappers.get("http", []), list):
+        raise ValueError("wrappers.http must be an array of tables")
+    http_wrappers = []
+    seen_wrappers = set()
+    for rule in wrappers.get("http", []):
+        if not isinstance(rule, dict) or rule.keys() != {"module", "symbol", "method_arg", "path_arg"}:
+            raise ValueError("each wrappers.http entry requires module, symbol, method_arg and path_arg")
+        module, symbol, method_arg, path_arg = (rule[key] for key in ("module", "symbol", "method_arg", "path_arg"))
+        if not isinstance(module, str) or not isinstance(symbol, str) or not is_identifier(symbol):
+            raise ValueError("wrappers.http requires a project-relative module path and an exported symbol")
+        relative = PurePosixPath(module)
+        if (
+            relative.is_absolute() or ".." in relative.parts or "\\" in module
+            or relative.suffix not in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+        ):
+            raise ValueError("wrappers.http module must be a project-relative JS or TS file")
+        if type(method_arg) is not int or type(path_arg) is not int or min(method_arg, path_arg) < 0 or method_arg == path_arg:
+            raise ValueError("wrappers.http argument positions must be distinct non-negative integers")
+        key = (relative.as_posix(), symbol)
+        if key in seen_wrappers:
+            raise ValueError(f"duplicate wrappers.http entry for {key[0]}:{symbol}")
+        seen_wrappers.add(key)
+        http_wrappers.append(HttpWrapper(key[0], symbol, method_arg, path_arg))
+
     return ProjectConfig(
         exclude=exclude,
         api_prefixes=api_prefixes,
@@ -102,7 +137,19 @@ def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
         docs=docs,
         baseline=baseline,
         external_api=external_api,
+        output_limit=output_limit,
+        http_wrappers=tuple(http_wrappers),
     )
+
+
+def _pyproject_section(data: dict[str, Any]) -> dict[str, Any] | None:
+    tool = data.get("tool", {})
+    if not isinstance(tool, dict):
+        raise ValueError("pyproject.toml tool must be a table")
+    section = tool.get("codemap")
+    if section is not None and not isinstance(section, dict):
+        raise ValueError("pyproject.toml tool.codemap must be a table")
+    return section
 
 
 def load_config(root: Path, config_path: Path | None = None) -> ProjectConfig:
@@ -110,25 +157,20 @@ def load_config(root: Path, config_path: Path | None = None) -> ProjectConfig:
     if config_path is not None:
         with open(config_path, "rb") as f:
             data = tomllib.load(f)
-        if not isinstance(data, dict):
-            return ProjectConfig()
         if config_path.name == "pyproject.toml":
-            tool_cfg = (data.get("tool") or {}).get("codemap")
-            return _parse_config_dict(tool_cfg if isinstance(tool_cfg, dict) else {})
-        return _parse_config_dict(data)
+            data = _pyproject_section(data) or {}
+        return replace(_parse_config_dict(data), source=config_path.resolve())
 
     codemap_toml = root / ".codemap.toml"
     if codemap_toml.is_file():
-        with open(codemap_toml, "rb") as f:
-            data = tomllib.load(f)
-        return _parse_config_dict(data if isinstance(data, dict) else {})
+        return load_config(root, config_path=codemap_toml)
 
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
         with open(pyproject, "rb") as f:
             data = tomllib.load(f)
-        tool_cfg = (data.get("tool") or {}).get("codemap") if isinstance(data, dict) else None
-        if isinstance(tool_cfg, dict):
-            return _parse_config_dict(tool_cfg)
+        tool_cfg = _pyproject_section(data)
+        if tool_cfg is not None:
+            return replace(_parse_config_dict(tool_cfg), source=pyproject.resolve())
 
     return ProjectConfig()

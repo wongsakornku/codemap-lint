@@ -277,7 +277,7 @@ def _is_other_text(rel: str) -> bool:
     name = rel.rsplit("/", 1)[-1]
     if name in ("requirements.txt", ".gitignore", "Dockerfile", "Makefile") or name.startswith(".env."):
         return True
-    return rel.endswith((".md", ".sh", ".toml", ".yml", ".yaml", ".txt", ".properties"))
+    return rel.endswith((".md", ".sh", ".toml", ".yml", ".yaml", ".txt", ".properties", ".sql"))
 
 
 def _is_large_or_minified_bundle(

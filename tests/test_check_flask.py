@@ -6,6 +6,20 @@ from tests.helpers import FakeRepoTestCase
 
 
 class FlaskCheckTests(FakeRepoTestCase):
+    def test_flask_route_inside_match_case(self) -> None:
+        self.write("app.py", """
+            from flask import Flask
+            app = Flask(__name__)
+            match mode:
+                case "enabled":
+                    @app.post("/api/orders")
+                    def create_order(): return {}
+        """)
+        self.write("client.js", "fetch('/api/orders', {method: 'POST'});")
+        report = CodeMapEngine(self.root).check()
+        self.assertEqual(report["coverage"]["matched_paths"], 1)
+        self.assertEqual(report["unmapped_fetches"], [])
+
     def test_flask_blueprints_and_converters(self) -> None:
         self.write(
             "bp_orders.py",
