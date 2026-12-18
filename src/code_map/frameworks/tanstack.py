@@ -5,17 +5,18 @@ import re
 from pathlib import Path
 
 from code_map.core.cache import FileCache
+from code_map.core.constants import DEFAULT_API_PREFIXES, HTTP_VERBS
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import normalize_api_path
 from code_map.parsers.js_source import JSSource, LiteralPositions
 
-_HTTP_VERBS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+_HTTP_VERBS = HTTP_VERBS
 _FILE_ROUTE = re.compile(r"\bcreateFileRoute\s*\(")
 
 
 def _matches_api_prefix(path: str, api_prefixes: tuple[str, ...]) -> bool:
-    for pref in api_prefixes or ("/api/",):
+    for pref in api_prefixes or DEFAULT_API_PREFIXES:
         trimmed = pref.rstrip("/")
         if path == trimmed or path.startswith(trimmed + "/"):
             return True

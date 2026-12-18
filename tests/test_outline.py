@@ -136,3 +136,33 @@ class OutlineTests(FakeRepoTestCase):
         self.assertIn(("dom", "#order-modal"), pairs)
         self.assertIn(("script", "<script>"), pairs)
         self.assertIn(("fn", "initPage"), pairs)
+
+    def test_outline_js_iife_functions_and_omits_nested_callbacks(self) -> None:
+        self.write(
+            "static/module_iife.js",
+            """
+            (function(window) {
+              function toggleBanner() {
+                const onInner = () => 1;
+                return onInner();
+              }
+              const formatStatus = (ok) => ok ? "ok" : "err";
+              class Widget {
+                render() {
+                  return 1;
+                }
+              }
+              window.openBanner = toggleBanner;
+            })(window);
+
+            (() => {
+              function arrowInit() {
+                return true;
+              }
+            })();
+            """,
+        )
+        res = CodeMapEngine(self.root).outline("static/module_iife.js")
+        names = [it["name"] for it in res["items"]]
+        self.assertEqual(names, ["toggleBanner", "formatStatus", "Widget", "render", "openBanner", "arrowInit"])
+        self.assertNotIn("onInner", names)

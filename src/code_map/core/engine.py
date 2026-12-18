@@ -3,55 +3,26 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from code_map.checkers.config_env import check_config_and_env
-from code_map.checkers.docs import check_docs as _run_check_docs
-from code_map.checkers.wiring import check_wiring
 from code_map.config import load_config
 from code_map.core.cache import FileCache
-from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig
+from code_map.core.constants import (
+    DEFAULT_OUTPUT_LIMIT,
+    HTML_EXTS,
+    JS_EXTS,
+    JS_TS_EXTS,
+    JSP_EXTS,
+    JVM_EXTS,
+    TS_EXTS,
+)
+from code_map.core.models import ApiCall, DiscoveredFiles, LayerFacts, ProjectConfig
 from code_map.discovery import discover_files, find_nested_git_repos, rel_path
-from code_map.frameworks.common import match_route_methods, normalize_api_path, route_match_key
-from code_map.frameworks.fastapi import FastAPIAdapter, fastapi_route_label
-from code_map.frameworks.flask import FlaskAdapter, flask_route_label
-from code_map.frameworks.go_web import GoWebAdapter
-from code_map.frameworks.nextjs import NextJSAdapter, nextjs_route_path
-from code_map.frameworks.node_web import NodeWebAdapter
-from code_map.frameworks.spring import SpringBootAdapter
-from code_map.frameworks.tanstack import TanStackStartAdapter
-from code_map.frameworks.vite import ViteAdapter
-from code_map.parsers.env_shell import extract_env_shell_facts
-from code_map.parsers.go_lang import extract_go_facts, find_go_symbols, outline_go
-from code_map.parsers.html_templates import extract_html_facts, outline_html
-from code_map.parsers.java_spring import (
-    extract_java_facts,
-    find_java_symbols,
-    index_kotlin_string_constants,
-    jvm_dotted_call_pattern,
-    kotlin_mapping_imports,
-    maven_entries,
-    outline_java,
-    spring_yaml_key_lines,
-)
-from code_map.parsers.javascript import (
-    extract_js_facts,
-    find_js_symbols,
-    imported_axios_clients,
-    imported_http_wrappers,
-    outline_js,
-)
-from code_map.parsers.js_source import LiteralPositions
-from code_map.parsers.python_ast import (
-    exact_text_pattern,
-    extract_python_facts,
-    extract_static_setting_keys,
-    find_python_symbols,
-    outline_python,
-)
-from code_map.parsers.typescript import extract_ts_facts, outline_ts_react
-from code_map.parsers.vue_sfc import vue_script_lines
+
+if TYPE_CHECKING:
+    from code_map.parsers.js_source import LiteralPositions
 
 MIN_QUERY_LEN = 3
 
@@ -85,6 +56,9 @@ _IDENT_QUERY_PAT = re.compile(r"[A-Za-z0-9_./:#$-]+")
 
 
 def _combined_route_label(node: Any) -> str:
+    from code_map.frameworks.fastapi import fastapi_route_label
+    from code_map.frameworks.flask import flask_route_label
+
     return fastapi_route_label(node) or flask_route_label(node)
 
 
@@ -128,24 +102,101 @@ class CodeMapEngine:
         self.root = root.resolve()
         self.config = config if config is not None else load_config(self.root)
         self.cache = FileCache()
-        self.framework_adapters = (
-            FastAPIAdapter(), FlaskAdapter(), NextJSAdapter(), SpringBootAdapter(), NodeWebAdapter(), GoWebAdapter(),
-            ViteAdapter(), TanStackStartAdapter(),
-        )
+        self._framework_adapters: tuple[Any, ...] | None = None
+
+    @property
+    def framework_adapters(self) -> tuple[Any, ...]:
+        if self._framework_adapters is None:
+            from code_map.frameworks.fastapi import FastAPIAdapter
+            from code_map.frameworks.flask import FlaskAdapter
+            from code_map.frameworks.go_web import GoWebAdapter
+            from code_map.frameworks.nextjs import NextJSAdapter
+            from code_map.frameworks.node_web import NodeWebAdapter
+            from code_map.frameworks.spring import SpringBootAdapter
+            from code_map.frameworks.tanstack import TanStackStartAdapter
+            from code_map.frameworks.vite import ViteAdapter
+
+            self._framework_adapters = (
+                FastAPIAdapter(),
+                FlaskAdapter(),
+                NextJSAdapter(),
+                SpringBootAdapter(),
+                NodeWebAdapter(),
+                GoWebAdapter(),
+                ViteAdapter(),
+                TanStackStartAdapter(),
+            )
+        return self._framework_adapters
+
+    @framework_adapters.setter
+    def framework_adapters(self, adapters: tuple[Any, ...]) -> None:
+        self._framework_adapters = adapters
+
+    def _adapters_for(self, discovered: DiscoveredFiles) -> tuple[Any, ...]:
+        if self._framework_adapters is not None:
+            return self._framework_adapters
+        adapters: list[Any] = []
+        if discovered.py_files:
+            from code_map.frameworks.fastapi import FastAPIAdapter
+            from code_map.frameworks.flask import FlaskAdapter
+
+            adapters.extend((FastAPIAdapter(), FlaskAdapter()))
+        if discovered.js_non_vendor_files or discovered.ts_files:
+            from code_map.frameworks.nextjs import NextJSAdapter
+            from code_map.frameworks.node_web import NodeWebAdapter
+            from code_map.frameworks.tanstack import TanStackStartAdapter
+            from code_map.frameworks.vite import ViteAdapter
+
+            adapters.extend((NextJSAdapter(), NodeWebAdapter(), ViteAdapter(), TanStackStartAdapter()))
+        if discovered.java_files or discovered.spring_config_files:
+            from code_map.frameworks.spring import SpringBootAdapter
+
+            adapters.append(SpringBootAdapter())
+        if discovered.go_files:
+            from code_map.frameworks.go_web import GoWebAdapter
+
+            adapters.append(GoWebAdapter())
+        return tuple(adapters)
 
     def _discover(self) -> DiscoveredFiles:
         return discover_files(self.root, self.config)
 
-    def _collect_facts(self, discovered: DiscoveredFiles, *, mode: str = "check") -> LayerFacts:
+    def _query_needles(self, queries: list[str]) -> tuple[set[str], bool]:
+        """Return (lowercase_needles, has_slash_query) for prefiltering find() fact extraction."""
+        needles: set[str] = set()
+        has_slash = False
+        for raw_q in queries:
+            qs = raw_q.strip()
+            if len(qs) < MIN_QUERY_LEN:
+                continue
+            if "/" in qs:
+                has_slash = True
+            ql = qs.lower()
+            needles.add(ql)
+            if ql.startswith("#") and len(ql) > 1:
+                needles.add(ql[1:])
+            dotted = _DOTTED_PAT.fullmatch(qs)
+            if dotted and len(dotted[1]) >= MIN_QUERY_LEN:
+                needles.add(dotted[1].lower())
+        return needles, has_slash
+
+    def _collect_facts(
+        self,
+        discovered: DiscoveredFiles,
+        *,
+        mode: str = "check",
+        needles: set[str] | None = None,
+    ) -> LayerFacts:
         facts = LayerFacts()
         route_literals: dict[str, LiteralPositions] = {}
         hono_files: set[str] = set()
-        for adapter in self.framework_adapters:
-            if mode != "docs" and isinstance(adapter, NodeWebAdapter):
+        for adapter in self._adapters_for(discovered):
+            adapter_name = getattr(adapter, "name", "")
+            if mode != "docs" and adapter_name == "node_web":
                 facts.merge(adapter.extract_facts(
                     discovered, self.root, self.cache, self.config, route_literals=route_literals, hono_files=hono_files,
                 ))
-            elif mode != "docs" and isinstance(adapter, (ViteAdapter, TanStackStartAdapter)):
+            elif mode != "docs" and adapter_name in ("vite", "tanstack"):
                 facts.merge(adapter.extract_facts(
                     discovered, self.root, self.cache, self.config, route_literals=route_literals,
                 ))
@@ -154,6 +205,8 @@ class CodeMapEngine:
         html_and_jsp = discovered.html_files + discovered.jsp_files
         if mode == "docs":
             if discovered.js_files:
+                from code_map.parsers.javascript import extract_js_facts
+
                 facts.merge(
                     extract_js_facts(
                         discovered.js_files,
@@ -166,23 +219,66 @@ class CodeMapEngine:
                     )
                 )
             if html_and_jsp:
+                from code_map.parsers.html_templates import extract_html_facts
+
                 facts.merge(extract_html_facts(html_and_jsp, self.root, self.cache, self.config, mode="docs"))
         else:
-            include_enclosing = mode == "find"
-            axios_imports = imported_axios_clients(
-                discovered.ts_files + discovered.js_non_vendor_files, self.root, self.cache,
-            )
-            http_imports = imported_http_wrappers(
-                discovered.ts_files + discovered.js_non_vendor_files, self.root, self.cache, self.config.http_wrappers,
-            )
-            if discovered.py_files:
-                facts.merge(extract_python_facts(discovered.py_files, self.root, self.cache, self.config))
-            if discovered.js_files or (mode == "check" and html_and_jsp):
+            # Resolve enclosing JS function lazily in find() so unrelated JS files are skipped.
+            include_enclosing = False
+            py_files = discovered.py_files
+            js_files = discovered.js_files
+            js_non_vendor = discovered.js_non_vendor_files
+            ts_files = discovered.ts_files
+            go_files = discovered.go_files
+            env_files = discovered.env_files
+            shell_files = discovered.shell_files
+            html_targets = html_and_jsp
+
+            if ts_files or js_non_vendor:
+                from code_map.parsers.javascript import imported_axios_clients, imported_http_wrappers
+
+                axios_imports = imported_axios_clients(
+                    ts_files + js_non_vendor, self.root, self.cache,
+                )
+                http_imports = imported_http_wrappers(
+                    ts_files + js_non_vendor, self.root, self.cache, self.config.http_wrappers,
+                )
+            else:
+                axios_imports = {}
+                http_imports = {}
+            if mode == "find" and needles:
+                def _has_needle(fp: str) -> bool:
+                    txt = self.cache.read_text(fp).lower()
+                    return any(n in txt for n in needles)
+
+                py_files = [fp for fp in py_files if _has_needle(fp)]
+                js_files = [
+                    fp for fp in js_files
+                    if (r := rel_path(fp, self.root)) in axios_imports or r in http_imports or _has_needle(fp)
+                ]
+                js_fact_set = set(js_files)
+                js_non_vendor = [fp for fp in js_non_vendor if fp in js_fact_set]
+                ts_files = [
+                    fp for fp in ts_files
+                    if (r := rel_path(fp, self.root)) in axios_imports or r in http_imports or _has_needle(fp)
+                ]
+                go_files = [fp for fp in go_files if _has_needle(fp)]
+                env_files = [fp for fp in env_files if _has_needle(fp)]
+                shell_files = [fp for fp in shell_files if _has_needle(fp)]
+                html_targets = [fp for fp in html_targets if _has_needle(fp)]
+
+            if py_files or self.config.settings.sources:
+                from code_map.parsers.python_ast import extract_python_facts
+
+                facts.merge(extract_python_facts(py_files, self.root, self.cache, self.config, mode=mode))
+            if js_files or (mode == "check" and html_targets):
+                from code_map.parsers.javascript import extract_js_facts
+
                 facts.merge(
                     extract_js_facts(
-                        discovered.js_files,
-                        discovered.js_non_vendor_files,
-                        html_and_jsp,
+                        js_files,
+                        js_non_vendor,
+                        html_targets,
                         self.root,
                         self.cache,
                         self.config,
@@ -194,10 +290,12 @@ class CodeMapEngine:
                         http_imports=http_imports,
                     )
                 )
-            if discovered.ts_files:
+            if ts_files:
+                from code_map.parsers.typescript import extract_ts_facts
+
                 facts.merge(
                     extract_ts_facts(
-                        discovered.ts_files,
+                        ts_files,
                         self.root,
                         self.cache,
                         self.config,
@@ -208,13 +306,20 @@ class CodeMapEngine:
                         http_imports=http_imports,
                     )
                 )
-            if discovered.go_files:
-                facts.merge(extract_go_facts(discovered.go_files, self.root, self.cache))
+            if go_files:
+                from code_map.parsers.go_lang import extract_go_facts
+
+                facts.merge(extract_go_facts(go_files, self.root, self.cache))
             if mode == "find":
-                for fp in discovered.all_files:
-                    if Path(fp).name == "pom.xml":
+                pom_files = [fp for fp in discovered.all_files if Path(fp).name == "pom.xml"]
+                if pom_files:
+                    from code_map.parsers.java_spring import maven_entries
+
+                    for fp in pom_files:
                         facts.maven.extend(maven_entries(self.cache.read_text(fp), rel_path(fp, self.root)))
             if discovered.java_files or discovered.spring_config_files:
+                from code_map.parsers.java_spring import extract_java_facts
+
                 facts.merge(
                     extract_java_facts(
                         discovered.java_files,
@@ -226,10 +331,14 @@ class CodeMapEngine:
                         include_webclient=mode == "find",
                     )
                 )
-            if html_and_jsp:
-                facts.merge(extract_html_facts(html_and_jsp, self.root, self.cache, self.config, mode=mode))
-            if discovered.env_files or discovered.shell_files:
-                facts.merge(extract_env_shell_facts(discovered.env_files, discovered.shell_files, self.root, self.cache))
+            if html_targets:
+                from code_map.parsers.html_templates import extract_html_facts
+
+                facts.merge(extract_html_facts(html_targets, self.root, self.cache, self.config, mode=mode))
+            if env_files or shell_files:
+                from code_map.parsers.env_shell import extract_env_shell_facts
+
+                facts.merge(extract_env_shell_facts(env_files, shell_files, self.root, self.cache))
 
         if facts.routes:
             seen_routes: set[tuple[str, str, str, int, str, int]] = set()
@@ -253,15 +362,31 @@ class CodeMapEngine:
         lines = self.cache.read_lines(str(abs_path))
         parser_fallback = False
         if rel.endswith(".py"):
+            from code_map.parsers.python_ast import outline_python
+
             items = outline_python(abs_path, self.cache, route_label_fn=_combined_route_label)
         elif rel.endswith(".vue"):
+            from code_map.parsers.typescript import outline_ts_react
+            from code_map.parsers.vue_sfc import vue_script_lines
+
             items = outline_ts_react(vue_script_lines(self.cache.read_text(str(abs_path))))
-        elif rel.endswith((".html", ".htm", ".jinja", ".jinja2", ".jsp", ".jspx", ".gohtml", ".tmpl", ".templ")):
+        elif rel.endswith(HTML_EXTS + JSP_EXTS):
+            from code_map.parsers.html_templates import outline_html
+
             items = outline_html(lines, templ=rel.endswith(".templ"))
-        elif rel.endswith((".ts", ".tsx", ".jsx", ".cts", ".mts")):
+        elif rel.endswith(TS_EXTS):
+            from code_map.frameworks.nextjs import nextjs_route_path
+            from code_map.parsers.typescript import outline_ts_react
+
             rpath = nextjs_route_path(rel, self.config.api_prefixes) or ""
             items = outline_ts_react(lines, route_path=rpath)
-        elif rel.endswith((".java", ".kt")):
+        elif rel.endswith(JVM_EXTS):
+            from code_map.parsers.java_spring import (
+                index_kotlin_string_constants,
+                kotlin_mapping_imports,
+                outline_java,
+            )
+
             imports = None
             if (
                 rel.endswith(".kt") and any("Mapping" in line for line in lines)
@@ -271,11 +396,22 @@ class CodeMapEngine:
                 imports = kotlin_mapping_imports(lines, constants)
             items = outline_java(lines, mapping_imports=imports)
         elif rel.endswith(".go"):
+            from code_map.parsers.go_lang import outline_go
+
             items = outline_go(lines)
         else:
+            from code_map.frameworks.nextjs import nextjs_route_path
+
             rpath = nextjs_route_path(rel, self.config.api_prefixes) or ""
-            items = outline_ts_react(lines, route_path=rpath) if rpath else outline_js(lines)
-            parser_fallback = not rpath and not rel.endswith((".js", ".mjs", ".cjs"))
+            if rpath:
+                from code_map.parsers.typescript import outline_ts_react
+
+                items = outline_ts_react(lines, route_path=rpath)
+            else:
+                from code_map.parsers.javascript import outline_js
+
+                items = outline_js(lines)
+            parser_fallback = not rpath and not rel.endswith(JS_EXTS)
         return {
             "file": rel,
             "total_lines": len(lines),
@@ -285,6 +421,9 @@ class CodeMapEngine:
 
     def check(self) -> dict[str, Any]:
         """Run all cross-layer contract checks."""
+        from code_map.checkers.config_env import check_config_and_env
+        from code_map.checkers.wiring import check_wiring
+
         self.cache.clear()
         discovered = self._discover()
         facts = self._collect_facts(discovered, mode="check")
@@ -294,6 +433,8 @@ class CodeMapEngine:
 
     def check_docs(self, doc_files: list[str] | None = None) -> dict[str, Any]:
         """Check backticked names, paths, routes, and #dom_ids in project documentation."""
+        from code_map.checkers.docs import check_docs as _run_check_docs
+
         self.cache.clear()
         discovered = self._discover()
         facts = self._collect_facts(discovered, mode="docs")
@@ -303,12 +444,15 @@ class CodeMapEngine:
         self,
         needle: str,
         files: list[str],
-        limit: int = 40,
+        limit: int = DEFAULT_OUTPUT_LIMIT,
         text_pat: re.Pattern[str] | None = None,
         case_sensitive: bool = False,
     ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for fp in files:
+            text = self.cache.read_text(fp)
+            if not (needle in text if case_sensitive else needle in text.lower()):
+                continue
             rel = rel_path(fp, self.root)
             for lineno, line in enumerate(self.cache.read_lines(fp), 1):
                 matched = (
@@ -332,6 +476,9 @@ class CodeMapEngine:
     ) -> tuple[list[dict[str, Any]], int]:
         out: list[dict[str, Any]] = []
         for fp in test_files:
+            text = self.cache.read_text(fp)
+            if not (needle in text if case_sensitive else needle in text.lower()):
+                continue
             rel = rel_path(fp, self.root)
             first, hits = 0, 0
             for lineno, line in enumerate(self.cache.read_lines(fp), 1):
@@ -355,9 +502,10 @@ class CodeMapEngine:
         limit: int | None = None,
         exact: bool = False,
         case_sensitive: bool = False,
+        kinds: list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Trace a query across backend, frontend, settings, env, tests, and docs."""
-        return self.find_many([query], limit=limit, exact=exact, case_sensitive=case_sensitive)[0]
+        return self.find_many([query], limit=limit, exact=exact, case_sensitive=case_sensitive, kinds=kinds)[0]
 
     def find_many(
         self,
@@ -365,6 +513,7 @@ class CodeMapEngine:
         limit: int | None = None,
         exact: bool = False,
         case_sensitive: bool = False,
+        kinds: list[str] | tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
         """Trace multiple queries sharing discovery, file cache, and extracted facts."""
         self.cache.clear()
@@ -376,8 +525,14 @@ class CodeMapEngine:
         static_settings: set[str] | None = None
         if has_valid:
             discovered = self._discover()
-            facts = self._collect_facts(discovered, mode="find")
-            static_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
+            needles, has_slash = self._query_needles(queries)
+            facts = self._collect_facts(discovered, mode="find", needles=None if has_slash else needles)
+            if self.config.settings.sources:
+                from code_map.parsers.python_ast import extract_static_setting_keys
+
+                static_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
+            else:
+                static_settings = set()
 
         out: list[dict[str, Any]] = []
         for q in queries:
@@ -395,6 +550,7 @@ class CodeMapEngine:
                         limit=limit,
                         exact=exact,
                         case_sensitive=case_sensitive,
+                        kinds=kinds,
                         discovered=discovered,
                         facts=facts,
                         static_settings=static_settings,
@@ -405,9 +561,10 @@ class CodeMapEngine:
     def _find_inner(
         self,
         query: str,
-        limit: int = 40,
+        limit: int = DEFAULT_OUTPUT_LIMIT,
         exact: bool = False,
         case_sensitive: bool = False,
+        kinds: list[str] | tuple[str, ...] | None = None,
         discovered: DiscoveredFiles | None = None,
         facts: LayerFacts | None = None,
         static_settings: set[str] | None = None,
@@ -415,13 +572,23 @@ class CodeMapEngine:
         q = query.lower()
         needle = query if case_sensitive else q
         dotted = _DOTTED_PAT.fullmatch(query)
-        text_pat = exact_text_pattern(query, case_sensitive=case_sensitive) if exact else None
+        if exact:
+            from code_map.parsers.common import exact_text_pattern
+
+            text_pat = exact_text_pattern(query, case_sensitive=case_sensitive)
+        else:
+            text_pat = None
         if discovered is None:
             discovered = self._discover()
         if facts is None:
             facts = self._collect_facts(discovered, mode="find")
         if static_settings is None:
-            static_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
+            if self.config.settings.sources:
+                from code_map.parsers.python_ast import extract_static_setting_keys
+
+                static_settings, _ = extract_static_setting_keys(self.root, self.cache, self.config)
+            else:
+                static_settings = set()
 
         def _match(cand: str) -> bool:
             if case_sensitive:
@@ -441,12 +608,23 @@ class CodeMapEngine:
             for fp in discovered.py_files
             if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
         ]
+        searchable_web_files = (
+            discovered.html_files
+            + discovered.js_non_vendor_files
+            + discovered.ts_files
+            + discovered.jsp_files
+        )
         web_files = [
             fp
-            for fp in discovered.web_files
+            for fp in searchable_web_files
             if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
         ]
-        jvm_call = jvm_dotted_call_pattern(query, case_sensitive=case_sensitive) if dotted else None
+        if dotted and (discovered.java_files or discovered.java_test_files):
+            from code_map.parsers.java_spring import jvm_dotted_call_pattern
+
+            jvm_call = jvm_dotted_call_pattern(query, case_sensitive=case_sensitive)
+        else:
+            jvm_call = None
 
         def _jvm_candidate(source: str, searchable: str) -> bool:
             return needle in searchable or bool(jvm_call and jvm_call.search(source))
@@ -485,14 +663,17 @@ class CodeMapEngine:
         settings_web: dict[str, list[dict[str, Any]]] = defaultdict(list)
         if matched_keys:
             spring_properties = []
-            for fp in discovered.spring_config_files:
-                if fp.endswith(".properties"):
-                    spring_properties.append(fp)
-                    continue
-                rel = rel_path(fp, self.root)
-                key_lines = spring_yaml_key_lines(self.cache.read_lines(fp))
-                for key in matched_keys:
-                    settings_decl[key].extend({"file": rel, "line": line} for line in key_lines.get(key, ()))
+            if discovered.spring_config_files:
+                from code_map.parsers.java_spring import spring_yaml_key_lines
+
+                for fp in discovered.spring_config_files:
+                    if fp.endswith(".properties"):
+                        spring_properties.append(fp)
+                        continue
+                    rel = rel_path(fp, self.root)
+                    key_lines = spring_yaml_key_lines(self.cache.read_lines(fp))
+                    for key in matched_keys:
+                        settings_decl[key].extend({"file": rel, "line": line} for line in key_lines.get(key, ()))
             read_locs: set[tuple[str, int]] = set()
             for k in matched_keys:
                 if k in facts.config_reads:
@@ -520,6 +701,8 @@ class CodeMapEngine:
 
         path_matches: set[str] = set()
         if query.startswith("/"):
+            from code_map.frameworks.common import match_route_methods, normalize_api_path, route_match_key
+
             path_query = normalize_api_path(needle)
             path_matches.add(path_query)
             if "{}" not in path_query:
@@ -540,16 +723,28 @@ class CodeMapEngine:
             ),
             key=lambda r: (min(_rank(r["path"]), _rank(r["norm"])), r["file"], r["line"]),
         )
+        web_rel_set = {rel_path(fp, self.root) for fp in web_files}
+
+        def _with_enclosing_fn(call: ApiCall) -> ApiCall:
+            if call.enclosing_fn or not call.file.endswith(JS_TS_EXTS):
+                return call
+            from code_map.parsers.javascript import js_fn_at
+
+            fn = js_fn_at(str(self.root / call.file), call.line, self.cache)
+            return replace(call, enclosing_fn=fn) if fn else call
+
         fetches: list[dict[str, Any]] = []
         owned_fetches: list[dict[str, Any]] = []
         for f in facts.api_calls:
             if f.norm and (_match(f.raw) or _match(f.norm) or _path_match(f.norm)):
-                fetches.append(f.to_dict())
-            elif f.via == "call" and (
-                (f.wrapper and _match(f.wrapper))
-                or (f.enclosing_fn if case_sensitive else f.enclosing_fn.lower()) == needle
-            ):
-                owned_fetches.append(f.to_dict())
+                fetches.append(_with_enclosing_fn(f).to_dict())
+            elif f.via == "call":
+                if f.wrapper and _match(f.wrapper):
+                    owned_fetches.append(_with_enclosing_fn(f).to_dict())
+                elif f.file in web_rel_set:
+                    resolved = _with_enclosing_fn(f)
+                    if (resolved.enclosing_fn if case_sensitive else resolved.enclosing_fn.lower()) == needle:
+                        owned_fetches.append(resolved.to_dict())
         fetches.sort(key=lambda f: (min(_rank(f["raw"]), _rank(f["norm"])), f["file"], f["line"]))
         owned_fetches.sort(key=lambda f: (f["file"], f["line"]))
         fetches.extend(owned_fetches if limit <= 0 else owned_fetches[:limit])
@@ -614,31 +809,54 @@ class CodeMapEngine:
                 "sh": [loc.to_dict() for loc in facts.env_sh.get(k, [])],
             }
 
-        sub_lim = 0 if limit <= 0 else (15 if limit == 40 else limit)
+        from code_map.parsers.common import sub_limit
+
+        sub_lim = sub_limit(limit, 15)
         covered_all: set[tuple[str, int]] = {(x["file"], x["line"]) for x in py_path_refs}
-        js_res = find_js_symbols(
-            query,
-            web_files,
-            self.root,
-            self.cache,
-            limit=limit,
-            exclude_keys=set(matched_keys) | set(dom_ids.keys()) | set(onclicks.keys()),
-            exact=exact,
-            case_sensitive=case_sensitive,
-            covered_locs=covered_all,
-            api_prefixes=self.config.api_prefixes,
-        )
-        py_res = find_python_symbols(
-            query,
-            py_files,
-            self.root,
-            self.cache,
-            limit=limit,
-            exclude_dict_keys=set(matched_keys),
-            exact=exact,
-            case_sensitive=case_sensitive,
-            covered_locs=covered_all,
-        )
+        if web_files:
+            from code_map.parsers.javascript import find_js_symbols
+
+            js_res = find_js_symbols(
+                query,
+                web_files,
+                self.root,
+                self.cache,
+                limit=limit,
+                exclude_keys=set(matched_keys) | set(dom_ids.keys()) | set(onclicks.keys()),
+                exact=exact,
+                case_sensitive=case_sensitive,
+                covered_locs=covered_all,
+                api_prefixes=self.config.api_prefixes,
+            )
+        else:
+            js_res = {"definitions": [], "calls": [], "str_refs": [], "props": [], "obj_keys": [], "truncated": {}}
+        if py_files:
+            from code_map.parsers.python_ast import find_python_symbols
+
+            py_res = find_python_symbols(
+                query,
+                py_files,
+                self.root,
+                self.cache,
+                limit=limit,
+                exclude_dict_keys=set(matched_keys),
+                exact=exact,
+                case_sensitive=case_sensitive,
+                covered_locs=covered_all,
+            )
+        else:
+            py_res = {
+                "definitions": [],
+                "calls": [],
+                "attrs": [],
+                "const_refs": [],
+                "dict_keys": [],
+                "args": [],
+                "strings": [],
+                "imports": [],
+                "sql_refs": [],
+                "truncated": {},
+            }
         outbound = [
             call for call in facts.webclient
             if any(_match(call.get(key, "")) for key in ("template", "uri", "base_url", "base_ref"))
@@ -649,8 +867,10 @@ class CodeMapEngine:
                 _match(src) for paths in entry.get("source_roots", {}).values() for src in paths
             )
         ]
-        java_res = (
-            find_java_symbols(
+        if java_files:
+            from code_map.parsers.java_spring import find_java_symbols
+
+            java_res = find_java_symbols(
                 query,
                 java_files,
                 self.root,
@@ -660,35 +880,39 @@ class CodeMapEngine:
                 case_sensitive=case_sensitive,
                 covered_locs=covered_all,
             )
-            if java_files
-            else {"definitions": [], "calls": [], "imports": [], "truncated": {}}
-        )
-        go_res = find_go_symbols(
-            query, go_files, self.root, self.cache, limit,
-            exact=exact, case_sensitive=case_sensitive, covered_locs=covered_all,
-        )
-        test_files = discovered.all_test_files
-        if any("receiver" in call for call in java_res["calls"]):
-            test_files = discovered.py_test_files + discovered.ts_test_files + discovered.go_test_files
-        tests_list, tests_total = self._scan_tests(
-            needle,
-            test_files,
-            limit=sub_lim,
-            text_pat=text_pat,
-            case_sensitive=case_sensitive,
-        )
-        other_files = [
-            fp
-            for fp in discovered.other_files
-            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
-        ]
-        other_hits = self._scan_text(
-            needle,
-            other_files,
-            limit=sub_lim,
-            text_pat=text_pat,
-            case_sensitive=case_sensitive,
-        )
+        else:
+            java_res = {"definitions": [], "calls": [], "imports": [], "truncated": {}}
+        if go_files:
+            from code_map.parsers.go_lang import find_go_symbols
+
+            go_res = find_go_symbols(
+                query, go_files, self.root, self.cache, limit,
+                exact=exact, case_sensitive=case_sensitive, covered_locs=covered_all,
+            )
+        else:
+            go_res = {"definitions": [], "calls": [], "imports": [], "truncated": {}}
+        need_text_layers = kinds is None or "text" in kinds
+        if need_text_layers:
+            test_files = discovered.all_test_files
+            if any("receiver" in call for call in java_res["calls"]):
+                test_files = discovered.py_test_files + discovered.ts_test_files + discovered.go_test_files
+            tests_list, tests_total = self._scan_tests(
+                needle,
+                test_files,
+                limit=sub_lim,
+                text_pat=text_pat,
+                case_sensitive=case_sensitive,
+            )
+            other_hits = self._scan_text(
+                needle,
+                discovered.other_files,
+                limit=sub_lim,
+                text_pat=text_pat,
+                case_sensitive=case_sensitive,
+            )
+        else:
+            tests_list, tests_total = [], 0
+            other_hits = []
 
         py_path_total = len(py_path_refs)
         py_path_capped = py_path_refs if limit <= 0 else py_path_refs[:limit]
@@ -741,7 +965,7 @@ class CodeMapEngine:
                 text_pat=text_pat,
                 case_sensitive=case_sensitive,
             )
-            if not _IDENT_QUERY_PAT.fullmatch(query) or not _has_structured(res)
+            if need_text_layers and (not _IDENT_QUERY_PAT.fullmatch(query) or not _has_structured(res))
             else []
         )
 
@@ -761,6 +985,7 @@ class CodeMapEngine:
                 limit=limit,
                 exact=exact,
                 case_sensitive=case_sensitive,
+                kinds=kinds,
                 discovered=discovered,
                 facts=facts,
                 static_settings=static_settings,
@@ -774,7 +999,7 @@ class CodeMapEngine:
 
         # Unclassified lines (comments, docstrings, HTML text) for 100% recall
         res["unclassified"] = []
-        if not res["text"]:
+        if need_text_layers and not res["text"]:
             covered_all.update(_iter_locs(res))
             unc: list[dict[str, Any]] = []
             unc_total = 0

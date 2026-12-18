@@ -6,6 +6,15 @@ import os
 import re
 from pathlib import Path
 
+from code_map.core.constants import (
+    CONFIG_FILENAME,
+    HTML_EXTS,
+    JS_EXTS,
+    JSP_EXTS,
+    JVM_EXTS,
+    PYPROJECT_FILENAME,
+    TS_EXTS,
+)
 from code_map.core.models import DiscoveredFiles, ProjectConfig
 
 DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
@@ -41,6 +50,27 @@ DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
         ".astro",
         "storybook-static",
         ".worktrees",
+        ".idea",
+        ".gradle",
+        ".terraform",
+        ".angular",
+        ".expo",
+        ".yarn",
+        ".pnpm-store",
+        ".npm",
+        ".bun",
+        ".hypothesis",
+        ".ipynb_checkpoints",
+        ".docusaurus",
+        "playwright-report",
+        "test-results",
+        "allure-results",
+        "bower_components",
+        "Pods",
+        "DerivedData",
+        ".direnv",
+        ".pixi",
+        ".conda",
     }
 )
 
@@ -57,10 +87,33 @@ def is_worktree_rel(path_rel: str) -> bool:
         for i in range(len(parts) - 1)
     )
 
-_VENDOR_JS_SUFFIXES = (".min.js", ".production.js", ".bundle.js")
+_VENDOR_JS_SUFFIXES = (".min.js", ".min.mjs", ".min.cjs", ".production.js", ".bundle.js", ".chunk.js", ".umd.js")
 _JS_TS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|cts|mts|js|jsx|mjs|cjs)$")
 _SPRING_CFG_RE = re.compile(r"^application(?:-[\w.-]+)?\.(?:properties|ya?ml)$")
 _ROBOT_GENERATOR = re.compile(r"<meta\b[^>]*\bcontent=[\"']Robot Framework\b[^>]*>", re.I)
+_SQL_BACKUP_RE = re.compile(
+    r"^(?:backup|dump)(?:[_.-].*)?\.sql$"
+    r"|.*\.(?:bak|backup|dump)\.sql$"
+    r"|.*[_-](?:backup|dump)(?:[_-]\d{4}.*)?\.sql$",
+    re.I,
+)
+_LOCKFILE_NAMES: frozenset[str] = frozenset(
+    {
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "package-lock.json",
+        "uv.lock",
+        "poetry.lock",
+        "Cargo.lock",
+        "Gemfile.lock",
+        "composer.lock",
+        "Pipfile.lock",
+        "bun.lock",
+    }
+)
+_GENERATED_PY_SUFFIXES = ("_pb2.py", "_pb2_grpc.py")
+_GENERATED_JS_TS_SUFFIXES = ("_pb.js", "_pb.ts")
+_IGNORED_TEMP_SUFFIXES = (".swp", ".swo", ".orig", ".bak", ".tmp", ".js.map", ".css.map")
 _MINIFIED_CHECK_MIN_BYTES = 16 * 1024
 _MINIFIED_LINE_LEN = 2000
 _MINIFIED_PROBE_BYTES = 8192
@@ -78,8 +131,8 @@ def find_project_root(start: Path) -> Path:
         cur = cur.parent
     for candidate in (cur, *cur.parents):
         if (
-            (candidate / ".codemap.toml").is_file()
-            or (candidate / "pyproject.toml").is_file()
+            (candidate / CONFIG_FILENAME).is_file()
+            or (candidate / PYPROJECT_FILENAME).is_file()
             or (candidate / ".git").exists()
         ):
             return candidate
@@ -90,8 +143,8 @@ def find_nested_git_repos(root: Path) -> list[str]:
     """Return child git repo names when root has no project markers but holds 2+ git repos."""
     if (
         (root / ".git").exists()
-        or (root / ".codemap.toml").is_file()
-        or (root / "pyproject.toml").is_file()
+        or (root / CONFIG_FILENAME).is_file()
+        or (root / PYPROJECT_FILENAME).is_file()
     ):
         return []
     repos: list[str] = []
@@ -179,6 +232,46 @@ class _IgnoreRule:
         return bool(self.regex.match(name) or self.regex.match(sub))
 
 
+def _git_info_exclude_path(root: Path | str) -> str | None:
+    """Resolve $GIT_DIR/info/exclude for regular repos and linked git worktrees."""
+    root_path = Path(root)
+    git_entry = root_path / ".git"
+    try:
+        if git_entry.is_dir():
+            return str(git_entry / "info" / "exclude")
+        if not git_entry.is_file():
+            return None
+        lines = git_entry.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    raw_gitdir = ""
+    for line in lines:
+        stripped = line.strip()
+        if stripped:
+            if stripped.startswith("gitdir:"):
+                raw_gitdir = stripped.partition(":")[2].strip()
+            break
+    if not raw_gitdir:
+        return None
+    git_dir = Path(raw_gitdir)
+    if not git_dir.is_absolute():
+        git_dir = (root_path / git_dir).resolve()
+    common_file = git_dir / "commondir"
+    try:
+        if common_file.is_file():
+            common_rel = common_file.read_text(encoding="utf-8", errors="replace").strip()
+            if common_rel:
+                common_path = Path(common_rel)
+                base_git_dir = common_path if common_path.is_absolute() else (git_dir / common_path).resolve()
+            else:
+                base_git_dir = git_dir
+        else:
+            base_git_dir = git_dir
+    except OSError:
+        return None
+    return str(base_git_dir / "info" / "exclude")
+
+
 class GitIgnoreMatcher:
     """Evaluates root and nested .gitignore rules plus config exclusions."""
 
@@ -189,23 +282,33 @@ class GitIgnoreMatcher:
         self._parsed_excludes: list[tuple[str, str]] = [(pat, pat.rstrip("/")) for pat in extra_excludes]
         self.load_dir(root, "")
 
+    @staticmethod
+    def _read_ignore_file(path: str, base_rel: str) -> list[_IgnoreRule]:
+        if not os.path.isfile(path):
+            return []
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return []
+        rules: list[_IgnoreRule] = []
+        for raw in lines:
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            rules.append(_IgnoreRule(raw, base_rel))
+        return rules
+
     def load_dir(self, dir_path: Path | str, dir_rel: str) -> list[_IgnoreRule]:
         cached = self._rules_by_dir.get(dir_rel)
         if cached is not None:
             return cached
-        gi = os.path.join(str(dir_path), ".gitignore")
         local_rules: list[_IgnoreRule] = []
-        if os.path.isfile(gi):
-            try:
-                with open(gi, "r", encoding="utf-8", errors="replace") as f:
-                    lines = f.read().splitlines()
-            except OSError:
-                lines = []
-            for raw in lines:
-                stripped = raw.strip()
-                if not stripped or stripped.startswith("#"):
-                    continue
-                local_rules.append(_IgnoreRule(raw, dir_rel))
+        if not dir_rel:
+            exclude_path = _git_info_exclude_path(dir_path)
+            if exclude_path:
+                local_rules.extend(self._read_ignore_file(exclude_path, dir_rel))
+        local_rules.extend(self._read_ignore_file(os.path.join(str(dir_path), ".gitignore"), dir_rel))
         self._rules_by_dir[dir_rel] = local_rules
         if local_rules:
             self._rules.extend(local_rules)
@@ -270,13 +373,22 @@ def _is_test_java(rel: str, fname: str) -> bool:
 
 def _is_vendor_js(rel: str) -> bool:
     norm = "/" + rel
-    return "/vendor/" in norm or rel.endswith(_VENDOR_JS_SUFFIXES)
+    return (
+        "/vendor/" in norm
+        or "/third_party/" in norm
+        or "/third-party/" in norm
+        or rel.endswith(_VENDOR_JS_SUFFIXES)
+    )
 
 
 def _is_other_text(rel: str) -> bool:
     name = rel.rsplit("/", 1)[-1]
+    if name in _LOCKFILE_NAMES:
+        return False
     if name in ("requirements.txt", ".gitignore", "Dockerfile", "Makefile") or name.startswith(".env."):
         return True
+    if rel.endswith(".sql") and _SQL_BACKUP_RE.match(name):
+        return False
     return rel.endswith((".md", ".sh", ".toml", ".yml", ".yaml", ".txt", ".properties", ".sql"))
 
 
@@ -294,7 +406,7 @@ def _is_large_or_minified_bundle(
             return False
     if max_bytes > 0 and size > max_bytes:
         return True
-    if fname.endswith((".js", ".mjs", ".cjs", ".html", ".htm")) and size >= _MINIFIED_CHECK_MIN_BYTES:
+    if fname.endswith((*JS_EXTS, ".html", ".htm", ".css")) and size >= _MINIFIED_CHECK_MIN_BYTES:
         try:
             with open(abs_fp, "rb") as f:
                 sample = f.read(_MINIFIED_PROBE_BYTES).decode("utf-8", errors="replace")
@@ -358,12 +470,14 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
                 is_file = entry.is_file(follow_symlinks=False)
             except OSError:
                 continue
-            if not is_file:
+            if not is_file or name == ".git":
                 continue
             if matcher.is_ignored(rel, is_dir=False, active_rules=active_rules, skip_ancestor_checks=True):
                 # Spring services often gitignore application*.yml while @Value still names those keys.
                 if not _SPRING_CFG_RE.match(name) or matcher.is_excluded(rel, is_dir=False):
                     continue
+            if name.endswith(_IGNORED_TEMP_SUFFIXES) or name.endswith("~"):
+                continue
             try:
                 fsize = entry.stat(follow_symlinks=False).st_size
             except OSError:
@@ -374,21 +488,27 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
             out.all_files.append(abs_fp)
 
             if name.endswith(".py"):
+                if name.endswith(_GENERATED_PY_SUFFIXES):
+                    continue
                 if _is_test_py(rel):
                     out.py_test_files.append(abs_fp)
                 else:
                     out.py_files.append(abs_fp)
-            elif name.endswith((".html", ".htm", ".jinja", ".jinja2", ".gohtml", ".tmpl", ".templ", ".vue")):
+            elif name.endswith((*HTML_EXTS, ".vue")):
                 if not _is_robot_report(abs_fp, name):
                     out.html_files.append(abs_fp)
-            elif name.endswith((".jsp", ".jspx")):
+            elif name.endswith(JSP_EXTS):
                 out.jsp_files.append(abs_fp)
-            elif name.endswith((".ts", ".tsx", ".jsx", ".cts", ".mts")):
+            elif name.endswith(TS_EXTS):
+                if name.endswith(_GENERATED_JS_TS_SUFFIXES):
+                    continue
                 if _is_test_js_ts(rel):
                     out.ts_test_files.append(abs_fp)
                 else:
                     out.ts_files.append(abs_fp)
-            elif name.endswith((".js", ".mjs", ".cjs")):
+            elif name.endswith(JS_EXTS):
+                if name.endswith(_GENERATED_JS_TS_SUFFIXES):
+                    continue
                 if _is_test_js_ts(rel):
                     out.ts_test_files.append(abs_fp)
                 else:
@@ -402,14 +522,14 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
                     out.go_test_files.append(abs_fp)
                 else:
                     out.go_files.append(abs_fp)
-            elif name.endswith((".java", ".kt")):
+            elif name.endswith(JVM_EXTS):
                 if _is_test_java(rel, name):
                     out.java_test_files.append(abs_fp)
                 else:
                     out.java_files.append(abs_fp)
             elif _SPRING_CFG_RE.match(name):
                 out.spring_config_files.append(abs_fp)
-            elif name.endswith(".css"):
+            elif name.endswith(".css") and not name.endswith(".min.css"):
                 out.css_files.append(abs_fp)
             elif name in (".env.example", ".env.sample", ".env.template", ".env.local.example"):
                 out.env_files.append(abs_fp)

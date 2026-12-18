@@ -9,6 +9,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from code_map.core.cache import FileCache
+from code_map.core.constants import DEFAULT_API_PREFIXES
 from code_map.core.models import ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
 from code_map.frameworks.common import normalize_api_path
@@ -133,7 +134,7 @@ class _HTMLRequestParser(HTMLParser):
         self.rel = rel
         self.templ = rel.endswith(".templ")
         self.facts = facts
-        self.api_prefixes = api_prefixes or ("/api/",)
+        self.api_prefixes = api_prefixes or DEFAULT_API_PREFIXES
         self.inline_scripts: dict[int, list[str]] = defaultdict(list)
         self.in_script = False
 

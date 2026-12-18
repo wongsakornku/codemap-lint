@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import tempfile
+from pathlib import Path
 
 from code_map.config import load_config
 from code_map.core.engine import CodeMapEngine
@@ -196,3 +198,102 @@ class DiscoveryTests(FakeRepoTestCase):
         (self.root / "repo_b" / ".git").mkdir(parents=True)
         (self.root / ".git").mkdir()
         self.assertEqual(find_nested_git_repos(self.root), [])
+
+    def test_skips_sql_backup_dumps_but_keeps_migrations_and_schemas(self) -> None:
+        self.write("db/migrations/V001.sql", "CREATE TABLE items (id INT);\n")
+        self.write("migrations/001_backup_table.sql", "CREATE TABLE backup_log (id INT);\n")
+        self.write("data/seed.sql", "INSERT INTO items VALUES (1);\n")
+        self.write("data/backup_session_log_2026-01-15.sql", "INSERT INTO logs VALUES ('noise');\n")
+        self.write("dumps/prod.dump.sql", "INSERT INTO items VALUES (2);\n")
+        self.write("backups/session_backup_2026-01-01.sql", "INSERT INTO logs VALUES ('old');\n")
+
+        disc = discover_files(self.root, load_config(self.root))
+        other_rels = {rel_path(p, self.root) for p in disc.other_files}
+        self.assertEqual(
+            other_rels,
+            {"db/migrations/V001.sql", "migrations/001_backup_table.sql", "data/seed.sql"},
+        )
+
+    def test_respects_git_info_exclude_with_git_precedence(self) -> None:
+        self.write(".git/info/exclude", "scratch_notes.md\n*.log\n")
+        self.write(".gitignore", "!keep.log\n")
+        self.write("src/app.py", "def run():\n    return 1\n")
+        self.write("scratch_notes.md", "# local\n")
+        self.write("debug.log", "ignored log\n")
+        self.write("keep.log", "kept log\n")
+
+        disc = discover_files(self.root, load_config(self.root))
+        all_rels = {rel_path(p, self.root) for p in disc.all_files}
+        self.assertEqual(all_rels, {".gitignore", "keep.log", "src/app.py"})
+
+    def test_respects_git_info_exclude_in_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as git_tmp:
+            main_git = Path(git_tmp) / "main_git"
+            wt_git = main_git / "worktrees" / "wt1"
+            (main_git / "info").mkdir(parents=True)
+            wt_git.mkdir(parents=True)
+            (main_git / "info" / "exclude").write_text("local_draft.md\n", encoding="utf-8")
+            (wt_git / "commondir").write_text("../..\n", encoding="utf-8")
+
+            self.write(".git", f"gitdir: {wt_git}\n")
+            self.write("src/app.py", "def run():\n    return 1\n")
+            self.write("local_draft.md", "# draft\n")
+
+            disc = discover_files(self.root, load_config(self.root))
+            all_rels = {rel_path(p, self.root) for p in disc.all_files}
+            self.assertEqual(all_rels, {"src/app.py"})
+
+    def test_skips_extra_ignored_dirs_lockfiles_generated_temp_and_min_css(self) -> None:
+        self.write("src/app.py", "def ok():\n    return 1\n")
+        self.write("src/styles.css", "body { color: #111; }\n")
+        self.write("static/theme.min.css", "body{color:#111}\n")
+        self.write("static/app.js", "function ok() {}\n")
+        self.write("third_party/lib.js", "function thirdParty() {}\n")
+        self.write("static/vendor.chunk.js", "function chunked() {}\n")
+
+        # Ignored IDE/report/notebook directories
+        self.write(".idea/workspace.xml", "<project/>\n")
+        self.write("playwright-report/index.html", "<html></html>\n")
+        self.write(".ipynb_checkpoints/nb.py", "x = 1\n")
+
+        # Lockfiles
+        self.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
+        self.write("uv.lock", "version = 1\n")
+
+        # Generated protobuf files
+        self.write("proto/service_pb2.py", "class Msg: pass\n")
+        self.write("proto/service_pb2_grpc.py", "class Stub: pass\n")
+        self.write("proto/client_pb.ts", "export const Client = {};\n")
+        self.write("proto/client_pb.js", "export const Client = {};\n")
+
+        # Temp / backup / sourcemap files
+        self.write("static/app.js.map", "{}\n")
+        self.write("static/style.css.map", "{}\n")
+        self.write("notes.md.bak", "old\n")
+        self.write("draft.py~", "x = 1\n")
+        self.write(".view.py.swp", "swap\n")
+
+        disc = discover_files(self.root, load_config(self.root))
+        all_rels = {rel_path(p, self.root) for p in disc.all_files}
+        py_rels = {rel_path(p, self.root) for p in disc.py_files}
+        ts_rels = {rel_path(p, self.root) for p in disc.ts_files}
+        js_nv_rels = {rel_path(p, self.root) for p in disc.js_non_vendor_files}
+        css_rels = {rel_path(p, self.root) for p in disc.css_files}
+        other_rels = {rel_path(p, self.root) for p in disc.other_files}
+
+        self.assertEqual(py_rels, {"src/app.py"})
+        self.assertEqual(ts_rels, set())
+        self.assertEqual(js_nv_rels, {"static/app.js"})
+        self.assertEqual(css_rels, {"src/styles.css"})
+        self.assertEqual(other_rels, set())
+        for skipped in (
+            ".idea/workspace.xml",
+            "playwright-report/index.html",
+            ".ipynb_checkpoints/nb.py",
+            "static/app.js.map",
+            "static/style.css.map",
+            "notes.md.bak",
+            "draft.py~",
+            ".view.py.swp",
+        ):
+            self.assertNotIn(skipped, all_rels)

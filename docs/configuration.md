@@ -51,7 +51,8 @@ js = { formatMoney = ["static/js/utils.js"] }
 
 [docs]
 files = ["AGENTS.md", "CLAUDE.md", ".cursorrules", "docs/**/*.md"]
-ignore_tokens = ["/health"]
+# Exact tokens or fnmatch glob patterns (e.g. "LLMWIKI/**") to skip in --check-docs
+ignore_tokens = ["/health", "LLMWIKI/**"]
 history_patterns = ["legacy_note"]
 
 [baseline]

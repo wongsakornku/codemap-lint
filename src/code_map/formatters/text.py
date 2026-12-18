@@ -5,6 +5,7 @@ from collections import defaultdict
 from itertools import islice
 from typing import Any
 
+from code_map.core.constants import DEFAULT_OUTPUT_LIMIT
 from code_map.core.engine import INFO_KEYS
 
 
@@ -49,7 +50,7 @@ def format_outline(res: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def format_find(res: dict[str, Any], limit: int = 40) -> str:
+def format_find(res: dict[str, Any], limit: int = DEFAULT_OUTPUT_LIMIT) -> str:
     lines = [f"# find: {res['query']}"]
     if res.get("error"):
         return lines[0] + "\n" + res["error"]

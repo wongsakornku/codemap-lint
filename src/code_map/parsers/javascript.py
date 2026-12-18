@@ -9,9 +9,17 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from code_map.core.cache import FileCache
+from code_map.core.constants import (
+    DEFAULT_API_PREFIXES,
+    DEFAULT_OUTPUT_LIMIT,
+    JS_EXTS,
+    JS_TS_EXTS,
+    TS_EXTS,
+)
 from code_map.core.models import ApiCall, HttpWrapper, LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
 from code_map.frameworks.common import join_url_prefix, normalize_api_path
+from code_map.parsers.common import cap_results, enclosing_fn, sub_limit
 from code_map.parsers.js_source import (
     JSSource,
     LiteralPositions,
@@ -20,7 +28,6 @@ from code_map.parsers.js_source import (
     regex_literal_end,
     resolve_module,
 )
-from code_map.parsers.python_ast import enclosing_fn
 from code_map.parsers.vue_sfc import vue_script_lines
 
 JS_CONTROL_KEYWORDS: frozenset[str] = frozenset(
@@ -161,29 +168,38 @@ def js_def(line: str) -> str:
     return ""
 
 
-def js_block_end(lines: list[str], start_idx: int, max_idx: int | None = None) -> int:
+def js_block_end(
+    lines: list[str],
+    start_idx: int,
+    max_idx: int | None = None,
+    cleaned: list[str] | None = None,
+) -> int:
     """Return 1-based end line for a JS block starting at 0-based start_idx."""
     limit = len(lines) if max_idx is None else min(len(lines), max_idx)
-    first_clean = _JS_LINE_STR_PAT.sub("", lines[start_idx])
+
+    def _clean(idx: int) -> str:
+        return cleaned[idx] if cleaned is not None else _JS_LINE_STR_PAT.sub("", lines[idx])
+
+    first_clean = _clean(start_idx)
     if "{" not in first_clean:
         if ";" in first_clean or "=>" in first_clean:
             return start_idx + 1
         for idx in range(start_idx + 1, limit):
             if js_def(lines[idx]):
                 return start_idx + 1
-            cleaned = _JS_LINE_STR_PAT.sub("", lines[idx])
-            if "{" in cleaned:
+            cur_clean = _clean(idx)
+            if "{" in cur_clean:
                 break
-            if ";" in cleaned:
+            if ";" in cur_clean:
                 return idx + 1
         else:
             return start_idx + 1
     depth = 0
     seen_open = False
     for idx in range(start_idx, limit):
-        cleaned = _JS_LINE_STR_PAT.sub("", lines[idx])
-        opens = cleaned.count("{")
-        closes = cleaned.count("}")
+        cur_clean = _clean(idx)
+        opens = cur_clean.count("{")
+        closes = cur_clean.count("}")
         if opens:
             seen_open = True
         depth += opens - closes
@@ -197,13 +213,19 @@ def js_fn_at(fp: str, lineno: int, cache: FileCache) -> str:
     spans = cache.get_js_spans(fp)
     if spans is None:
         lines = cache.read_lines(fp)
+        cleaned = [_JS_LINE_STR_PAT.sub("", line) for line in lines]
         spans = []
         for idx, line in enumerate(lines):
             name = js_def(line)
             if name:
-                spans.append((idx + 1, js_block_end(lines, idx), name))
+                spans.append((idx + 1, js_block_end(lines, idx, cleaned=cleaned), name))
         cache.set_js_spans(fp, spans)
     return enclosing_fn(spans, lineno)
+
+
+_JS_IIFE_PAT = re.compile(
+    r"^\s*[;!]?\s*\(\s*(?:async\s+)?(?:function\b[^)]*\)|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)"
+)
 
 
 def _is_class_or_obj_header(cleaned: str) -> bool:
@@ -213,10 +235,10 @@ def _is_class_or_obj_header(cleaned: str) -> bool:
 
 
 def outline_js(lines: list[str]) -> list[OutlineItem]:
-    """Extract top-level JS functions, classes, objects, and class/object methods."""
+    """Extract top-level JS functions, classes, objects, and class/object methods (including IIFE wrappers)."""
     items: list[OutlineItem] = []
     brace_depth = 0
-    containers: list[tuple[int, str]] = []  # (body_depth, "class_or_obj" | "fn")
+    containers: list[tuple[int, str]] = []  # (body_depth, "class_or_obj" | "fn" | "iife")
     pending: tuple[int, str] | None = None
     in_block = False
 
@@ -229,8 +251,9 @@ def outline_js(lines: list[str]) -> list[OutlineItem]:
             containers.append((brace_depth, pending[1]))
             pending = None
 
-        allow_decl = (brace_depth == 0) or (
-            brace_depth == 1 and bool(containers) and containers[-1][1] == "class_or_obj"
+        base_depth = containers[0][0] if (containers and containers[0][1] == "iife") else 0
+        allow_decl = (brace_depth == base_depth) or (
+            brace_depth == base_depth + 1 and bool(containers) and containers[-1][1] == "class_or_obj"
         )
         name = js_def(code_line) if allow_decl else ""
         if name:
@@ -241,19 +264,26 @@ def outline_js(lines: list[str]) -> list[OutlineItem]:
         if delta > 0:
             new_depth = brace_depth + delta
             if name:
-                kind = "class_or_obj" if (brace_depth == 0 and _is_class_or_obj_header(cleaned)) else "fn"
+                kind = "class_or_obj" if (brace_depth == base_depth and _is_class_or_obj_header(cleaned)) else "fn"
                 containers.append((new_depth, kind))
                 pending = None
+            elif pending is not None and brace_depth == pending[0]:
+                containers.append((new_depth, pending[1]))
+                pending = None
             elif brace_depth == 0:
-                containers.append((new_depth, "fn"))
-        elif name and brace_depth == 0 and "{" not in cleaned and ";" not in cleaned and "=>" not in cleaned:
-            pending = (brace_depth, "class_or_obj" if _is_class_or_obj_header(cleaned) else "fn")
+                kind = "iife" if _JS_IIFE_PAT.match(cleaned) else "fn"
+                containers.append((new_depth, kind))
+        elif "{" not in cleaned and ";" not in cleaned:
+            if name and brace_depth == base_depth and "=>" not in cleaned:
+                pending = (brace_depth, "class_or_obj" if _is_class_or_obj_header(cleaned) else "fn")
+            elif brace_depth == 0 and _JS_IIFE_PAT.match(cleaned):
+                pending = (brace_depth, "iife")
 
         brace_depth = max(0, brace_depth + delta)
     return items
 
 
-def api_refs_in_line(line: str, api_prefixes: tuple[str, ...] = ("/api/",)) -> list[tuple[str, int, str]]:
+def api_refs_in_line(line: str, api_prefixes: tuple[str, ...] = DEFAULT_API_PREFIXES) -> list[tuple[str, int, str]]:
     """Return [(path, match_start, via)] for API URL literals on one line."""
     if not any(p in line for p in api_prefixes):
         return []
@@ -964,12 +994,12 @@ def find_js_symbols(
     files: list[str],
     root: Path,
     cache: FileCache,
-    limit: int = 40,
+    limit: int = DEFAULT_OUTPUT_LIMIT,
     exclude_keys: set[str] | None = None,
     exact: bool = False,
     case_sensitive: bool = False,
     covered_locs: set[tuple[str, int]] | None = None,
-    api_prefixes: tuple[str, ...] = ("/api/",),
+    api_prefixes: tuple[str, ...] = DEFAULT_API_PREFIXES,
 ) -> dict[str, Any]:
     """Search JS/TS/HTML files for function defs, calls, property reads, object keys, and string literals."""
     from code_map.parsers.typescript import match_multiline_ts_arrow, ts_def
@@ -995,8 +1025,8 @@ def find_js_symbols(
     for fp in files:
         rel = rel_path(fp, root)
         is_vue = fp.endswith(".vue")
-        is_ts = is_vue or fp.endswith((".ts", ".tsx", ".jsx", ".cts", ".mts"))
-        is_js_like = is_ts or fp.endswith((".js", ".mjs", ".cjs"))
+        is_ts = is_vue or fp.endswith(TS_EXTS)
+        is_js_like = is_ts or fp.endswith(JS_EXTS)
         lines = vue_script_lines(cache.read_text(fp)) if is_vue else cache.read_lines(fp)
         in_block = False
         for lineno, raw_line in enumerate(lines, 1):
@@ -1037,7 +1067,7 @@ def find_js_symbols(
         for fp in files:
             rel = rel_path(fp, root)
             is_vue = fp.endswith(".vue")
-            is_js_like = is_vue or fp.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".cts", ".mts"))
+            is_js_like = is_vue or fp.endswith(JS_TS_EXTS)
             in_block = False
             scan_lines = vue_script_lines(cache.read_text(fp)) if is_vue else cache.read_lines(fp)
             for lineno, raw_line in enumerate(scan_lines, 1):
@@ -1056,28 +1086,14 @@ def find_js_symbols(
             for item in bucket:
                 covered_locs.add((item["file"], item["line"]))
 
-    def _cap(items: list[dict[str, Any]], lim: int, label: str, trunc: dict[str, int]) -> list[dict[str, Any]]:
-        ordered = sorted(
-            items,
-            key=lambda x: (
-                0 if str(x.get("name", "")) == query else (1 if str(x.get("name", "")).lower() == q else 2),
-                x["file"],
-                x["line"],
-            ),
-        )
-        if lim <= 0 or len(ordered) <= lim:
-            return ordered
-        trunc[label] = len(ordered) - lim
-        return ordered[:lim]
-
     trunc: dict[str, int] = {}
-    props_lim = 0 if limit <= 0 else (60 if limit == 40 else limit)
+    props_lim = sub_limit(limit, 60)
     return {
-        "definitions": _cap(defs, limit, "js_defs", trunc),
-        "calls": _cap(calls, limit, "js_calls", trunc),
-        "str_refs": _cap(str_refs, limit, "js_str_refs", trunc),
-        "props": _cap(props, props_lim, "js_props", trunc),
-        "obj_keys": _cap(obj_keys, limit, "js_obj_keys", trunc),
+        "definitions": cap_results(defs, limit, "js_defs", trunc, q=q, raw_query=query, match_short=False),
+        "calls": cap_results(calls, limit, "js_calls", trunc, q=q, raw_query=query, match_short=False),
+        "str_refs": cap_results(str_refs, limit, "js_str_refs", trunc, q=q, raw_query=query, match_short=False),
+        "props": cap_results(props, props_lim, "js_props", trunc, q=q, raw_query=query, match_short=False),
+        "obj_keys": cap_results(obj_keys, limit, "js_obj_keys", trunc, q=q, raw_query=query, match_short=False),
         "truncated": trunc,
     }
 

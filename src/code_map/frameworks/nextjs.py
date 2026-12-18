@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from code_map.core.cache import FileCache
+from code_map.core.constants import DEFAULT_API_PREFIXES, HTTP_VERBS
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import normalize_api_path
@@ -13,11 +14,11 @@ from code_map.parsers.js_source import JSSource, is_identifier
 
 PAGES_API_RE = re.compile(r"(?:^|/)pages/(api/.+)(?<!\.d)\.(?:tsx?|jsx?|mjs)$")
 NEXT_ROUTE_FILE_RE = re.compile(r"(?:^|/)app/(?:(.+)/)?route\.(?:ts|tsx|js|mjs)$")
-_HTTP_VERBS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+_HTTP_VERBS = HTTP_VERBS
 _ROUTE_GROUP_RE = re.compile(r"^\([^)]+\)$")
 
 
-def nextjs_route_path(rel: str, api_prefixes: tuple[str, ...] = ("/api/",)) -> str | None:
+def nextjs_route_path(rel: str, api_prefixes: tuple[str, ...] = DEFAULT_API_PREFIXES) -> str | None:
     """Convert a Next.js file path into an API URL path, or None if not an API route."""
     norm_rel = rel.replace("\\", "/")
     m = NEXT_ROUTE_FILE_RE.search(norm_rel)
@@ -29,7 +30,7 @@ def nextjs_route_path(rel: str, api_prefixes: tuple[str, ...] = ("/api/",)) -> s
         return None
     segs = [s for s in raw_sub.split("/") if s and not _ROUTE_GROUP_RE.match(s)]
     url_path = "/" + "/".join(segs) if segs else "/"
-    for pref in api_prefixes or ("/api/",):
+    for pref in api_prefixes or DEFAULT_API_PREFIXES:
         trimmed = pref.rstrip("/")
         if url_path == trimmed or url_path.startswith(trimmed + "/"):
             return url_path

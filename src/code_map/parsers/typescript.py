@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from code_map.core.cache import FileCache
+from code_map.core.constants import HTTP_VERBS
 from code_map.core.models import LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
 from code_map.parsers.javascript import (
@@ -21,7 +22,7 @@ from code_map.parsers.javascript import (
 )
 from code_map.parsers.js_source import LiteralPositions
 
-_HTTP_VERBS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+_HTTP_VERBS = HTTP_VERBS
 
 _TS_FN_PAT = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\("

@@ -7,10 +7,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from code_map.core.cache import FileCache
+from code_map.core.constants import DEFAULT_OUTPUT_LIMIT
 from code_map.core.models import LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
+from code_map.parsers.common import cap_results, enclosing_fn, exact_text_pattern, sub_limit
 
 _ATTR_FUNCS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
+_LEAF_AST_NODES = frozenset({ast.Constant, ast.Name, ast.Import, ast.ImportFrom, ast.Load, ast.Store, ast.Del})
 _TOP_DEF_PAT = re.compile(r"^(?:async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 _DICT_GET_PAT = re.compile(r"""(?:\b[A-Za-z_][A-Za-z0-9_]*|\))\.get\(\s*["']([a-zA-Z0-9_]+)["']""")
 _ENV_READ_PAT = re.compile(
@@ -49,52 +52,6 @@ def _fn_spans(fp: str, cache: FileCache) -> list[tuple[int, int, str]]:
         ),
         key=lambda t: (t[0], -t[1]),
     )
-
-
-def enclosing_fn(spans: list[tuple[int, int, str]], lineno: int) -> str:
-    name = ""
-    for a, b, n in spans:
-        if a <= lineno <= b:
-            name = n
-    return name
-
-
-def exact_text_pattern(query: str, case_sensitive: bool = False) -> re.Pattern[str]:
-    """Build a whole-word/token regex for --exact text/string matches."""
-    left = r"(?<!\w)" if query and (query[0].isalnum() or query[0] == "_") else ""
-    right = r"(?!\w)" if query and (query[-1].isalnum() or query[-1] == "_") else ""
-    return re.compile(left + re.escape(query) + right, 0 if case_sensitive else re.I)
-
-
-def _cap(
-    items: list[dict[str, Any]],
-    limit: int,
-    label: str,
-    trunc: dict[str, int],
-    q: str = "",
-    raw_query: str = "",
-) -> list[dict[str, Any]]:
-    def _rank(item: dict[str, Any]) -> int:
-        full = str(item.get("name", ""))
-        short = full.rsplit(".", 1)[-1]
-        if raw_query and (full == raw_query or short == raw_query):
-            return 0
-        if q and (full.lower() == q or short.lower() == q):
-            return 1
-        return 2
-
-    ordered = sorted(
-        items,
-        key=lambda x: (
-            _rank(x),
-            x["file"],
-            x.get("line", 0),
-        ),
-    )
-    if limit <= 0 or len(ordered) <= limit:
-        return ordered
-    trunc[label] = len(ordered) - limit
-    return ordered[:limit]
 
 
 def _strip_py_comment(line: str) -> str:
@@ -160,7 +117,7 @@ def find_python_symbols(
     files: list[str],
     root: Path,
     cache: FileCache,
-    limit: int = 40,
+    limit: int = DEFAULT_OUTPUT_LIMIT,
     exclude_dict_keys: set[str] | None = None,
     exact: bool = False,
     case_sensitive: bool = False,
@@ -390,8 +347,9 @@ def find_python_symbols(
                         seen_imports.add(isig)
                         imports.append({"name": label, "file": rel, "line": node.lineno})  # type: ignore[attr-defined]
 
-            for child in iter_children(node):
-                stack.append((child, child_cls))
+            if cls not in _LEAF_AST_NODES:
+                for child in iter_children(node):
+                    stack.append((child, child_cls))
 
         for snode in str_candidates:
             if id(snode) in consumed:
@@ -429,20 +387,20 @@ def find_python_symbols(
             for item in bucket:
                 covered_locs.add((item["file"], item["line"]))
 
-    calls_lim = 0 if limit <= 0 else (60 if limit == 40 else limit)
-    const_lim = 0 if limit <= 0 else (60 if limit == 40 else limit)
-    str_lim = 0 if limit <= 0 else (30 if limit == 40 else limit)
+    calls_lim = sub_limit(limit, 60)
+    const_lim = sub_limit(limit, 60)
+    str_lim = sub_limit(limit, 30)
     trunc: dict[str, int] = {}
     return {
-        "definitions": _cap(defs, limit, "py_defs", trunc, q=q, raw_query=query),
-        "calls": _cap(calls, calls_lim, "py_calls", trunc, q=q, raw_query=query),
-        "attrs": _cap(attrs, limit, "py_attrs", trunc, q=q, raw_query=query),
-        "const_refs": _cap(const_refs, const_lim, "py_const_refs", trunc, q=q, raw_query=query),
-        "dict_keys": _cap(dict_keys, limit, "py_dict_keys", trunc, q=q, raw_query=query),
-        "args": _cap(args, limit, "py_args", trunc, q=q, raw_query=query),
-        "strings": _cap(strs, str_lim, "py_strings", trunc),
-        "imports": _cap(imports, limit, "py_imports", trunc, q=q, raw_query=query),
-        "sql_refs": _cap(sql_refs, limit, "py_sql_refs", trunc, q=q, raw_query=query),
+        "definitions": cap_results(defs, limit, "py_defs", trunc, q=q, raw_query=query),
+        "calls": cap_results(calls, calls_lim, "py_calls", trunc, q=q, raw_query=query),
+        "attrs": cap_results(attrs, limit, "py_attrs", trunc, q=q, raw_query=query),
+        "const_refs": cap_results(const_refs, const_lim, "py_const_refs", trunc, q=q, raw_query=query),
+        "dict_keys": cap_results(dict_keys, limit, "py_dict_keys", trunc, q=q, raw_query=query),
+        "args": cap_results(args, limit, "py_args", trunc, q=q, raw_query=query),
+        "strings": cap_results(strs, str_lim, "py_strings", trunc),
+        "imports": cap_results(imports, limit, "py_imports", trunc, q=q, raw_query=query),
+        "sql_refs": cap_results(sql_refs, limit, "py_sql_refs", trunc, q=q, raw_query=query),
         "truncated": trunc,
     }
 
@@ -512,9 +470,12 @@ def extract_python_facts(
     root: Path,
     cache: FileCache,
     config: ProjectConfig,
+    *,
+    mode: str = "check",
 ) -> LayerFacts:
     """Extract env reads, top-level defs, and (if configured) static settings reads/uses."""
     facts = LayerFacts()
+    need_full = mode == "check"
     known_keys, source_files = extract_static_setting_keys(root, cache, config)
     facts.config_defs.update(known_keys)
 
@@ -523,14 +484,14 @@ def extract_python_facts(
         escaped = "|".join(re.escape(g) for g in config.settings.strict_getters)
         strict_pat = re.compile(rf"""(?:{escaped})\(\s*(?:[^,)]+,\s*)?["']([a-zA-Z0-9_]+)["']""")
 
-    collect_top_defs = bool(config.duplicate_helpers.python)
+    collect_top_defs = need_full and bool(config.duplicate_helpers.python)
     prefix_texts: list[str] = []
     non_source_texts: list[str] = []
 
     for fp in files:
         rel = rel_path(fp, root)
         src = cache.read_text(fp)
-        if known_keys:
+        if need_full and known_keys:
             prefix_texts.append(src)
 
         has_env_hint = "environ" in src or "getenv" in src or "ENV_VARS" in src or "_env_" in src
@@ -568,17 +529,18 @@ def extract_python_facts(
                         facts.config_reads.setdefault(key, []).append(
                             {"file": rel, "line": lineno, "fn": enclosing_fn(spans, lineno), "via": "dict"}
                         )
-                    elif len(key) >= 8 and "_" in key:
+                    elif need_full and len(key) >= 8 and "_" in key:
                         facts.config_typo_candidates.setdefault(key, []).append(Location(rel, lineno))
 
-            if rel not in source_files:
-                non_source_texts.append(src)
-            else:
-                tree = cache.parse_ast(fp)
-                if isinstance(tree, ast.Module):
-                    non_source_texts.extend(_collect_func_strings(tree))
+            if need_full:
+                if rel not in source_files:
+                    non_source_texts.append(src)
+                else:
+                    tree = cache.parse_ast(fp)
+                    if isinstance(tree, ast.Module):
+                        non_source_texts.extend(_collect_func_strings(tree))
 
-    if known_keys:
+    if need_full and known_keys:
         blob = "\n".join(non_source_texts)
         prefixes = set(re.findall(r"""f["']([a-z][a-z0-9_]*_)\{""", "\n".join(prefix_texts)))
         quoted = set(re.findall(r"""["'`]([a-z][a-z0-9_]*)["'`]""", blob))

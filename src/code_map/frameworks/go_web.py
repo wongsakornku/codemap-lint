@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from code_map.core.cache import FileCache
+from code_map.core.constants import HTTP_VERBS
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import join_url_prefix, normalize_api_path, route_service_for
@@ -34,7 +35,7 @@ _ROUTER_TYPES = {
     "fiber": {"App", "Router", "Group"},
     "http": {"ServeMux"},
 }
-_HTTP_VERBS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT", "TRACE"}
+_HTTP_VERBS = HTTP_VERBS | {"CONNECT", "TRACE"}
 _HTTP_PATTERN = re.compile(r"(?:(?P<method>[A-Z]+)[ \t]+)?(?:[^/\s]+)?(?P<path>/\S*)\Z")
 _MODULE_PATH = re.compile(r'^\s*module[ \t]+(?:"([^"]+)"|([^\s"]+))', re.MULTILINE)
 RouterId = tuple[str, int]

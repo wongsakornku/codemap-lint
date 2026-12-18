@@ -7,6 +7,14 @@ from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from code_map.core.constants import (
+    CONFIG_FILENAME,
+    DEFAULT_API_PREFIXES,
+    DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_OUTPUT_LIMIT,
+    JS_TS_EXTS,
+    PYPROJECT_FILENAME,
+)
 from code_map.core.models import (
     DocsConfig,
     DuplicateHelpersConfig,
@@ -29,9 +37,9 @@ def _str_tuple(val: Any, default: tuple[str, ...] = ()) -> tuple[str, ...]:
 def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
     proj = raw.get("project") or {}
     exclude = _str_tuple(proj.get("exclude"))
-    api_prefixes = _str_tuple(proj.get("api_prefixes"), default=("/api/",))
+    api_prefixes = _str_tuple(proj.get("api_prefixes"), default=DEFAULT_API_PREFIXES)
     raw_max_bytes = proj.get("max_file_bytes")
-    max_file_bytes = int(raw_max_bytes) if isinstance(raw_max_bytes, int) and not isinstance(raw_max_bytes, bool) and raw_max_bytes >= 0 else 512 * 1024
+    max_file_bytes = int(raw_max_bytes) if isinstance(raw_max_bytes, int) and not isinstance(raw_max_bytes, bool) and raw_max_bytes >= 0 else DEFAULT_MAX_FILE_BYTES
 
     st_raw = raw.get("settings") or {}
     settings = SettingsConfig(
@@ -98,7 +106,7 @@ def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
     output = raw.get("output", {})
     if not isinstance(output, dict) or any(key != "limit" for key in output):
         raise ValueError("output must be a table with an optional limit")
-    output_limit = output.get("limit", 40)
+    output_limit = output.get("limit", DEFAULT_OUTPUT_LIMIT)
     if type(output_limit) is not int or output_limit < 0:
         raise ValueError("output.limit must be a non-negative integer")
 
@@ -116,7 +124,7 @@ def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
         relative = PurePosixPath(module)
         if (
             relative.is_absolute() or ".." in relative.parts or "\\" in module
-            or relative.suffix not in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+            or relative.suffix not in JS_TS_EXTS
         ):
             raise ValueError("wrappers.http module must be a project-relative JS or TS file")
         if type(method_arg) is not int or type(path_arg) is not int or min(method_arg, path_arg) < 0 or method_arg == path_arg:
@@ -157,15 +165,15 @@ def load_config(root: Path, config_path: Path | None = None) -> ProjectConfig:
     if config_path is not None:
         with open(config_path, "rb") as f:
             data = tomllib.load(f)
-        if config_path.name == "pyproject.toml":
+        if config_path.name == PYPROJECT_FILENAME:
             data = _pyproject_section(data) or {}
         return replace(_parse_config_dict(data), source=config_path.resolve())
 
-    codemap_toml = root / ".codemap.toml"
+    codemap_toml = root / CONFIG_FILENAME
     if codemap_toml.is_file():
         return load_config(root, config_path=codemap_toml)
 
-    pyproject = root / "pyproject.toml"
+    pyproject = root / PYPROJECT_FILENAME
     if pyproject.is_file():
         with open(pyproject, "rb") as f:
             data = tomllib.load(f)

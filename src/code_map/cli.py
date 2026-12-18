@@ -9,11 +9,8 @@ from typing import Any, NoReturn
 
 from code_map import __version__
 from code_map.config import load_config
-from code_map.core.engine import ERROR_KEYS, INFO_KEYS, CodeMapEngine
 from code_map.discovery import find_project_root
 from code_map.formatters.json_fmt import format_json
-from code_map.formatters.text import format_check, format_check_docs, format_find, format_outline
-from code_map.self_update import run_self_update
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -113,6 +110,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "update":
         if _update_mixed(args):
             return _input_error("update takes no other options", args.as_json)
+        from code_map.self_update import run_self_update
+
         return run_self_update()
 
     if args.kind and not args.find:
@@ -151,28 +150,48 @@ def main(argv: list[str] | None = None) -> int:
             for rule in config.http_wrappers:
                 print(f"wrapper: {rule.module}:{rule.symbol} (method_arg={rule.method_arg}, path_arg={rule.path_arg})")
         return 0
+    from code_map.core.engine import ERROR_KEYS, INFO_KEYS, CodeMapEngine
+
     engine = CodeMapEngine(root, config=config)
 
     if args.check_docs is not None:
         res = engine.check_docs(args.check_docs or None)
-        print(format_json(res) if args.as_json else format_check_docs(res))
+        if args.as_json:
+            print(format_json(res))
+        else:
+            from code_map.formatters.text import format_check_docs
+
+            print(format_check_docs(res))
         if res.get("missing_docs"):
             return 2
         return 1 if res.get("missing") else 0
 
     if args.outline:
         res = engine.outline(args.outline)
-        print(format_json(res) if args.as_json else format_outline(res))
+        if args.as_json:
+            print(format_json(res))
+        else:
+            from code_map.formatters.text import format_outline
+
+            print(format_outline(res))
         return 1 if res.get("error") else 0
 
     if args.find:
         queries = [q.strip() for q in args.find.split(",") if q.strip()] or [args.find]
-        results = engine.find_many(queries, limit=limit, exact=args.exact, case_sensitive=args.case_sensitive)
+        results = engine.find_many(
+            queries,
+            limit=limit,
+            exact=args.exact,
+            case_sensitive=args.case_sensitive,
+            kinds=args.kind,
+        )
         if args.kind:
             results = [_select_kinds(r, args.kind) for r in results]
         if args.as_json:
             print(format_json(results if len(results) > 1 else results[0]))
         else:
+            from code_map.formatters.text import format_find
+
             print("\n".join(format_find(r, limit=limit) for r in results))
         return 1 if any(r.get("error") for r in results) else 0
 
@@ -181,7 +200,12 @@ def main(argv: list[str] | None = None) -> int:
     has_errors = any(bool(res.get(k)) for k in ERROR_KEYS)
     has_info = any(bool(res.get(k)) for k in INFO_KEYS)
     out_res = {k: v for k, v in res.items() if k not in INFO_KEYS and k != "coverage"} if args.errors_only else res
-    print(format_json(out_res) if args.as_json else format_check(out_res, info_limit=limit))
+    if args.as_json:
+        print(format_json(out_res))
+    else:
+        from code_map.formatters.text import format_check
+
+        print(format_check(out_res, info_limit=limit))
     if has_errors or (args.strict and has_info):
         return 1
     return 0

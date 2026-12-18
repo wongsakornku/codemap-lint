@@ -208,3 +208,28 @@ def route_service_for(rel: str, config: ProjectConfig) -> str:
         if any(fnmatch.fnmatch(rel, pattern) for pattern in service.route_files):
             return service.name
     return ""
+
+
+def ast_const_str(node: ast.AST | None) -> str | None:
+    """Return string value if `node` is an `ast.Constant` holding a `str`."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def ast_kw_str(call: ast.Call, name: str) -> str | None:
+    """Return the constant string value of keyword argument `name` on an AST call."""
+    for kw in call.keywords:
+        if kw.arg == name:
+            return ast_const_str(kw.value)
+    return None
+
+
+def ast_methods_kw(call: ast.Call, default: str = "GET") -> str:
+    """Extract comma-separated uppercase HTTP methods from a `methods=[...]` keyword."""
+    for kw in call.keywords:
+        if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
+            ms = [elt.value.upper() for elt in kw.value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)]
+            if ms:
+                return ",".join(ms)
+    return default

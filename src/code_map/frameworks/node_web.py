@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Iterator, NamedTuple
 
 from code_map.core.cache import FileCache
+from code_map.core.constants import HTTP_VERBS
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import join_url_prefix, normalize_api_path, route_service_for
@@ -17,7 +18,7 @@ from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_ide
 
 _PACKAGES = ("express", "fastify", "hono")
 _QUOTED_PACKAGES = tuple(f"{q}{p}{q}" for p in _PACKAGES for q in ("'", '"', "`"))
-_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "all"}
+_METHODS = frozenset(v.lower() for v in HTTP_VERBS) | {"all"}
 
 
 def _maybe_imports_framework(src: str) -> bool:

@@ -6,6 +6,8 @@ import re
 from collections.abc import Collection, Iterator
 from typing import NamedTuple
 
+from code_map.core.constants import JS_TS_EXTS
+
 IDENT = r"[A-Za-z_$][\w$]*"
 _TOKEN = re.compile(
     r"""(?P<comment>//[^\n]*|/\*[\s\S]*?(?:\*/|\Z))"""
@@ -190,9 +192,6 @@ class JSSource:
             yield ModuleBinding(self.text(start + 2), module, "*")
 
 
-_EXTENSIONS = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".jsx")
-
-
 def resolve_module(rel: str, specifier: str, sources: Collection[str]) -> str:
     if not specifier.startswith(("./", "../")):
         return ""
@@ -203,8 +202,8 @@ def resolve_module(rel: str, specifier: str, sources: Collection[str]) -> str:
     rewritten = {".js": (".ts", ".tsx"), ".mjs": (".mts",), ".cjs": (".cts",)}
     for candidate in (
         *(stem + ext for ext in rewritten.get(suffix, ())),
-        *(base + ext for ext in _EXTENSIONS),
-        *(base + "/index" + ext for ext in _EXTENSIONS),
+        *(base + ext for ext in JS_TS_EXTS),
+        *(base + "/index" + ext for ext in JS_TS_EXTS),
     ):
         if candidate in sources:
             return candidate

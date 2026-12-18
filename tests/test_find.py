@@ -364,3 +364,72 @@ class FindTests(FakeRepoTestCase):
         fn_res = engine.find("formatWidget", exact=True)
         self.assertEqual([d["name"] for d in fn_res["js"]["definitions"]], ["formatWidget"])
         self.assertEqual([(c["file"], c["line"]) for c in fn_res["js"]["calls"]], [("src/types.ts", 10)])
+
+    def test_find_resolves_js_enclosing_fn_lazily_without_scanning_unrelated_js(self) -> None:
+        self.write("app.py", "def py_only_target():\n    return 1\n")
+        js_fp = self.write(
+            "static/dashboard.js",
+            """
+            export function refreshPanel() {
+              return fetch('/api/panel');
+            }
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+
+        py_res = engine.find("py_only_target", exact=True)
+        self.assertEqual([d["name"] for d in py_res["python"]["definitions"]], ["py_only_target"])
+        self.assertIsNone(engine.cache.get_js_spans(str(js_fp)))
+
+        route_res = engine.find("/api/panel", exact=True)
+        self.assertEqual(route_res["fetches"][0]["fn"], "refreshPanel")
+        self.assertIsNotNone(engine.cache.get_js_spans(str(js_fp)))
+
+        fn_res = engine.find("refreshPanel", exact=True)
+        self.assertEqual(fn_res["fetches"][0]["raw"], "/api/panel")
+
+    def test_find_with_non_text_kinds_skips_other_and_test_reads(self) -> None:
+        self.write("app.py", "def target_sym():\n    return 1\n")
+        test_fp = self.write("tests/test_app.py", "def test_target():\n    assert target_sym() == 1\n")
+        note_fp = self.write("docs/notes.md", "Mentions `target_sym`.\n")
+        engine = CodeMapEngine(self.root)
+
+        res = engine.find("target_sym", kinds=("definition",))
+        self.assertEqual([d["name"] for d in res["python"]["definitions"]], ["target_sym"])
+        self.assertEqual(res["tests"], [])
+        self.assertEqual(res["other"], [])
+        self.assertNotIn(str(test_fp), engine.cache._text)
+        self.assertNotIn(str(note_fp), engine.cache._text)
+
+    def test_find_prefilters_html_env_shell_while_preserving_dom_and_settings(self) -> None:
+        self.write(".codemap.toml", '[settings]\nsources = ["settings.py:DEFAULTS"]\n')
+        self.write("settings.py", 'DEFAULTS = {"grid_limit": 5}\n')
+        self.write("app.py", "def py_worker():\n    return 1\n")
+        self.write("templates/panel.html", '<button id="btn-run" onclick="runPanel()">Go</button>\n')
+        unrelated_html = self.write("templates/other.html", "<div>empty</div>\n")
+        self.write(".env.example", "GRID_TOKEN=\n")
+        self.write("run.sh", "echo $GRID_TOKEN\n")
+        engine = CodeMapEngine(self.root)
+
+        py_res = engine.find("py_worker", exact=True)
+        self.assertEqual([d["name"] for d in py_res["python"]["definitions"]], ["py_worker"])
+        # Prefilter read text of other.html once, but never splitlines/parsed HTML facts for it
+        self.assertNotIn(str(unrelated_html), engine.cache._lines)
+
+        dom_res = engine.find("#btn-run", exact=True)
+        self.assertIn("btn-run", dom_res["dom_ids"])
+        self.assertEqual(engine.find("runPanel", exact=True)["onclicks"]["runPanel"][0]["file"], "templates/panel.html")
+        self.assertIn("GRID_TOKEN", engine.find("GRID_TOKEN", exact=True)["env"])
+        self.assertIn("grid_limit", engine.find("grid_limit", exact=True)["settings_decl"])
+
+    def test_find_skips_vendor_and_minified_js_files(self) -> None:
+        self.write("static/app.js", "function renderWidget() { return 1; }\n")
+        self.write("static/vendor/lib.js", "function renderWidget() { return 2; }\n")
+        self.write("static/app.min.js", "function renderWidget() { return 3; }\n")
+        engine = CodeMapEngine(self.root)
+
+        res = engine.find("renderWidget", exact=True)
+        def_files = {d["file"] for d in res["js"]["definitions"]}
+        self.assertEqual(def_files, {"static/app.js"})
+        self.assertEqual(res["text"], [])
+        self.assertEqual(res["unclassified"], [])

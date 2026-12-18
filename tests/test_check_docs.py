@@ -121,3 +121,50 @@ class CheckDocsTests(FakeRepoTestCase):
         res = CodeMapEngine(wt_root).check_docs()
         self.assertEqual(res["docs_checked"], ["AGENTS.md"])
         self.assertEqual(res["missing"], [])
+
+    def test_ignores_mcp_tools_and_supports_glob_ignore_tokens(self) -> None:
+        self.write(
+            ".codemap.toml",
+            """
+            [docs]
+            ignore_tokens = ["LLMWIKI/**"]
+            """,
+        )
+        self.write("app.py", "def ok_fn():\n    return 1\n")
+        self.write(
+            "AGENTS.md",
+            """
+            Call `mcp__context7__query-docs` or `mcp__boardmark__create_task()` and read `LLMWIKI/notes/plan.md:12`.
+            Broken: `missing_dir/ghost.md`, `stale_symbol_name`.
+            """,
+        )
+
+        res = CodeMapEngine(self.root).check_docs()
+        got = {(m["kind"], m["missing"]) for m in res["missing"]}
+        self.assertEqual(got, {("path", "missing_dir/ghost.md"), ("name", "stale_symbol_name")})
+
+    def test_recognizes_code_and_test_module_stems_without_extension(self) -> None:
+        self.write("tests/test_billing_sync.py", "def test_ok():\n    assert True\n")
+        self.write("src/sync_worker.ts", "export const ok = 1;\n")
+        self.write(
+            "AGENTS.md",
+            "Run `test_billing_sync` and check `sync_worker`, not `test_deleted_module`.\n",
+        )
+
+        res = CodeMapEngine(self.root).check_docs()
+        got = {(m["kind"], m["missing"]) for m in res["missing"]}
+        self.assertEqual(got, {("name", "test_deleted_module")})
+
+    def test_recognizes_gitignored_runtime_files_on_disk_but_honors_excludes(self) -> None:
+        self.write(".gitignore", "*.json\n")
+        self.write(".codemap.toml", '[project]\nexclude = ["ignored_dir/**"]\n')
+        self.write("app/runtime_state.json", "{}\n")
+        self.write("ignored_dir/excluded_state.json", "{}\n")
+        self.write(
+            "AGENTS.md",
+            "Reads `runtime_state.json`, skips `excluded_state.json`, misses `missing_state.json`.\n",
+        )
+
+        res = CodeMapEngine(self.root).check_docs()
+        got = {(m["kind"], m["missing"]) for m in res["missing"]}
+        self.assertEqual(got, {("path", "excluded_state.json"), ("path", "missing_state.json")})

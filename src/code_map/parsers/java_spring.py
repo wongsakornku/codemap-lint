@@ -10,9 +10,10 @@ from typing import Any
 from xml.etree import ElementTree
 
 from code_map.core.cache import FileCache
+from code_map.core.constants import DEFAULT_OUTPUT_LIMIT
 from code_map.core.models import LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
-from code_map.parsers.python_ast import exact_text_pattern
+from code_map.parsers.common import cap_results, exact_text_pattern
 
 _SPRING_BUILTIN_PREFIXES = ("spring.", "server.", "logging.", "management.")
 
@@ -955,7 +956,7 @@ def find_java_symbols(
     files: list[str],
     root: Path,
     cache: FileCache,
-    limit: int = 40,
+    limit: int = DEFAULT_OUTPUT_LIMIT,
     exact: bool = False,
     case_sensitive: bool = False,
     covered_locs: set[tuple[str, int]] | None = None,
@@ -1181,34 +1182,12 @@ def find_java_symbols(
             for item in bucket:
                 covered_locs.add((item["file"], item["line"]))
 
-    def _cap(items: list[dict[str, Any]], lim: int, label: str, trunc: dict[str, int]) -> list[dict[str, Any]]:
-        def _rank(name_val: str) -> int:
-            short_val = name_val.rsplit(".", 1)[-1]
-            if short_val == query or name_val == query:
-                return 0
-            if short_val.lower() == q or name_val.lower() == q:
-                return 1
-            return 2
-
-        ordered = sorted(
-            items,
-            key=lambda x: (
-                _rank(str(x.get("name", ""))),
-                x["file"],
-                x["line"],
-            ),
-        )
-        if lim <= 0 or len(ordered) <= lim:
-            return ordered
-        trunc[label] = len(ordered) - lim
-        return ordered[:lim]
-
     trunc: dict[str, int] = {}
     return {
-        "contexts": _cap(contexts, limit, "java_contexts", trunc),
-        "definitions": _cap(defs, limit, "java_defs", trunc),
-        "calls": _cap(calls, limit, "java_calls", trunc),
-        "imports": _cap(imports, limit, "java_imports", trunc),
+        "contexts": cap_results(contexts, limit, "java_contexts", trunc, q=q, raw_query=query),
+        "definitions": cap_results(defs, limit, "java_defs", trunc, q=q, raw_query=query),
+        "calls": cap_results(calls, limit, "java_calls", trunc, q=q, raw_query=query),
+        "imports": cap_results(imports, limit, "java_imports", trunc, q=q, raw_query=query),
         "truncated": trunc,
     }
 

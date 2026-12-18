@@ -473,3 +473,25 @@ class CLITests(FakeRepoTestCase):
         result = self._run_cli("--check")
         self.assertEqual(result.returncode, 2)
         self.assertIn("external_api entries", result.stderr)
+
+    def test_cli_lazy_imports_skip_unused_modules(self) -> None:
+        self.write("app.py", "def ping():\n    return 1\n")
+        env = {**os.environ, "PYTHONPATH": _SRC_DIR}
+        script = (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "import code_map.cli as cli\n"
+            "after_cli = set(sys.modules)\n"
+            "from code_map.core.engine import CodeMapEngine\n"
+            f"CodeMapEngine(Path({str(self.root)!r})).outline('app.py')\n"
+            "after_outline = set(sys.modules)\n"
+            "print(json.dumps({\n"
+            "  'cli_self_update': 'code_map.self_update' in after_cli,\n"
+            "  'cli_java': 'code_map.parsers.java_spring' in after_cli,\n"
+            "  'outline_java': 'code_map.parsers.java_spring' in after_outline,\n"
+            "}))\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        loaded = json.loads(proc.stdout)
+        self.assertEqual(loaded, {"cli_self_update": False, "cli_java": False, "outline_java": False})

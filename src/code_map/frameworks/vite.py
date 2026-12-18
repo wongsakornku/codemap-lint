@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from code_map.core.cache import FileCache
+from code_map.core.constants import HTTP_VERBS
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import normalize_api_path, route_service_for
@@ -14,7 +15,7 @@ from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_ide
 
 _CONFIG_NAMES = {f"vite.config.{ext}" for ext in ("js", "ts", "mjs", "mts", "cjs", "cts")}
 _HOOKS = {"configureServer", "configurePreviewServer"}
-_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+_METHODS = HTTP_VERBS
 _PROXY_REGEX_META = re.compile(r"[\\[\]()|+?*]")
 
 

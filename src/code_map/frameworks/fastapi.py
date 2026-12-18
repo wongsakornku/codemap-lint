@@ -10,6 +10,9 @@ from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import (
+    ast_const_str,
+    ast_kw_str,
+    ast_methods_kw,
     build_module_map,
     collect_py_imports,
     constructor_receivers,
@@ -17,6 +20,7 @@ from code_map.frameworks.common import (
     join_route_path,
     join_url_prefix,
     normalize_api_path,
+    route_service_for,
 )
 
 _FASTAPI_VERBS = frozenset({"get", "post", "put", "delete", "patch", "websocket", "options", "head"})
@@ -25,48 +29,19 @@ _ADD_ROUTE_LIT = re.compile(r"""add_api_route\(\s*["']([^"']+)["'](.*)""")
 _ADD_ROUTE_LOOP = re.compile(r"""^\s*for\s+(\w+)\s+in\s+[\(\[](.*)[\)\]]\s*:""")
 
 
-def _service_for(rel: str, config: ProjectConfig) -> str:
-    for svc in config.services:
-        if rel in svc.route_files:
-            return svc.name
-    return ""
-
-
-def _const_str(node: ast.AST | None) -> str | None:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    return None
-
-
-def _kw_str(call: ast.Call, name: str) -> str | None:
-    for kw in call.keywords:
-        if kw.arg == name:
-            return _const_str(kw.value)
-    return None
-
-
-def _extract_methods_kw(call: ast.Call, default: str = "GET") -> str:
-    for kw in call.keywords:
-        if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
-            ms = [elt.value.upper() for elt in kw.value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)]
-            if ms:
-                return ",".join(ms)
-    return default
-
-
 def fastapi_route_label(node: ast.AST) -> str:
     """Return 'GET /path' label if an AST function node has a FastAPI route decorator."""
     for dec in getattr(node, "decorator_list", ()):
         if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute):
             attr = dec.func.attr.lower()
             if attr in _FASTAPI_VERBS and dec.args:
-                p = _const_str(dec.args[0])
+                p = ast_const_str(dec.args[0])
                 if p is not None:
                     return f"{attr.upper()} {p}"
             if attr == "api_route" and dec.args:
-                p = _const_str(dec.args[0])
+                p = ast_const_str(dec.args[0])
                 if p is not None:
-                    return f"{_extract_methods_kw(dec)} {p}"
+                    return f"{ast_methods_kw(dec)} {p}"
     return ""
 
 
@@ -161,7 +136,7 @@ class FastAPIAdapter:
                     if (isinstance(func, ast.Name) and func.id == "APIRouter") or (
                         isinstance(func, ast.Attribute) and func.attr == "APIRouter"
                     ):
-                        pref = (_kw_str(node.value, "prefix") or "").rstrip("/")
+                        pref = (ast_kw_str(node.value, "prefix") or "").rstrip("/")
                         for t in node.targets:
                             if isinstance(t, ast.Name):
                                 routers[t.id] = pref
@@ -187,7 +162,7 @@ class FastAPIAdapter:
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "include_router":
                     if not node.args:
                         continue
-                    inc_pref = (_kw_str(node, "prefix") or "").rstrip("/")
+                    inc_pref = (ast_kw_str(node, "prefix") or "").rstrip("/")
                     arg = node.args[0]
                     target: tuple[str, str] | None = None
                     if isinstance(arg, ast.Name):
@@ -244,7 +219,7 @@ class FastAPIAdapter:
             if not has_decorator and not has_add_api:
                 continue
             rel = rel_path(fp, root)
-            svc = _service_for(rel, config)
+            svc = route_service_for(rel, config)
             if has_decorator:
                 tree = cache.parse_ast(fp)
                 if isinstance(tree, ast.Module):
@@ -257,10 +232,10 @@ class FastAPIAdapter:
                             verb_attr = dec.func.attr.lower()
                             if verb_attr not in _FASTAPI_VERBS and verb_attr != "api_route":
                                 continue
-                            raw_path = _const_str(dec.args[0]) if dec.args else _kw_str(dec, "path")
+                            raw_path = ast_const_str(dec.args[0]) if dec.args else ast_kw_str(dec, "path")
                             if raw_path is None:
                                 continue
-                            method = _extract_methods_kw(dec) if verb_attr == "api_route" else verb_attr.upper()
+                            method = ast_methods_kw(dec) if verb_attr == "api_route" else verb_attr.upper()
                             owner = dec.func.value.id if isinstance(dec.func.value, ast.Name) else ""
                             if owner in flask_owners:
                                 continue

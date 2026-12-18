@@ -5,6 +5,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from code_map.core.constants import (
+    DEFAULT_API_PREFIXES,
+    DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_OUTPUT_LIMIT,
+)
+
 
 @dataclass(frozen=True)
 class Location:
@@ -259,15 +265,15 @@ class ProjectConfig:
     """Resolved codemap configuration."""
 
     exclude: tuple[str, ...] = ()
-    api_prefixes: tuple[str, ...] = ("/api/",)
-    max_file_bytes: int = 512 * 1024
+    api_prefixes: tuple[str, ...] = DEFAULT_API_PREFIXES
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     settings: SettingsConfig = field(default_factory=SettingsConfig)
     services: tuple[ServiceConfig, ...] = ()
     duplicate_helpers: DuplicateHelpersConfig = field(default_factory=DuplicateHelpersConfig)
     docs: DocsConfig = field(default_factory=DocsConfig)
     baseline: dict[str, set[str]] = field(default_factory=dict)
     external_api: dict[str, str] = field(default_factory=dict)
-    output_limit: int = 40
+    output_limit: int = DEFAULT_OUTPUT_LIMIT
     http_wrappers: tuple[HttpWrapper, ...] = ()
     source: Path | None = None
 

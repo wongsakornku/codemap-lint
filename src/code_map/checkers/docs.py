@@ -1,6 +1,7 @@
 """Documentation drift checker (--check-docs) for AGENTS.md, CLAUDE.md, skills, and docs."""
 from __future__ import annotations
 
+import fnmatch
 import glob
 import os
 import re
@@ -10,7 +11,14 @@ from typing import Any
 
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig
-from code_map.discovery import GitIgnoreMatcher, _glob_to_regex, is_worktree_rel, rel_path
+from code_map.discovery import (
+    DEFAULT_IGNORED_DIRS,
+    DEFAULT_IGNORED_REL_PREFIXES,
+    GitIgnoreMatcher,
+    _glob_to_regex,
+    is_worktree_rel,
+    rel_path,
+)
 from code_map.frameworks.common import match_route_methods, normalize_api_path, route_match_key
 
 _DOC_TICK_PAT = re.compile(r"`([^`\n]+)`")
@@ -46,6 +54,19 @@ def _doc_corpus(discovered: DiscoveredFiles, cache: FileCache, root: Path) -> tu
     words: set[str] = set()
     for fp in files:
         words.update(re.findall(r"[A-Za-z_$][\w$-]*", cache.read_text(fp)))
+    for fp in (
+        discovered.py_files
+        + discovered.py_test_files
+        + discovered.js_files
+        + discovered.ts_files
+        + discovered.ts_test_files
+        + discovered.go_files
+        + discovered.go_test_files
+        + discovered.java_files
+        + discovered.java_test_files
+        + discovered.shell_files
+    ):
+        words.add(Path(fp).stem)
     rel_paths = {rel_path(fp, root) for fp in discovered.all_files}
     basenames = {r.rsplit("/", 1)[-1] for r in rel_paths}
     return words, rel_paths, basenames
@@ -53,6 +74,47 @@ def _doc_corpus(discovered: DiscoveredFiles, cache: FileCache, root: Path) -> tu
 
 def _doc_file_path(tok: str) -> str:
     return re.split(r"[#?:]", tok, maxsplit=1)[0]
+
+
+def _disk_path_index(root: Path, config: ProjectConfig) -> tuple[set[str], set[str]]:
+    """Index paths on disk including .gitignored files, honoring project excludes and ignored dirs."""
+    matcher = GitIgnoreMatcher(root, config.exclude)
+    disk_rels: set[str] = set()
+    basenames: set[str] = set()
+
+    def _walk(dir_path: str, cur_rel: str) -> None:
+        try:
+            with os.scandir(dir_path) as it:
+                entries = list(it)
+        except OSError:
+            return
+        for entry in entries:
+            name = entry.name
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            rel = f"{cur_rel}/{name}" if cur_rel else name
+            if is_dir:
+                if name in DEFAULT_IGNORED_DIRS or name.endswith(".egg-info"):
+                    continue
+                if any(rel.startswith(pref) for pref in DEFAULT_IGNORED_REL_PREFIXES) or is_worktree_rel(rel):
+                    continue
+                if matcher.is_excluded(rel, is_dir=True):
+                    continue
+                _walk(entry.path, rel)
+                continue
+            try:
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError:
+                continue
+            if not is_file or matcher.is_excluded(rel, is_dir=False):
+                continue
+            disk_rels.add(rel)
+            basenames.add(name)
+
+    _walk(str(root), "")
+    return disk_rels, basenames
 
 
 def _doc_path_exists(tok: str, root: Path, rel_paths: set[str], basenames: set[str]) -> bool:
@@ -110,6 +172,8 @@ def _doc_candidates(tok: str, root: Path, api_prefixes: tuple[str, ...]) -> list
     if "=" in t:
         t = t.split("=")[0].strip()
     t = re.sub(r"\(.*\)$", "", t)
+    if t.startswith("mcp__") and "__" in t[5:]:
+        return []
     if not re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", t):
         return []
     parts = t.split(".")
@@ -140,7 +204,11 @@ def check_docs(
             key = route_match_key(r.path, r.norm)
             route_methods[key].update(m.strip().upper() for m in r.method.split(",") if m.strip())
     dom_defined = set(facts.dom_defs.keys())
-    ignore_tokens = set(config.docs.ignore_tokens)
+    exact_ignores = {tok for tok in config.docs.ignore_tokens if not any(ch in tok for ch in "*?[")}
+    glob_ignores = [tok for tok in config.docs.ignore_tokens if any(ch in tok for ch in "*?[")]
+
+    def _is_ignored(value: str) -> bool:
+        return value in exact_ignores or any(fnmatch.fnmatchcase(value, pat) for pat in glob_ignores)
 
     extra_hist = (
         re.compile("|".join(config.docs.history_patterns), re.I) if config.docs.history_patterns else None
@@ -185,6 +253,7 @@ def check_docs(
         if doc_files and not found:
             missing_docs.append(g)
 
+    disk_index: tuple[set[str], set[str]] | None = None
     missing: list[dict[str, Any]] = []
     for fp in targets:
         rel = rel_path(fp, root)
@@ -201,10 +270,10 @@ def check_docs(
             if extra_hist and extra_hist.search(line):
                 continue
             for tok in _DOC_TICK_PAT.findall(line):
-                if tok in ignore_tokens:
+                if _is_ignored(tok):
                     continue
                 for kind, val in _doc_candidates(tok, root, config.api_prefixes):
-                    if val in ignore_tokens:
+                    if _is_ignored(val) or (kind == "path" and _is_ignored(_doc_file_path(val))):
                         continue
                     ok = (
                         val in words
@@ -216,6 +285,10 @@ def check_docs(
                         if kind == "route"
                         else val in dom_defined
                     )
+                    if not ok and kind == "path":
+                        if disk_index is None:
+                            disk_index = _disk_path_index(root, config)
+                        ok = _doc_path_exists(val, root, disk_index[0], disk_index[1])
                     if not ok:
                         missing.append(
                             {"file": rel, "line": lineno, "kind": kind, "token": tok, "missing": val}
