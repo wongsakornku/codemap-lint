@@ -61,6 +61,30 @@ class DiscoveryTests(FakeRepoTestCase):
         self.assertEqual([rel_path(p, self.root) for p in disc.env_files], [".env.example"])
         self.assertEqual([rel_path(p, self.root) for p in disc.shell_files], ["run.sh"])
 
+    def test_gitignored_application_yml_still_satisfies_value_keys(self) -> None:
+        self.write(".gitignore", "*application.yml\n")
+        self.write(
+            "src/main/resources/application.yml",
+            """
+            encryptPassword:
+              aig: #placeholder#
+            """,
+        )
+        self.write(
+            "src/main/java/com/example/App.java",
+            """
+            package com.example;
+
+            import org.springframework.beans.factory.annotation.Value;
+
+            public class App {
+                @Value("${encryptPassword.aig}")
+                private String key;
+            }
+            """,
+        )
+        self.assertEqual(CodeMapEngine(self.root).check()["unknown_setting_reads"], [])
+
     def test_config_exclude_and_find_root(self) -> None:
         self.write(".codemap.toml", '[project]\nexclude = ["legacy/**"]\n')
         self.write("legacy/old.py", "x = 1\n")

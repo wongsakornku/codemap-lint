@@ -63,7 +63,10 @@ def match_route_methods(norm: str, route_methods: dict[str, set[str]]) -> set[st
             rs.pop()
         elif len(rs) != len(segs) or ("{}" not in norm and "{}" not in rn):
             continue
-        if all(a == b or a == "{}" or b == "{}" for a, b in zip(segs, rs, strict=False)):
+        # One pattern must cover the other. /users/exports/{} cannot establish /users/{}/password.
+        if all(a == b or b == "{}" for a, b in zip(segs, rs, strict=False)) or all(
+            a == b or a == "{}" for a, b in zip(segs, rs, strict=False)
+        ):
             found = (found or set()) | ms
     return found
 

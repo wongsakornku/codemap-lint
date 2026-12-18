@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from pathlib import Path
 
 from code_map.core.cache import FileCache
-from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
+from code_map.core.models import DiscoveredFiles, LayerFacts, Location, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import normalize_api_path, route_service_for
 from code_map.parsers.java_spring import (
     extract_spring_mapping_specs,
     iter_java_members,
     join_spring_paths,
-    mask_jvm_comments_and_strings,
+    jvm_source_lines,
 )
 
 _WEBFLUX_ROUTER_HINT_TOKENS = (
@@ -35,7 +36,7 @@ _SPRING_HINT_TOKENS = (
 )
 _MAPPING_RE = re.compile(r"@(?:Get|Post|Put|Delete|Patch|Request)Mapping\b")
 
-_DSL_NEST_RE = re.compile(r'(?:"([^"]+)"|\bpath\(\s*"([^"]+)"\s*\))\s*\.nest\s*\{')
+_DSL_NEST_RE = re.compile(r'(?:"([^"\n]+)"|\bpath\(\s*"([^"]+)"\s*\))\s*\.nest\s*\{')
 _JAVA_NEST_RE = re.compile(r'\bnest\s*\(\s*(?:RequestPredicates\.)?path\(\s*"([^"]+)"\s*\)')
 _BUILDER_PATH_RE = re.compile(r'\.path\(\s*"([^"]+)"\s*,')
 _WEBFLUX_VERB_RE = re.compile(
@@ -43,74 +44,103 @@ _WEBFLUX_VERB_RE = re.compile(
 )
 
 
-def extract_webflux_functional_routes(lines: list[str]) -> list[tuple[int, str, str]]:
-    """Extract (lineno, VERB, full_path) from Java RouterFunctions and Kotlin coRouter/router DSL."""
-    routes: list[tuple[int, str, str]] = []
+_COMPOSED_RE = re.compile(
+    r'\b(?:route|andRoute)\s*\(\s*(?:RequestPredicates\.)?method\s*\(\s*(?:HttpMethod\.)?'
+    r'(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s*\)\s*\.and\s*\(\s*'
+    r'(?:RequestPredicates\.)?path\s*\(\s*"([^"]*)"\s*\)\s*\)\s*,'
+)
+_HANDLER_RE = re.compile(r'\s*([\w.]*::\w+)\s*\)')
+_ACCEPT = r'(?:RequestPredicates\.)?accept\s*\(\s*([\w.]+)\s*\)'
+_ACCEPT_NEST_RE = re.compile(r'\b' + _ACCEPT + r'\s*\.nest\s*\{')
+_ACCEPT_ARG_RE = re.compile(r'\s*' + _ACCEPT + r'\s*,')
+_PREDICATE_TAIL = re.compile(r'\s*(?:\.and\(\s*' + _ACCEPT + r'\s*\)\s*)?,')
+
+
+def extract_webflux_functional_routes(lines: list[str]) -> list[tuple[int, str, str, str, str]]:
+    """Extract (lineno, VERB, full_path, handler, accept) from Java RouterFunctions and Kotlin coRouter/router DSL."""
+    routes: list[tuple[int, str, str, str, str]] = []
     prefix_stack: list[tuple[str, int, str]] = []
     brace_depth = 0
     paren_depth = 0
-    in_block_comment = False
+    code_lines, bracket_lines = jvm_source_lines(lines)
+    code = "\n".join(code_lines)
+    brackets = "\n".join(bracket_lines)
+    newlines = [m.start() for m in re.finditer("\n", code)]
 
-    for lineno, raw in enumerate(lines, 1):
-        code_line, bracket_line, in_block_comment = mask_jvm_comments_and_strings(raw, in_block_comment)
-        if not code_line.strip():
-            continue
+    events: list[tuple[int, str, tuple[object, ...]]] = []
+    for m in _ACCEPT_NEST_RE.finditer(code):
+        events.append((m.start(), "accept", (m.end() - 1, m[1])))
+    for m in _DSL_NEST_RE.finditer(code):
+        events.append((m.start(), "open_brace", (m.end() - 1, m.group(1) or m.group(2))))
+    for m in _JAVA_NEST_RE.finditer(code):
+        events.append((m.start(), "open_paren", (code.find("(", m.start()), m.group(1))))
+    for m in _BUILDER_PATH_RE.finditer(code):
+        events.append((m.start(), "open_paren", (code.find("(", m.start()), m.group(1))))
+    for pattern in (_WEBFLUX_VERB_RE, _COMPOSED_RE):
+        for m in pattern.finditer(code):
+            if brackets[m.start()].isspace():
+                continue
+            handler = accept = ""
+            pos = m.end()
+            if code[pos - 1] == ",":
+                if predicate := _ACCEPT_ARG_RE.match(code, pos):
+                    accept = predicate[1]
+                    pos = predicate.end()
+            elif tail := _PREDICATE_TAIL.match(code, pos):
+                accept = tail[1] or ""
+                pos = tail.end()
+            if ref := _HANDLER_RE.match(code, pos):
+                handler = ref[1]
+            events.append((m.start(), "verb", (m[1], m[2], handler, accept)))
 
-        events: list[tuple[int, str, tuple[object, ...]]] = []
-        for m in _DSL_NEST_RE.finditer(code_line):
-            events.append((m.start(), "open_brace", (m.end() - 1, m.group(1) or m.group(2))))
-        for m in _JAVA_NEST_RE.finditer(code_line):
-            events.append((m.start(), "open_paren", (code_line.find("(", m.start()), m.group(1))))
-        for m in _BUILDER_PATH_RE.finditer(code_line):
-            events.append((m.start(), "open_paren", (code_line.find("(", m.start()), m.group(1))))
-        for m in _WEBFLUX_VERB_RE.finditer(code_line):
-            events.append((m.start(), "verb", (m.group(1), m.group(2))))
+    events.sort(key=lambda item: item[0])
+    cur_pos = 0
 
-        events.sort(key=lambda item: item[0])
-        cur_pos = 0
+    def _advance_to(target: int) -> None:
+        nonlocal cur_pos, brace_depth, paren_depth
+        while cur_pos < target:
+            ch = brackets[cur_pos]
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+            elif ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            cur_pos += 1
+            while prefix_stack:
+                skind, close_depth, _ = prefix_stack[-1]
+                cur = brace_depth if skind != "paren" else paren_depth
+                if cur <= close_depth:
+                    prefix_stack.pop()
+                else:
+                    break
 
-        def _advance_to(target: int, _bline: str = bracket_line) -> None:
-            nonlocal cur_pos, brace_depth, paren_depth
-            while cur_pos < target:
-                ch = _bline[cur_pos]
-                if ch == "{":
-                    brace_depth += 1
-                elif ch == "}":
-                    brace_depth = max(0, brace_depth - 1)
-                elif ch == "(":
-                    paren_depth += 1
-                elif ch == ")":
-                    paren_depth = max(0, paren_depth - 1)
-                cur_pos += 1
-                while prefix_stack:
-                    skind, close_depth, _ = prefix_stack[-1]
-                    cur = brace_depth if skind == "brace" else paren_depth
-                    if cur <= close_depth:
-                        prefix_stack.pop()
-                    else:
-                        break
-
-        for sort_pos, ev_kind, payload in events:
-            if ev_kind == "open_brace":
-                open_pos, prefix = int(payload[0]), str(payload[1])
-                _advance_to(open_pos)
-                prefix_stack.append(("brace", brace_depth, prefix))
-                _advance_to(open_pos + 1)
-            elif ev_kind == "open_paren":
-                open_pos, prefix = int(payload[0]), str(payload[1])
-                _advance_to(open_pos)
-                prefix_stack.append(("paren", paren_depth, prefix))
-                _advance_to(open_pos + 1)
-            else:
-                _advance_to(sort_pos)
-                verb, subpath = str(payload[0]), str(payload[1])
-                prefix = ""
-                for _, _, seg in prefix_stack:
-                    prefix = join_spring_paths(prefix, seg) if prefix else seg
-                full_path = join_spring_paths(prefix, subpath) if prefix else join_spring_paths("", subpath)
-                routes.append((lineno, verb, full_path))
-
-        _advance_to(len(bracket_line))
+    for sort_pos, ev_kind, payload in events:
+        if ev_kind in ("open_brace", "accept"):
+            open_pos, prefix = int(payload[0]), str(payload[1])
+            _advance_to(open_pos)
+            prefix_stack.append((ev_kind, brace_depth, prefix))
+            _advance_to(open_pos + 1)
+        elif ev_kind == "open_paren":
+            open_pos, prefix = int(payload[0]), str(payload[1])
+            _advance_to(open_pos)
+            prefix_stack.append(("paren", paren_depth, prefix))
+            _advance_to(open_pos + 1)
+        else:
+            _advance_to(sort_pos)
+            verb, subpath = str(payload[0]), str(payload[1])
+            prefix = ""
+            accept = str(payload[3])
+            for scope, _, seg in prefix_stack:
+                if scope == "accept":
+                    accept = accept or seg
+                    continue
+                prefix = join_spring_paths(prefix, seg) if prefix else seg
+            full_path = join_spring_paths(prefix, subpath)
+            lineno = bisect_right(newlines, sort_pos) + 1
+            routes.append((lineno, verb, full_path, str(payload[2]), accept))
 
     return routes
 
@@ -145,11 +175,14 @@ class SpringBootAdapter:
             svc = route_service_for(rel, config)
             lines = cache.read_lines(fp)
             if has_mapping:
-                for _lineno, kind, _name, cls_prefix, _end, ann_entries in iter_java_members(lines, include_end=False):
+                for _lineno, kind, name, cls_prefix, _end, ann_entries in iter_java_members(lines, include_end=False):
                     if kind != "method" or not ann_entries:
                         continue
                     for ann_lineno, ann_text in ann_entries:
                         for verb, subpath in extract_spring_mapping_specs(ann_text):
+                            if cls_prefix is None or subpath is None:
+                                facts.unresolved_routes.append(Location(rel, ann_lineno, name))
+                                continue
                             full_path = join_spring_paths(cls_prefix, subpath)
                             facts.routes.append(
                                 RouteDef(
@@ -158,11 +191,13 @@ class SpringBootAdapter:
                                     norm=normalize_api_path(full_path),
                                     file=rel,
                                     line=ann_lineno,
+                                    handler=name,
                                     service=svc,
                                 )
                             )
             if has_functional:
-                for rlineno, verb, full_path in extract_webflux_functional_routes(lines):
+                routes = extract_webflux_functional_routes(lines)
+                for order, (rlineno, verb, full_path, handler, accept) in enumerate(routes, 1):
                     facts.routes.append(
                         RouteDef(
                             method=verb,
@@ -170,6 +205,9 @@ class SpringBootAdapter:
                             norm=normalize_api_path(full_path),
                             file=rel,
                             line=rlineno,
+                            handler=handler,
+                            accept=accept,
+                            order=order,
                             service=svc,
                         )
                     )

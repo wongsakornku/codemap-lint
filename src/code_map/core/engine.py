@@ -13,18 +13,20 @@ from code_map.config import load_config
 from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig
 from code_map.discovery import discover_files, find_nested_git_repos, rel_path
+from code_map.frameworks.common import match_route_methods, normalize_api_path, route_match_key
 from code_map.frameworks.fastapi import FastAPIAdapter, fastapi_route_label
 from code_map.frameworks.flask import FlaskAdapter, flask_route_label
 from code_map.frameworks.go_web import GoWebAdapter
 from code_map.frameworks.nextjs import NextJSAdapter, nextjs_route_path
 from code_map.frameworks.node_web import NodeWebAdapter
 from code_map.frameworks.spring import SpringBootAdapter
+from code_map.frameworks.tanstack import TanStackStartAdapter
 from code_map.frameworks.vite import ViteAdapter
 from code_map.parsers.env_shell import extract_env_shell_facts
 from code_map.parsers.go_lang import extract_go_facts, find_go_symbols, outline_go
 from code_map.parsers.html_templates import extract_html_facts, outline_html
-from code_map.parsers.java_spring import extract_java_facts, find_java_symbols, outline_java
-from code_map.parsers.javascript import extract_js_facts, find_js_symbols, outline_js
+from code_map.parsers.java_spring import extract_java_facts, find_java_symbols, maven_entries, outline_java
+from code_map.parsers.javascript import extract_js_facts, find_js_symbols, imported_axios_clients, outline_js
 from code_map.parsers.js_source import LiteralPositions
 from code_map.parsers.python_ast import (
     exact_text_pattern,
@@ -48,6 +50,7 @@ ERROR_KEYS: tuple[str, ...] = (
 )
 
 INFO_KEYS: tuple[str, ...] = (
+    "unresolved_routes",
     "unresolved_api_origins",
     "proxied_fetches",
     "unused_settings",
@@ -88,6 +91,8 @@ def _has_structured(res: dict[str, Any]) -> bool:
             "settings_decl",
             "settings_web",
             "routes",
+            "maven",
+            "webclient",
             "fetches",
             "onclicks",
             "dom_ids",
@@ -108,7 +113,7 @@ class CodeMapEngine:
         self.cache = FileCache()
         self.framework_adapters = (
             FastAPIAdapter(), FlaskAdapter(), NextJSAdapter(), SpringBootAdapter(), NodeWebAdapter(), GoWebAdapter(),
-            ViteAdapter(),
+            ViteAdapter(), TanStackStartAdapter(),
         )
 
     def _discover(self) -> DiscoveredFiles:
@@ -147,6 +152,9 @@ class CodeMapEngine:
                 facts.merge(extract_html_facts(html_and_jsp, self.root, self.cache, self.config, mode="docs"))
         else:
             include_enclosing = mode == "find"
+            axios_imports = imported_axios_clients(
+                discovered.ts_files + discovered.js_non_vendor_files, self.root, self.cache,
+            )
             if discovered.py_files:
                 facts.merge(extract_python_facts(discovered.py_files, self.root, self.cache, self.config))
             if discovered.js_files or (mode == "check" and html_and_jsp):
@@ -162,6 +170,7 @@ class CodeMapEngine:
                         include_enclosing_fn=include_enclosing,
                         route_literals=route_literals,
                         hono_files=hono_files,
+                        axios_imports=axios_imports,
                     )
                 )
             if discovered.ts_files:
@@ -174,10 +183,15 @@ class CodeMapEngine:
                         include_enclosing_fn=include_enclosing,
                         route_literals=route_literals,
                         hono_files=hono_files,
+                        axios_imports=axios_imports,
                     )
                 )
             if discovered.go_files:
                 facts.merge(extract_go_facts(discovered.go_files, self.root, self.cache))
+            if mode == "find":
+                for fp in discovered.all_files:
+                    if Path(fp).name == "pom.xml":
+                        facts.maven.extend(maven_entries(self.cache.read_text(fp), rel_path(fp, self.root)))
             if discovered.java_files or discovered.spring_config_files:
                 facts.merge(
                     extract_java_facts(
@@ -186,6 +200,7 @@ class CodeMapEngine:
                         self.root,
                         self.cache,
                         self.config,
+                        include_webclient=mode == "find",
                     )
                 )
             if html_and_jsp:
@@ -194,10 +209,10 @@ class CodeMapEngine:
                 facts.merge(extract_env_shell_facts(discovered.env_files, discovered.shell_files, self.root, self.cache))
 
         if facts.routes:
-            seen_routes: set[tuple[str, str, str, int, str]] = set()
+            seen_routes: set[tuple[str, str, str, int, str, int]] = set()
             deduped = []
             for r in facts.routes:
-                key = (r.method, r.path, r.file, r.line, r.service)
+                key = (r.method, r.path, r.file, r.line, r.service, r.order)
                 if key not in seen_routes:
                     seen_routes.add(key)
                     deduped.append(r)
@@ -400,6 +415,18 @@ class CodeMapEngine:
             if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
         ]
 
+        for fp in discovered.java_test_files:
+            source = self.cache.read_text(fp)
+            searchable = source if case_sensitive else source.lower()
+            if needle not in searchable:
+                continue
+            # A short query such as "get" matches dozens of *Test stems. Index symbols
+            # only when the file name itself is the query; the [tests] section still lists hits.
+            stem = Path(fp).stem
+            stem_hit = stem == query if case_sensitive else stem.lower() == q
+            if stem_hit or "StepVerifier" in source or f"`{needle}`" in searchable:
+                java_files.append(fp)
+
         go_files = [
             fp
             for fp in discovered.go_files
@@ -443,11 +470,25 @@ class CodeMapEngine:
                         if wpat.search(line):
                             settings_web[k].append({"file": rel, "line": lineno})
 
+        path_matches: set[str] = set()
+        if query.startswith("/"):
+            path_query = normalize_api_path(needle)
+            path_matches.add(path_query)
+            if "{}" not in path_query:
+                templates: dict[str, set[str]] = defaultdict(set)
+                for route in facts.routes:
+                    key = route_match_key(route.path, route.norm)
+                    templates[key if case_sensitive else key.lower()].add(route.norm if case_sensitive else route.norm.lower())
+                path_matches.update(match_route_methods(path_query, templates) or ())
+
+        def _path_match(path: str) -> bool:
+            return (path if case_sensitive else path.lower()) in path_matches
+
         routes = sorted(
             (
                 r.to_dict()
                 for r in facts.routes
-                if _match(r.path) or _match(r.norm)
+                if _match(r.path) or _match(r.norm) or _path_match(r.norm)
             ),
             key=lambda r: (min(_rank(r["path"]), _rank(r["norm"])), r["file"], r["line"]),
         )
@@ -455,7 +496,7 @@ class CodeMapEngine:
             (
                 f.to_dict()
                 for f in facts.api_calls
-                if _match(f.raw) or _match(f.norm)
+                if _match(f.raw) or _match(f.norm) or _path_match(f.norm)
             ),
             key=lambda f: (min(_rank(f["raw"]), _rank(f["norm"])), f["file"], f["line"]),
         )
@@ -545,6 +586,16 @@ class CodeMapEngine:
             case_sensitive=case_sensitive,
             covered_locs=covered_all,
         )
+        outbound = [
+            call for call in facts.webclient
+            if any(_match(call.get(key, "")) for key in ("template", "uri", "base_url", "base_ref"))
+        ]
+        maven = [
+            entry for entry in facts.maven
+            if _match(entry["name"]) or any(
+                _match(src) for paths in entry.get("source_roots", {}).values() for src in paths
+            )
+        ]
         java_res = (
             find_java_symbols(
                 query,
@@ -589,6 +640,11 @@ class CodeMapEngine:
         truncated: dict[str, int] = {}
         if py_path_total > len(py_path_capped):
             truncated["py_path_refs"] = py_path_total - len(py_path_capped)
+        if limit > 0:
+            for key, entries in (("webclient", outbound), ("maven", maven)):
+                if len(entries) > limit:
+                    truncated[key] = len(entries) - limit
+                    del entries[limit:]
         truncated.update(js_res.get("truncated") or {})
         truncated.update(py_res.get("truncated") or {})
         truncated.update(java_res.get("truncated") or {})
@@ -601,6 +657,8 @@ class CodeMapEngine:
             "settings_decl": dict(settings_decl),
             "settings_web": dict(settings_web),
             "routes": routes,
+            "maven": maven,
+            "webclient": outbound,
             "fetches": fetches,
             "onclicks": onclicks,
             "dom_ids": dict(dom_ids),

@@ -9,6 +9,8 @@ from code_map.core.models import LayerFacts, Location, OutlineItem, ProjectConfi
 from code_map.discovery import rel_path
 from code_map.parsers.javascript import (
     _JS_LINE_STR_PAT,
+    AxiosClients,
+    _is_class_or_obj_header,
     extract_api_calls_from_lines,
     extract_js_env_reads,
     has_js_api_signal,
@@ -25,7 +27,7 @@ _TS_FN_PAT = re.compile(
 )
 _TS_CONST_FN_PAT = re.compile(
     r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)"
-    r"(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s+)?(?:function\b|(?:<[^>]*>\s*)?\([^)]*\)\s*(?::\s*[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)"
+    r"(?:\s*:\s*[^=]+)?\s*=\s*(?:[\w$]+\s*\(\s*)?(?:async\s+)?(?:function\b|(?:<[^>]*>\s*)?\([^)]*\)\s*(?::\s*[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)"
 )
 _TS_CONST_HEAD_PAT = re.compile(
     r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)"
@@ -156,7 +158,7 @@ def outline_ts_react(lines: list[str], route_path: str = "") -> list[OutlineItem
     """Extract top-level React components, hooks, functions, classes, class methods, interfaces, types, and constants."""
     items: list[OutlineItem] = []
     brace_depth = 0
-    containers: list[tuple[int, str]] = []  # (body_depth, "class_or_obj" | "fn")
+    containers: list[tuple[int, str]] = []  # (body_depth, kind)
     in_block = False
 
     for idx, raw_line in enumerate(lines):
@@ -166,10 +168,14 @@ def outline_ts_react(lines: list[str], route_path: str = "") -> list[OutlineItem
             containers.pop()
 
         in_class = brace_depth == 1 and bool(containers) and containers[-1][1] == "class_or_obj"
-        allow_decl = (brace_depth == 0) or in_class
+        in_component = brace_depth == 1 and bool(containers) and containers[-1][1] == "component"
+        allow_decl = brace_depth == 0 or in_class or in_component
         matched_kind = ""
 
-        if allow_decl:
+        if route_path and (wrapped := re.match(r"^\s*export\s+default\s+([\w$]+)\s*\(", code_line)):
+            items.append(OutlineItem("handler", wrapped.group(1), idx + 1, js_block_end(lines, idx), extra=route_path))
+            matched_kind = "fn"
+        elif allow_decl:
             m = _TS_CLASS_PAT.match(code_line)
             if m:
                 items.append(OutlineItem("class", m.group(1), idx + 1, js_block_end(lines, idx)))
@@ -191,7 +197,7 @@ def outline_ts_react(lines: list[str], route_path: str = "") -> list[OutlineItem
                             kind = _classify_ts_callable(name)
                             extra = f"{name} {route_path}" if route_path and name in _HTTP_VERBS else ""
                             items.append(OutlineItem(kind, name, idx + 1, _ts_callable_end(lines, idx), extra=extra))
-                            matched_kind = "fn"
+                            matched_kind = kind
                         else:
                             ml = match_multiline_ts_arrow(lines, idx)
                             if ml:
@@ -199,14 +205,14 @@ def outline_ts_react(lines: list[str], route_path: str = "") -> list[OutlineItem
                                 kind = _classify_ts_callable(name)
                                 extra = f"{name} {route_path}" if route_path and name in _HTTP_VERBS else ""
                                 items.append(OutlineItem(kind, name, idx + 1, end_line, extra=extra))
-                                matched_kind = "fn"
+                                matched_kind = kind
                             elif in_class:
                                 mname = js_def(code_line)
                                 if mname:
                                     items.append(OutlineItem("method", mname, idx + 1, js_block_end(lines, idx)))
                                     matched_kind = "fn"
                             else:
-                                m = _TS_CONST_PAT.match(code_line)
+                                m = _TS_CONST_PAT.match(code_line) if brace_depth == 0 else None
                                 if m:
                                     items.append(OutlineItem("const", m.group(1), idx + 1, idx + 1))
 
@@ -216,7 +222,7 @@ def outline_ts_react(lines: list[str], route_path: str = "") -> list[OutlineItem
             if matched_kind:
                 containers.append((new_depth, matched_kind))
             elif brace_depth == 0:
-                containers.append((new_depth, "fn"))
+                containers.append((new_depth, "class_or_obj" if _is_class_or_obj_header(cleaned) else "fn"))
         brace_depth = max(0, brace_depth + delta)
     return items
 
@@ -230,6 +236,7 @@ def extract_ts_facts(
     include_enclosing_fn: bool = False,
     route_literals: dict[str, LiteralPositions] | None = None,
     hono_files: set[str] | None = None,
+    axios_imports: dict[str, AxiosClients] | None = None,
 ) -> LayerFacts:
     """Extract fetch() API calls, JS/TS definitions, and environment reads."""
     facts = LayerFacts()
@@ -237,7 +244,8 @@ def extract_ts_facts(
     for fp in ts_files:
         rel = rel_path(fp, root)
         src = cache.read_text(fp)
-        has_api = has_js_api_signal(src, config.api_prefixes)
+        imported = axios_imports.get(rel) if axios_imports else None
+        has_api = imported or has_js_api_signal(src, config.api_prefixes)
         for key, locs in extract_js_env_reads(
             src, rel, include_hono_c_env=hono_files is not None and rel in hono_files,
         ).items():
@@ -254,6 +262,7 @@ def extract_ts_facts(
                     cache,
                     config.api_prefixes,
                     is_js_file=True,
+                    imported=imported,
                     include_enclosing_fn=include_enclosing_fn,
                     route_literals=route_literals.get(rel) if route_literals else None,
                 )

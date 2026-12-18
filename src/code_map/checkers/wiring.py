@@ -63,6 +63,7 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
     base_cross = config.baseline.get("cross_port_fetches", set())
     base_proxied = config.baseline.get("proxied_fetches", set())
 
+    checked = matched = 0
     for f in facts.api_calls:
         if f.via == "path_ref" or _is_public_host(f.host):
             continue
@@ -71,6 +72,7 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
         if f.origin_dynamic:
             unresolved_api_origins.append(f.to_dict())
             continue
+        checked += 1
         allowed = match_route_methods(f.norm, route_methods)
         if allowed is None:
             if f.is_relative and any(_matches_prefix(f.norm, pref) for pref in external_proxy_prefixes):
@@ -80,6 +82,7 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
             if f.norm not in base_unmapped and f.raw not in base_unmapped:
                 unmapped_fetches.append(f.to_dict())
             continue
+        matched += 1
         if f.method and "ANY" not in allowed and f.method not in allowed:
             sig = f"{f.method} {f.norm}"
             if sig not in base_method and f.norm not in base_method:
@@ -114,6 +117,13 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
     }
 
     return {
+        "coverage": {
+            "route_paths": len(route_methods),
+            "checked_requests": checked,
+            "matched_paths": matched,
+            "unresolved_origins": len(unresolved_api_origins),
+        } if route_methods or checked or unresolved_api_origins else {},
+        "unresolved_routes": [loc.to_dict() for loc in facts.unresolved_routes],
         "unmapped_fetches": unmapped_fetches,
         "method_mismatches": method_mismatches,
         "cross_port_fetches": cross_port_fetches,

@@ -6,6 +6,237 @@ from tests.helpers import FakeRepoTestCase
 
 
 class SpringBootIntegrationTests(FakeRepoTestCase):
+    def test_pom_entries_and_kotlin_source_roots(self) -> None:
+        self.write("pom.xml", """
+            <project xmlns="http://maven.apache.org/POM/4.0.0">
+              <!-- <artifactId>ignored</artifactId> -->
+              <dependencies><dependency>
+                <groupId>io.projectreactor</groupId><artifactId>reactor-core</artifactId>
+              </dependency></dependencies>
+              <build><plugins><plugin>
+                <artifactId>kotlin-maven-plugin</artifactId>
+                <executions><execution><id>compile</id>
+                  <configuration><sourceDirs>
+                    <source>src/main/java</source>
+                    <sourceDir>${project.basedir}/target/generated-sources</sourceDir>
+                  </sourceDirs></configuration>
+                </execution></executions>
+              </plugin></plugins></build>
+            </project>
+        """)
+        self.write("broken/pom.xml", "<project>")
+        engine = CodeMapEngine(self.root)
+        dep, plugin = engine.find_many(["reactor-core", "kotlin-maven-plugin"], exact=True)
+        self.assertEqual(dep["maven"][0]["line"], 4)
+        self.assertEqual(plugin["maven"][0]["source_roots"], {"compile": ["src/main/java", "target/generated-sources"]})
+
+    def test_kotlin_handler_and_reactive_calls(self) -> None:
+        self.write("Router.kt", """
+            class Router(private val repo: OrderRepository) {
+                fun routes() = coRouter {
+                    accept(MediaType.APPLICATION_JSON).nest {
+                        GET("/api/orders", ::show)
+                    }
+                    GET("/api/orders", ::fallback)
+                }
+                suspend fun show(req: ServerRequest) {
+                    `load orders`()
+                }
+                fun `load orders`() {
+                    Mono.fromCallable {
+                        repo
+                            .load()
+                    }.subscribeOn(elastic())
+                    // .block()
+                }
+            }
+        """)
+        engine = CodeMapEngine(self.root)
+        routes = engine.find("/api/orders", exact=True)["routes"]
+        self.assertEqual([r["order"] for r in routes], [1, 2])
+        self.assertEqual(routes[0]["accept"], "MediaType.APPLICATION_JSON")
+        self.assertEqual(routes[0]["handler"], "::show")
+        self.assertNotIn("accept", routes[1])
+        items = {item["name"]: item for item in engine.outline("Router.kt")["items"]}
+        self.assertTrue(items["Router.show"]["suspend"])
+        self.assertEqual([op["name"] for op in items["Router.load orders"]["operators"]], ["fromCallable", "subscribeOn"])
+        self.assertEqual(items["Router.load orders"]["operators"][0]["end"], 15)
+        result = engine.find("load orders", exact=True)["java"]
+        self.assertEqual(result["calls"][0]["owner"], "Router.show")
+        site, = result["contexts"][0]["calls"]
+        self.assertEqual((site["type"], site["method"], site["line"]), ("OrderRepository", "load", 14))
+
+    def test_webclient_templates_and_reactor_order(self) -> None:
+        self.write("Api.java", """
+            class Api {
+                WebClient client = WebClient.builder().baseUrl("https://example.invalid").build();
+                Mono<String> request() {
+                    return client.get().uri("/api/items/{id}", 42)
+                        .retrieve().bodyToMono(String.class)
+                        .timeout(Duration.ofMillis(250)).retryWhen(Retry.max(2))
+                        .onErrorResume(this::fallback);
+                }
+                void update() {
+                    client.post().uri(uri -> uri.path("/api/items")
+                        .queryParam("active", true).build());
+                }
+            }
+        """)
+        engine = CodeMapEngine(self.root)
+        get, post = engine.find("/api/items")["webclient"]
+        self.assertEqual(get["uri"], "https://example.invalid/api/items/42")
+        self.assertEqual(post["uri"], "https://example.invalid/api/items?active=true")
+        self.assertEqual(post["method"], "POST")
+        ctx, = engine.find("retryWhen", exact=True)["java"]["contexts"]
+        self.assertEqual((ctx["name"], ctx["line"], ctx["end"]), ("Api.request", 3, 8))
+        self.assertEqual([op["name"] for op in ctx["operators"]], ["timeout", "retryWhen", "onErrorResume"])
+
+    def test_webclient_config_reference_and_unrelated_client(self) -> None:
+        self.write("Api.java", """
+            class Api {
+                @Value("${partner.url}")
+                private String host;
+                WebClient client = WebClient.builder().baseUrl(host).build();
+                void load() {
+                    client.get().uri("/api/items/{id}", id);
+                    other.get().uri("/api/items/other");
+                }
+            }
+        """)
+        call, = CodeMapEngine(self.root).find("/api/items")["webclient"]
+        self.assertEqual(call["base_ref"], "partner.url")
+        self.assertEqual(call["uri"], "/api/items/{id}")
+
+    def test_receiver_and_ambiguous_calls(self) -> None:
+        self.write("Orders.java", """
+            interface Orders {
+                void load();
+            }
+            interface Invoices {
+                void load();
+            }
+            class Handler {
+                private Orders orders;
+                void handle() {
+                    orders.load();
+                    select().load();
+                }
+            }
+        """)
+        typed, ambiguous = CodeMapEngine(self.root).find("load", exact=True)["java"]["calls"]
+        self.assertEqual(typed["receiver_type"], "Orders")
+        self.assertEqual(ambiguous["owner"], "Handler.handle")
+        self.assertEqual(ambiguous["candidates"], ["Invoices.load", "Orders.load"])
+
+    def test_substring_find_keeps_method_bodies_out_of_the_listing(self) -> None:
+        self.write("Handler.java", """
+            class Handler {
+                private Orders orders;
+                void getOrder() {
+                    orders.save();
+                }
+                void save() { orders.save(); }
+            }
+            class Orders {
+                void save() {}
+            }
+        """)
+        java = CodeMapEngine(self.root).find("get")["java"]
+        self.assertIn("Handler.getOrder", [item["name"] for item in java["definitions"]])
+        self.assertEqual(java["contexts"], [])
+        body = CodeMapEngine(self.root).find("getOrder", exact=True)["java"]["contexts"]
+        self.assertEqual(
+            [(site["type"], site["method"]) for site in body[0]["calls"]],
+            [("Orders", "save")],
+        )
+
+    def test_short_query_does_not_index_every_matching_test_class(self) -> None:
+        self.write("src/test/java/com/example/GetOrdersTest.java", """
+            class GetOrdersTest {
+                void getOrders() { orders.get(); }
+            }
+        """)
+        broad = CodeMapEngine(self.root).find("get")
+        self.assertFalse(broad["java"]["definitions"])
+        self.assertEqual([t["file"] for t in broad["tests"]], ["src/test/java/com/example/GetOrdersTest.java"])
+        named = CodeMapEngine(self.root).find("GetOrdersTest")["java"]["definitions"]
+        self.assertIn("GetOrdersTest", [item["name"] for item in named])
+
+    def test_nested_responses_and_class_scoped_mapping_constants(self) -> None:
+        self.write("Controller.java", """
+            @RequestMapping("/api")
+            class Controller {
+                @GetMapping(PATH)
+                @ApiResponses(value = { @ApiResponse(code = 200),
+                    @ApiResponse(code = 500, message = ")") })
+                String read() { return ""; }
+                @PutMapping(path = PATH, produces = "application/json")
+                @ApiResponses({
+                    @ApiResponse(code = 200) }) void update() {}
+                static final String PATH = "/item";
+            }
+            @RequestMapping("/api")
+            class Other {
+                @GetMapping(PATH)
+                void unknown() {}
+            }
+        """)
+        engine = CodeMapEngine(self.root)
+        routes = engine.find("/api/item", exact=True)["routes"]
+        self.assertEqual([(r["method"], r["line"]) for r in routes], [("GET", 3), ("PUT", 7)])
+        self.assertFalse(engine.find("/api", exact=True)["routes"])
+        self.assertEqual(engine.check()["unresolved_routes"], [
+            {"file": "Controller.java", "line": 14, "fn": "Other.unknown"},
+        ])
+        items = engine.outline("Controller.java")["items"]
+        badges = {item["name"]: item.get("route") for item in items}
+        self.assertEqual(badges["Controller.read"], "GET /api/item")
+        self.assertEqual(badges["Other.unknown"], "GET (unresolved)")
+
+    def test_multiline_and_composed_webflux_wiring(self) -> None:
+        self.write("Routes.java", """
+            class Routes {
+                RouterFunction<ServerResponse> routes() {
+                    return RouterFunctions.route()
+                        .path("/api", b -> b.GET(
+                            "/list", this::list))
+                        .route(RequestPredicates.method(HttpMethod.PATCH)
+                            .and(RequestPredicates.path("/api/edit")), this::edit)
+                        .build();
+                }
+            }
+        """)
+        self.write("frontend.js", """
+            fetch("/api/list");
+            fetch("/api/edit", {method: "PATCH"});
+            fetch("/api/missing");
+            fetch("/api/list", {method: "DELETE"});
+        """)
+        engine = CodeMapEngine(self.root)
+        for path, verb, line in [("list", "GET", 4), ("edit", "PATCH", 6)]:
+            route, = engine.find("/api/" + path, exact=True)["routes"]
+            self.assertEqual((route["method"], route["line"], route["handler"]), (verb, line, "this::" + path))
+        result = engine.check()
+        self.assertEqual([f["raw"] for f in result["unmapped_fetches"]], ["/api/missing"])
+        mismatch, = result["method_mismatches"]
+        self.assertEqual((mismatch["method"], mismatch["raw"], mismatch["allowed"]), ("DELETE", "/api/list", ["GET"]))
+
+    def test_same_line_webflux_accept_variants_preserve_order(self) -> None:
+        self.write("Media.java", """
+            class Media {
+                RouterFunction<ServerResponse> routes() {
+                    return RouterFunctions.route()
+                        .GET("/api/media", accept(TEXT_PLAIN), this::plain).GET("/api/media", accept(APPLICATION_JSON), this::json)
+                        .build();
+                }
+            }
+        """)
+        routes = CodeMapEngine(self.root).find("/api/media", exact=True)["routes"]
+        self.assertEqual(
+            [(r["order"], r["accept"], r["handler"]) for r in routes],
+            [(1, "TEXT_PLAIN", "this::plain"), (2, "APPLICATION_JSON", "this::json")],
+        )
+
     def test_spring_routes_thymeleaf_jsp_outline_and_value_properties(self) -> None:
         self.write(
             "src/main/java/com/example/OrderController.java",
@@ -214,7 +445,7 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
         # --outline on .kt
         kt_outline = engine.outline("src/main/kotlin/com/example/CustomerController.kt")
         by_name = {it["name"]: it for it in kt_outline["items"]}
-        self.assertEqual(by_name["CustomerDto"]["kind"], "class")
+        self.assertEqual(by_name["CustomerDto"]["kind"], "data class")
         self.assertEqual(by_name["CustomerController"]["kind"], "class")
         self.assertIn("@RestController", by_name["CustomerController"]["route"])
         self.assertIn("/api/customers", by_name["CustomerController"]["route"])
@@ -450,3 +681,75 @@ class SpringBootIntegrationTests(FakeRepoTestCase):
         self.assertEqual(chk["method_mismatches"], [])
         self.assertEqual(len(chk["cross_port_fetches"]), 1)
         self.assertEqual(chk["cross_port_fetches"][0]["target_server"], "billing")
+
+    def test_configuration_properties_bind_flattened_yaml_leaves(self) -> None:
+        self.write(
+            "src/main/java/com/example/ApplicationConfig.java",
+            """
+            package com.example;
+
+            import org.springframework.boot.context.properties.ConfigurationProperties;
+
+            @ConfigurationProperties(prefix = "application")
+            public class ApplicationConfig {
+                private AccountBalance accountBalance;
+                private String secret;
+
+                public static class AccountBalance {
+                    private int requestTimeOutInMs;
+                }
+            }
+            """,
+        )
+        self.write(
+            "src/main/kotlin/com/example/RabbitConfig.kt",
+            """
+            package com.example
+
+            import org.springframework.boot.context.properties.ConfigurationProperties
+
+            @ConfigurationProperties("rabbitmq")
+            data class RabbitConfig(
+                val username: String,
+                val password: String,
+            )
+            """,
+        )
+        self.write(
+            "src/main/java/com/example/Reader.java",
+            """
+            package com.example;
+
+            import org.springframework.beans.factory.annotation.Value;
+
+            public class Reader {
+                @Value("${application.account-balance.request-timeout-in-ms}")
+                private int wrongSpelling;
+
+                @Value("${encryptPassword.aig}")
+                private String encryptPassword;
+            }
+            """,
+        )
+        self.write(
+            "src/main/resources/application.yml",
+            """
+            application:
+              account-balance:
+                request-time-out-in-ms: 3000
+              secret: kept
+              unused-leaf: 1
+            rabbitmq:
+              username: app
+              password: hidden
+            encryptPassword:
+              aig: #placeholder#
+            """,
+        )
+        chk = CodeMapEngine(self.root).check()
+        self.assertEqual(
+            chk["unknown_setting_reads"],
+            ["application.account-balance.request-timeout-in-ms"],
+        )
+        self.assertEqual(chk["unused_settings"], ["application.unused-leaf"])
+        self.assertNotIn("encryptPassword.aig", chk["unknown_setting_reads"])

@@ -1,8 +1,9 @@
 """Small lexical helpers for statically inspecting JS/TS calls and module bindings."""
 from __future__ import annotations
 
+import posixpath
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from typing import NamedTuple
 
 IDENT = r"[A-Za-z_$][\w$]*"
@@ -187,3 +188,24 @@ class JSSource:
                     yield ModuleBinding(local, module, member)
         elif self.words(start, start + 2) == ("*", "as") and start + 2 < end:
             yield ModuleBinding(self.text(start + 2), module, "*")
+
+
+_EXTENSIONS = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+
+
+def resolve_module(rel: str, specifier: str, sources: Collection[str]) -> str:
+    if not specifier.startswith(("./", "../")):
+        return ""
+    base = posixpath.normpath(posixpath.join(posixpath.dirname(rel), specifier))
+    if base in sources:
+        return base
+    stem, suffix = posixpath.splitext(base)
+    rewritten = {".js": (".ts", ".tsx"), ".mjs": (".mts",), ".cjs": (".cts",)}
+    for candidate in (
+        *(stem + ext for ext in rewritten.get(suffix, ())),
+        *(base + ext for ext in _EXTENSIONS),
+        *(base + "/index" + ext for ext in _EXTENSIONS),
+    ):
+        if candidate in sources:
+            return candidate
+    return ""

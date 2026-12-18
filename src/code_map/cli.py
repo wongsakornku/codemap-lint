@@ -5,7 +5,7 @@ import argparse
 import sys
 from pathlib import Path
 from tomllib import TOMLDecodeError
-from typing import NoReturn
+from typing import Any, NoReturn
 
 from code_map import __version__
 from code_map.config import load_config
@@ -40,6 +40,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--limit", type=int, default=40, help="Max items per section in --find (0 = unlimited, default 40)")
     ap.add_argument("--all", action="store_true", help="Lift per-section caps in --find (alias for --limit 0)")
+    ap.add_argument("--kind", action="append", choices=("definition", "caller", "route", "text"),
+                    help="Show only this kind of --find result (repeatable)")
     ap.add_argument("--exact", action="store_true", help="Match whole-word / exact symbol names in --find")
     ap.add_argument("-s", "--case-sensitive", action="store_true", help="Case-sensitive matching in --find")
     ap.add_argument("--strict", action="store_true", help="Exit 1 on info findings as well as errors in --check")
@@ -56,10 +58,31 @@ def _input_error(message: str, as_json: bool) -> int:
     return 2
 
 
+def _select_kinds(result: dict[str, Any], kinds: list[str]) -> dict[str, Any]:
+    keys = {"query", "error", "note"}
+    if "route" in kinds:
+        keys.add("routes")
+    if "caller" in kinds:
+        keys.update(("fetches", "webclient"))
+    if "text" in kinds:
+        keys.update(("text", "other", "unclassified", "unclassified_total"))
+    selected = {k: v for k, v in result.items() if k in keys}
+    for lang in ("js", "python", "java", "go"):
+        symbols = result.get(lang, {})
+        for kind, key in (("definition", "definitions"), ("caller", "calls")):
+            if kind in kinds and symbols.get(key):
+                selected.setdefault(lang, {})[key] = symbols[key]
+    suffixes = tuple(s for k, s in (("definition", "_defs"), ("caller", "_calls")) if k in kinds)
+    selected["truncated"] = {k: v for k, v in result.get("truncated", {}).items() if k in keys or k.endswith(suffixes)}
+    return selected
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
 
+    if args.kind and not args.find:
+        return _input_error("--kind requires --find", args.as_json)
     root = Path(args.root).resolve() if args.root else find_project_root(Path.cwd())
     if not root.is_dir():
         return _input_error(f"project root is not a directory: {root}", args.as_json)
@@ -92,23 +115,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.find:
         queries = [q.strip() for q in args.find.split(",") if q.strip()] or [args.find]
-        if len(queries) > 1:
-            results = engine.find_many(queries, limit=limit, exact=args.exact, case_sensitive=args.case_sensitive)
-            print(
-                format_json(results)
-                if args.as_json
-                else "\n".join(format_find(r, limit=limit) for r in results)
-            )
-            return 1 if any(r.get("error") for r in results) else 0
-        res = engine.find(queries[0], limit=limit, exact=args.exact, case_sensitive=args.case_sensitive)
-        print(format_json(res) if args.as_json else format_find(res, limit=limit))
-        return 1 if res.get("error") else 0
+        results = engine.find_many(queries, limit=limit, exact=args.exact, case_sensitive=args.case_sensitive)
+        if args.kind:
+            results = [_select_kinds(r, args.kind) for r in results]
+        if args.as_json:
+            print(format_json(results if len(results) > 1 else results[0]))
+        else:
+            print("\n".join(format_find(r, limit=limit) for r in results))
+        return 1 if any(r.get("error") for r in results) else 0
 
     # Default or --check
     res = engine.check()
     has_errors = any(bool(res.get(k)) for k in ERROR_KEYS)
     has_info = any(bool(res.get(k)) for k in INFO_KEYS)
-    out_res = {k: v for k, v in res.items() if k not in INFO_KEYS} if args.errors_only else res
+    out_res = {k: v for k, v in res.items() if k not in INFO_KEYS and k != "coverage"} if args.errors_only else res
     print(format_json(out_res) if args.as_json else format_check(out_res))
     if has_errors or (args.strict and has_info):
         return 1

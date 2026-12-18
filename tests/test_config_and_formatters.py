@@ -181,3 +181,30 @@ class ConfigAndFormatterTests(FakeRepoTestCase):
         self.assertIn("[tests] (top 2 of 4 files, --all for all)", rendered)
         self.assertIn("showing 1 of 3", rendered)
         self.assertIn("README.md: (+2 more hits)", rendered)
+
+    def test_format_find_omits_method_bodies_when_many_contexts_match(self) -> None:
+        def context(index: int) -> dict:
+            return {
+                "name": f"Handler.m{index}",
+                "file": "Handler.java",
+                "line": index,
+                "end": index + 2,
+                "operators": [{"name": "timeout", "line": index}],
+                "calls": [{"receiver": "repo", "type": "Repo", "method": "save", "line": index + 1}],
+            }
+
+        many = format_find({"query": "m", "java": {"contexts": [context(i) for i in range(1, 5)]}})
+        self.assertIn("1 timeout", many)
+        self.assertNotIn("repo.save", many)
+        self.assertIn("4 typed calls omitted", many)
+        one = format_find({"query": "m", "java": {"contexts": [context(1)]}})
+        self.assertIn("repo.save (Repo)", one)
+        plain = [dict(context(i), operators=[]) for i in range(1, 5)]
+        defs_only = format_find({
+            "query": "m",
+            "java": {"contexts": plain, "definitions": [
+                {"kind": "method", "name": "Handler.m1", "file": "Handler.java", "line": 1},
+            ]},
+        })
+        self.assertNotIn("[java_contexts]", defs_only)
+        self.assertIn("method Handler.m1:1", defs_only)

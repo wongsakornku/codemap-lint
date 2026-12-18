@@ -685,3 +685,49 @@ class NodeWebIntegrationTests(FakeRepoTestCase):
 
         self.assertEqual(init_count, 0)
         self.assertEqual(check["unmapped_fetches"], [])
+
+    def test_tanstack_file_route_matches_and_localhost_keeps_origin(self) -> None:
+        self.write(
+            "src/routes/api.resume-chat.ts",
+            """
+            import { createFileRoute } from '@tanstack/react-router';
+            export const Route = createFileRoute('/api/resume-chat')({
+              server: {
+                handlers: {
+                  POST: async () => new Response('ok'),
+                },
+              },
+            });
+            """,
+        )
+        self.write(
+            "src/routes/about.ts",
+            """
+            import { createFileRoute } from '@tanstack/react-router';
+            export const Route = createFileRoute('/about')({ component: About });
+            """,
+        )
+        self.write(
+            "src/lib/resume-ai-hook.ts",
+            """
+            fetchServerSentEvents('/api/resume-chat');
+            fetch('http://localhost:11434/api/generate', { method: 'POST' });
+            fetch('/api/missing');
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual(
+            [(item["method"], item["norm"]) for item in engine.find("/api/resume-chat", exact=True)["routes"]],
+            [("POST", "/api/resume-chat")],
+        )
+        self.assertEqual(engine.find("/about", exact=True)["routes"], [])
+        self.assertEqual(check["method_mismatches"], [])
+        unmapped = check["unmapped_fetches"]
+        self.assertEqual(
+            [(item["raw"], item["norm"]) for item in unmapped],
+            [
+                ("http://localhost:11434/api/generate", "/api/generate"),
+                ("/api/missing", "/api/missing"),
+            ],
+        )

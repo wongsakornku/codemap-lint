@@ -13,11 +13,10 @@ from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import join_url_prefix, normalize_api_path, route_service_for
-from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier
+from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier, resolve_module
 
 _PACKAGES = ("express", "fastify", "hono")
 _QUOTED_PACKAGES = tuple(f"{q}{p}{q}" for p in _PACKAGES for q in ("'", '"', "`"))
-_EXTENSIONS = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
 _METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "all"}
 
 
@@ -52,24 +51,6 @@ class Route(NamedTuple):
     method: str
     path: str
     line: int
-
-
-def _resolve_module(rel: str, specifier: str, sources: Mapping[str, str]) -> str:
-    if not specifier.startswith(("./", "../")):
-        return ""
-    base = posixpath.normpath(posixpath.join(posixpath.dirname(rel), specifier))
-    if base in sources:
-        return base
-    stem, suffix = posixpath.splitext(base)
-    rewritten = {".js": (".ts", ".tsx"), ".mjs": (".mts",), ".cjs": (".cts",)}
-    for candidate in (
-        *(stem + ext for ext in rewritten.get(suffix, ())),
-        *(base + ext for ext in _EXTENSIONS),
-        *(base + "/index" + ext for ext in _EXTENSIONS),
-    ):
-        if candidate in sources:
-            return candidate
-    return ""
 
 
 def _manifest_detected(src: str) -> bool:
@@ -111,7 +92,7 @@ def _fastify_entries(rel: str, src: str, sources: Mapping[str, str]) -> set[str]
                 specifier = words[i + 2]
                 if not specifier.startswith(("./", "../", "/")):
                     specifier = "./" + specifier
-                if target := _resolve_module(rel, specifier, sources):
+                if target := resolve_module(rel, specifier, sources):
                     entries.add(target)
     return entries
 
@@ -151,7 +132,7 @@ class NodeModule:
         for binding in js.bindings():
             if binding.module in _PACKAGES:
                 self.packages[binding.local] = (binding.module, binding.member)
-            elif target := _resolve_module(rel, binding.module, sources):
+            elif target := resolve_module(rel, binding.module, sources):
                 self.imports[binding.local] = (target, binding.member)
         self._collect_declarations()
         for i, token in enumerate(js.tokens):
@@ -276,7 +257,7 @@ class NodeModule:
             if member in ("*", "default"):
                 return module, self.js.text(start + 2)
         if js_arg := self.js.literal_require(start, end):
-            if module := _resolve_module(self.rel, js_arg, self.sources):
+            if module := resolve_module(self.rel, js_arg, self.sources):
                 return module, "default"
         return None
 
@@ -391,6 +372,12 @@ class NodeModule:
             if path and (methods or verb in ("use", "route", "register")):
                 literals.setdefault(path.line, set()).add(path.column)
             raw_path = path.literal() if path else None
+            if package == "express" and raw_path in ("*", "/*"):
+                # A Next.js dispatcher delegates matching to the file-based router.
+                handlers = {js.text(j - 4) for j, t in enumerate(js.tokens)
+                            if t.text == "getRequestHandler" and js.text(j - 3) == "=" and js.text(j - 1) == "."}
+                if handlers.intersection(js.words(args[0][1], js.closes[opening])):
+                    continue
             if methods and raw_path and raw_path.startswith(("/", "*")):
                 line = js.tokens[opening - 1 if js.text(i) == "." else i].line
                 routes[owner].extend(

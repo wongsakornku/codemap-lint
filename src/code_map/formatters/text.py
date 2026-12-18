@@ -13,13 +13,29 @@ def format_locs(locs: list[dict[str, Any]]) -> str:
     return ", ".join(f"{f}:{','.join(ls)}" for f, ls in by_file.items())
 
 
+def _context_lines(operators: list[dict[str, Any]], calls: list[dict[str, Any]]) -> list[str]:
+    """One compact line per source line: operator names, then typed calls."""
+    by_line: dict[int, list[str]] = {}
+    for op in operators:
+        line = op["line"]
+        span = f"{line}-{op['end']}" if op.get("end") and op["end"] != line else str(line)
+        by_line.setdefault(line, []).append(f"{span} {op['name']}")
+    for site in calls:
+        by_line.setdefault(site["line"], []).append(
+            f"{site['receiver']}.{site['method']} ({site['type']})"
+        )
+    return [f"    {', '.join(by_line[line])}" for line in sorted(by_line)]
+
+
 def format_outline(res: dict[str, Any]) -> str:
     if res.get("error"):
         return f"{res.get('file')}: {res['error']}"
     lines = [f"# {res['file']} ({res['total_lines']} lines)"]
     for it in res.get("items", []):
         suffix = f"\t{it['route']}" if it.get("route") else ""
-        lines.append(f"{it['lines']}\t{it['kind']}\t{it['name']}{suffix}")
+        modifier = "suspend " if it.get("suspend") else ""
+        lines.append(f"{it['lines']}\t{modifier}{it['kind']}\t{it['name']}{suffix}")
+        lines.extend(_context_lines(it.get("operators", []), []))
     return "\n".join(lines)
 
 
@@ -30,44 +46,16 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
     if res.get("note"):
         lines.append(f"# note: {res['note']}")
 
-    if res.get("env"):
-        lines.append("[env]")
-        for k, d in res["env"].items():
-            parts = [
-                f"{lbl}: {format_locs(d[key])}"
-                for key, lbl in (("reads", "read"), ("example", "example"), ("sh", "sh"))
-                if d.get(key)
-            ]
-            lines.append(f"  {k}: " + " | ".join(parts or ["(declared nowhere)"]))
-
-    for sec in ("settings_uses", "settings_decl", "settings_web", "onclicks", "dom_ids"):
-        data = res.get(sec) or {}
-        if not data:
-            continue
-        lines.append(f"[{sec}]")
-        if sec == "dom_ids" and len(data) > 15 and limit > 0:
-            per_file: dict[str, list[str]] = defaultdict(list)
-            for k, locs in data.items():
-                per_file[locs[0]["file"]].append(k)
-            for f, ids in per_file.items():
-                shown = ", ".join(ids[:6]) + (f", ... +{len(ids) - 6}" if len(ids) > 6 else "")
-                lines.append(f"  {f}: {len(ids)} ids ({shown})")
-            lines.append("  (--all lists every id with its lines)")
-            continue
-        for k, locs in data.items():
-            if sec == "settings_uses":
-                reads = ", ".join(
-                    f"{x['file']}:{x['line']}" + (f" (in {x['fn']})" if x.get("fn") else "")
-                    for x in locs
-                )
-                lines.append(f"  {k}: {reads}")
-            else:
-                lines.append(f"  {k}: {format_locs(locs)}")
-
     if res.get("routes"):
         lines.append("[routes]")
         for r in res["routes"]:
             status = " (mount unresolved)" if r.get("mount_unresolved") else ""
+            if r.get("order"):
+                status += f" #{r['order']}"
+            if r.get("accept"):
+                status += f" Accept={r['accept']}"
+            if r.get("handler"):
+                status += f" ({r['handler']})"
             lines.append(f"  {r['method']} {r['path']} -> {r['file']}:{r['line']}{status}")
 
     if res.get("fetches"):
@@ -80,7 +68,8 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
             else:
                 tag = ""
             fn = f" (in {f['fn']})" if f.get("fn") else ""
-            lines.append(f"  {f['raw']} -> {f['file']}:{f['line']}{fn}{tag}")
+            method = f"{f['method']} " if f.get("method") else ""
+            lines.append(f"  {method}{f['raw']} -> {f['file']}:{f['line']}{fn}{tag}")
 
     if res.get("includes"):
         lines.append("[template_includes]")
@@ -149,19 +138,104 @@ def format_find(res: dict[str, Any], limit: int = 40) -> str:
 
     for language in ("java", "go"):
         symbols = res.get(language) or {}
+        if symbols.get("contexts"):
+            contexts = symbols["contexts"]
+            # A common name such as process() matches many methods. Their locations
+            # are already in defs, so expand bodies only for a few matches and keep
+            # a context section when it adds operator chains.
+            show_calls = len(contexts) <= 3
+            has_operators = any(ctx.get("operators") for ctx in contexts)
+            if show_calls or has_operators:
+                lines.append("[java_contexts]")
+                hidden_calls = 0
+                for ctx in contexts:
+                    lines.append(f"  {ctx['name']} -> {ctx['file']}:{ctx['line']}-{ctx['end']}")
+                    calls = ctx.get("calls") or []
+                    if not show_calls:
+                        hidden_calls += len(calls)
+                        calls = []
+                    lines.extend(_context_lines(ctx.get("operators") or [], calls))
+                if hidden_calls:
+                    lines.append(
+                        f"  ({hidden_calls} typed calls omitted; search one method name to expand its body)"
+                    )
         if symbols.get("definitions"):
             lines.append(f"[{language}_defs]")
+            by_file: dict[str, list[str]] = defaultdict(list)
             for d in symbols["definitions"]:
-                lines.append(f"  {d['kind']} {d['name']} -> {d['file']}:{d['line']}")
+                by_file[d["file"]].append(f"{d['kind']} {d['name']}:{d['line']}")
+            for f, items in by_file.items():
+                lines.append(f"  {f}: {', '.join(items)}")
         for key, fmt_key in (("calls", lambda n: f"{n}()"), ("imports", lambda n: n)):
             if symbols.get(key):
                 lines.append(f"[{language}_{key}]")
                 by_name = defaultdict(list)
+                candidates = {}
                 for item in symbols[key]:
-                    by_name[item["name"]].append(item)
-                for n, locs in by_name.items():
-                    lines.append(f"  {fmt_key(n)}: {format_locs(locs)}")
+                    by_name[fmt_key(item["name"])].append(item)
+                    if item.get("candidates"):
+                        candidates[item["name"]] = item["candidates"]
+                for label, locs in by_name.items():
+                    typed = [item["receiver_type"] for item in locs if item.get("receiver_type")]
+                    prefix = f"{typed[0]}." if len(typed) == len(locs) and len(set(typed)) == 1 else ""
+                    lines.append(f"  {prefix}{label}: {format_locs(locs)}")
+                for name, targets in candidates.items():
+                    lines.append(f"  {name} candidates: {', '.join(targets)}")
 
+    if res.get("env"):
+        lines.append("[env]")
+        for k, d in res["env"].items():
+            parts = [
+                f"{lbl}: {format_locs(d[key])}"
+                for key, lbl in (("reads", "read"), ("example", "example"), ("sh", "sh"))
+                if d.get(key)
+            ]
+            lines.append(f"  {k}: " + " | ".join(parts or ["(declared nowhere)"]))
+
+    for sec in ("settings_uses", "settings_decl", "settings_web", "onclicks", "dom_ids"):
+        data = res.get(sec) or {}
+        if not data:
+            continue
+        lines.append(f"[{sec}]")
+        if sec == "dom_ids" and len(data) > 15 and limit > 0:
+            per_file: dict[str, list[str]] = defaultdict(list)
+            for k, locs in data.items():
+                per_file[locs[0]["file"]].append(k)
+            for f, ids in per_file.items():
+                shown = ", ".join(ids[:6]) + (f", ... +{len(ids) - 6}" if len(ids) > 6 else "")
+                lines.append(f"  {f}: {len(ids)} ids ({shown})")
+            lines.append("  (--all lists every id with its lines)")
+            continue
+        for k, locs in data.items():
+            if sec == "settings_uses":
+                reads = ", ".join(
+                    f"{x['file']}:{x['line']}" + (f" (in {x['fn']})" if x.get("fn") else "")
+                    for x in locs
+                )
+                lines.append(f"  {k}: {reads}")
+            else:
+                lines.append(f"  {k}: {format_locs(locs)}")
+
+    if res.get("maven"):
+        lines.append("[maven]")
+        for entry in res["maven"]:
+            roots = entry.get("source_roots") or {}
+            suffix = ""
+            if roots:
+                folded = "; ".join(f"{phase}: {', '.join(paths)}" for phase, paths in roots.items())
+                suffix = f" [{folded}]"
+            lines.append(
+                f"  {entry['kind']} {entry['group']}:{entry['name']} -> {entry['file']}:{entry['line']}{suffix}"
+            )
+    if res.get("webclient"):
+        lines.append("[webclient]")
+        for call in res["webclient"]:
+            uri = call["uri"]
+            if call.get("template") and call["template"] != uri:
+                uri = f"{uri} [{call['template']}]"
+            base = f"base={call['base_ref']} " if call.get("base_ref") else ""
+            query = f" query={','.join(call['query_keys'])}" if call.get("query_keys") else ""
+            lines.append(f"  {call['method']} {base}{uri}{query} -> {call['file']}:{call['line']}")
     if res.get("text"):
         lines.append("[text]")
         for t in res["text"]:
@@ -211,7 +285,7 @@ def format_check(res: dict[str, Any]) -> str:
     if res.get("unmapped_fetches"):
         lines.append("unmapped_fetches:")
         for f in res["unmapped_fetches"]:
-            hint = "  [hint: use explicit literal '/api/...' strings instead of dynamic prefix]" if "${" in f["raw"] else ""
+            hint = "  [hint: use explicit literal '/api/...' strings instead of dynamic prefix]" if f["raw"].startswith("${") else ""
             lines.append(f"  {f['raw']} -> {f['file']}:{f['line']}{hint}")
     if res.get("method_mismatches"):
         lines.append("method_mismatches:")
@@ -235,6 +309,16 @@ def format_check(res: dict[str, Any]) -> str:
     if not lines:
         lines.append("OK (0 wiring issues)")
 
+    if coverage := res.get("coverage"):
+        lines.append(
+            f"API coverage: {coverage['route_paths']} route paths, "
+            f"{coverage['matched_paths']}/{coverage['checked_requests']} requests matched by path, "
+            f"{coverage['unresolved_origins']} unresolved origins"
+        )
+    if res.get("unresolved_routes"):
+        lines.append("info unresolved_routes:")
+        for route in res["unresolved_routes"]:
+            lines.append(f"  {route['fn']} -> {route['file']}:{route['line']}")
     if res.get("unresolved_api_origins"):
         lines.append("info unresolved_api_origins:")
         for f in res["unresolved_api_origins"]:

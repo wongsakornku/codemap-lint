@@ -1,4 +1,4 @@
-"""Next.js App Router framework adapter (app/**/route.{ts,tsx,js,mjs})."""
+"""Next.js App and Pages Router framework adapter."""
 from __future__ import annotations
 
 import re
@@ -8,7 +8,9 @@ from code_map.core.cache import FileCache
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import normalize_api_path
+from code_map.parsers.js_source import JSSource
 
+PAGES_API_RE = re.compile(r"(?:^|/)pages/(api/.+)(?<!\.d)\.(?:tsx?|jsx?|mjs)$")
 NEXT_ROUTE_FILE_RE = re.compile(r"(?:^|/)app/(?:(.+)/)?route\.(?:ts|tsx|js|mjs)$")
 _HTTP_VERBS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 _VERB_ALT = "|".join(_HTTP_VERBS)
@@ -19,12 +21,15 @@ _ROUTE_GROUP_RE = re.compile(r"^\([^)]+\)$")
 
 
 def nextjs_route_path(rel: str, api_prefixes: tuple[str, ...] = ("/api/",)) -> str | None:
-    """Convert a Next.js App Router file path into an API URL path, or None if not an API route."""
+    """Convert a Next.js file path into an API URL path, or None if not an API route."""
     norm_rel = rel.replace("\\", "/")
     m = NEXT_ROUTE_FILE_RE.search(norm_rel)
-    if not m:
+    if pages := PAGES_API_RE.search(norm_rel):
+        raw_sub = pages.group(1).removesuffix("/index")
+    elif m:
+        raw_sub = m.group(1) or ""
+    else:
         return None
-    raw_sub = m.group(1) or ""
     segs = [s for s in raw_sub.split("/") if s and not _ROUTE_GROUP_RE.match(s)]
     url_path = "/" + "/".join(segs) if segs else "/"
     for pref in api_prefixes or ("/api/",):
@@ -34,14 +39,46 @@ def nextjs_route_path(rel: str, api_prefixes: tuple[str, ...] = ("/api/",)) -> s
     return None
 
 
+def _pages_methods(js: JSSource) -> dict[str, int]:
+    export_line = 0
+    methods: dict[str, int] = {}
+    for i, token in enumerate(js.tokens):
+        if token.text == "export" and js.text(i + 1) == "default":
+            export_line = token.line
+        if token.text not in ("req", "request") or js.words(i + 1, i + 3) != (".", "method"):
+            continue
+        op = js.words(i + 3, i + 5)
+        if op in (("=", "="), ("!", "=")):
+            value = i + 5 + (js.text(i + 5) == "=")
+            if op[0] == "!":
+                # Infer only a rejecting guard such as if (req.method !== 'GET') return res.status(405).
+                body = value + 2
+                if js.text(value + 1) != ")" or js.text(body + (js.text(body) == "{")) not in ("return", "throw"):
+                    continue
+            verb = js.literal((value, value + 1))
+            if verb and (name := verb.literal()) in _HTTP_VERBS:
+                methods.setdefault(name, token.line)
+        elif js.words(i - 2, i) == ("switch", "(") and js.text(i + 4) == "{":
+            j = i + 5
+            while j < js.closes.get(i + 4, i):
+                if js.text(j) == "case" and (verb := js.literal((j + 1, j + 2))):
+                    if (name := verb.literal()) in _HTTP_VERBS:
+                        methods.setdefault(name, js.tokens[j].line)
+                j = js.closes.get(j, j) + 1
+    if not export_line:
+        return {}
+    return methods or {"ANY": export_line}
+
+
 class NextJSAdapter:
-    """Extracts App Router API handlers from app/**/route.{ts,tsx,js,mjs}."""
+    """Extracts App and Pages Router API handlers."""
 
     name = "nextjs"
 
     def detect(self, files: DiscoveredFiles, cache: FileCache) -> bool:
         for fp in files.ts_files + files.js_non_vendor_files:
-            if NEXT_ROUTE_FILE_RE.search(fp.replace("\\", "/")):
+            path = fp.replace("\\", "/")
+            if NEXT_ROUTE_FILE_RE.search(path) or PAGES_API_RE.search(path):
                 return True
         return False
 
@@ -61,6 +98,10 @@ class NextJSAdapter:
             if not url_path:
                 continue
             norm = normalize_api_path(url_path)
+            if PAGES_API_RE.search(rel):
+                for verb, line_no in _pages_methods(cache.read_js(fp)).items():
+                    facts.routes.append(RouteDef(method=verb, path=url_path, norm=norm, file=rel, line=line_no))
+                continue
             for lineno, line in enumerate(cache.read_lines(fp), 1):
                 verbs: list[str] = []
                 m = _EXPORT_FN_PAT.match(line) or _EXPORT_CONST_PAT.match(line)

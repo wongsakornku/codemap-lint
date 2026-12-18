@@ -358,7 +358,9 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
             if not is_file:
                 continue
             if matcher.is_ignored(rel, is_dir=False, active_rules=active_rules, skip_ancestor_checks=True):
-                continue
+                # Spring services often gitignore application*.yml while @Value still names those keys.
+                if not _SPRING_CFG_RE.match(name):
+                    continue
             try:
                 fsize = entry.stat(follow_symlinks=False).st_size
             except OSError:

@@ -29,6 +29,8 @@ class OutlineItem:
     start_line: int
     end_line: int
     extra: str = ""
+    suspend: bool = False
+    operators: tuple[dict[str, Any], ...] = ()
 
     @property
     def lines(self) -> str:
@@ -38,6 +40,10 @@ class OutlineItem:
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"kind": self.kind, "name": self.name, "lines": self.lines}
+        if self.suspend:
+            out["suspend"] = True
+        if self.operators:
+            out["operators"] = list(self.operators)
         if self.extra:
             out["route"] = self.extra
         return out
@@ -54,6 +60,9 @@ class RouteDef:
     line: int
     service: str = ""
     mount_unresolved: bool = False
+    handler: str = ""
+    accept: str = ""
+    order: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -65,6 +74,12 @@ class RouteDef:
         }
         if self.service:
             out["service"] = self.service
+        if self.accept:
+            out["accept"] = self.accept
+        if self.order:
+            out["order"] = self.order
+        if self.handler:
+            out["handler"] = self.handler
         if self.mount_unresolved:
             out["mount_unresolved"] = True
         return out
@@ -123,6 +138,9 @@ class LayerFacts:
     """Language-agnostic intermediate representation shared between adapters and checkers."""
 
     routes: list[RouteDef] = field(default_factory=list)
+    maven: list[dict[str, Any]] = field(default_factory=list)
+    webclient: list[dict[str, Any]] = field(default_factory=list)
+    unresolved_routes: list[Location] = field(default_factory=list)
     proxy_prefixes: set[str] = field(default_factory=set)
     api_calls: list[ApiCall] = field(default_factory=list)
     dom_defs: dict[str, list[Location]] = field(default_factory=dict)
@@ -148,6 +166,9 @@ class LayerFacts:
     def merge(self, other: LayerFacts) -> None:
         """Merge facts from another adapter into this instance."""
         self.routes.extend(other.routes)
+        self.maven.extend(other.maven)
+        self.webclient.extend(other.webclient)
+        self.unresolved_routes.extend(other.unresolved_routes)
         self.proxy_prefixes.update(other.proxy_prefixes)
         self.api_calls.extend(other.api_calls)
         self.template_includes.extend(other.template_includes)

@@ -163,3 +163,96 @@ class NextJSIntegrationTests(FakeRepoTestCase):
         self.assertEqual(chk["method_mismatches"], [])
         self.assertEqual(chk["unused_env_example"], [])
         self.assertEqual(chk["undeclared_env_reads"], [])
+
+    def test_pages_router_and_shared_axios_clients(self) -> None:
+        self.write("src/pages/api/jobs/[id].ts", """
+            export default withAuth(roles, async (req, res) => {
+              // req.method === "DELETE"
+              if (req.method === "GET") return res.end();
+            });
+        """)
+        self.write("pages/api/jobs/index.js", """
+            export default function handler(req, res) {
+              switch (req.method) {
+                case 'POST': return res.end();
+                case 'PUT': return res.end();
+              }
+            }
+        """)
+        self.write("src/http/index.ts", """
+            import axios from 'axios';
+            const config: AxiosRequestConfig = {baseURL: '/api/'};
+            export const client = axios.create(config);
+            export default axios.create({baseURL: '/api'});
+        """)
+        self.write("src/services/jobs.js", """
+            import api, {client as jobs} from '../http';
+            jobs.post('jobs');
+            api.delete(`/jobs/${jobId}`);
+            jobs.get('missing');
+            api.get('/api/remote', {baseURL: host});
+        """)
+        engine = CodeMapEngine(self.root)
+        result = engine.find("/api/jobs/[id]", exact=True)
+        self.assertEqual([r["method"] for r in result["routes"]], ["GET"])
+        self.assertEqual([f["method"] for f in result["fetches"]], ["DELETE"])
+        concrete = engine.find("/api/jobs/42", exact=True)
+        self.assertEqual(concrete["routes"], result["routes"])
+        self.assertEqual(concrete["fetches"], result["fetches"])
+        check = engine.check()
+        self.assertEqual(check["coverage"], {
+            "route_paths": 2, "checked_requests": 3, "matched_paths": 2, "unresolved_origins": 1,
+        })
+        self.assertEqual([f["allowed"] for f in check["method_mismatches"]], [["GET"]])
+        self.assertEqual([f["raw"] for f in check["unmapped_fetches"]], ["/api/missing"])
+        self.assertEqual(engine.outline("src/pages/api/jobs/[id].ts")["items"][0]["lines"], "1-4")
+
+    def test_next_dispatch_does_not_hide_broken_paths_or_docs(self) -> None:
+        self.write("server.js", """
+            const express = require('express');
+            const app = require('next')({});
+            const handle = app.getRequestHandler();
+            const server = express();
+            server.all('*', (req, res) => handle(req, res));
+        """)
+        self.write("pages/api/users/[id]/password.js", "export default function handler(req, res) {}")
+        self.write("client.ts", "fetch(`/api/users/exports/${jobId}`);")
+        self.write("docs/api.md", "`oldMethod` calls `/api/users/[uid]/old` or `/api/users/[uid]/password`")
+        engine = CodeMapEngine(self.root)
+        self.assertEqual([f["norm"] for f in engine.check()["unmapped_fetches"]], ["/api/users/exports/{}"])
+        self.assertEqual([m["missing"] for m in engine.check_docs(["docs/api.md"])["missing"]],
+                         ["oldMethod", "/api/users/[uid]/old"])
+
+    def test_component_callbacks_and_object_methods(self) -> None:
+        self.write("panel.tsx", """
+            export function Panel() {
+              const retry = useCallback(() => {
+                service.load();
+              }, []);
+              const reset = () => {};
+            }
+            const service = {
+              load: async(id: string) => {
+                return id;
+              },
+            };
+        """)
+        engine = CodeMapEngine(self.root)
+        items = {i["name"]: i["lines"] for i in engine.outline("panel.tsx")["items"]}
+        self.assertEqual(items, {"Panel": "1-6", "retry": "2-4", "reset": "5", "load": "8-10"})
+        self.assertEqual([c["line"] for c in engine.find("load", exact=True)["js"]["calls"]], [3])
+
+    def test_pages_rejecting_guard_and_unknown_method(self) -> None:
+        self.write("pages/api/upload.ts", """
+            export default function handler(req, res) {
+              if (req.method !== "POST") return res.status(405).end();
+            }
+        """)
+        self.write("pages/api/log.ts", """
+            export default function handler(req, res) {
+              if (req.method !== "GET") log(req);
+            }
+        """)
+        self.write("ui.js", "fetch('/api/upload'); fetch('/api/log', {method: 'POST'});")
+        check = CodeMapEngine(self.root).check()
+        self.assertEqual([f["allowed"] for f in check["method_mismatches"]], [["POST"]])

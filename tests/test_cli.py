@@ -167,3 +167,14 @@ class CLITests(FakeRepoTestCase):
         data = json.loads(fnd.stdout)
         self.assertNotIn("tests_total", data)
         self.assertNotIn("unclassified_total", data)
+
+    def test_find_kind_filters_text_and_json(self) -> None:
+        self.write("pages/api/tasks.ts", "export default function handler(req, res) {}")
+        self.write("client.ts", "fetch('/api/tasks');")
+        args = ("--find", "/api/tasks", "--kind", "caller")
+        result = self._run_cli(*args)
+        self.assertIn("[fetches]", result.stdout)
+        self.assertNotIn("[routes]", result.stdout)
+        data = json.loads(self._run_cli(*args, "--kind", "route", "--json").stdout)
+        self.assertEqual(set(data), {"query", "routes", "fetches"})
+        self.assertEqual(self._run_cli("--kind", "route").returncode, 2)

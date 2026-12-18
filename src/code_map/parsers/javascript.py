@@ -12,7 +12,14 @@ from code_map.core.cache import FileCache
 from code_map.core.models import ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
 from code_map.frameworks.common import join_url_prefix, normalize_api_path
-from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier, regex_literal_end
+from code_map.parsers.js_source import (
+    JSSource,
+    LiteralPositions,
+    Token,
+    is_identifier,
+    regex_literal_end,
+    resolve_module,
+)
 from code_map.parsers.python_ast import enclosing_fn
 from code_map.parsers.vue_sfc import vue_script_lines
 
@@ -49,6 +56,9 @@ _JS_DEF_PATS = [
         r"""^\s*window\.([A-Za-z_$][\w$]*)\s*=\s*(?:window\.[\w$]+\s*\|\|\s*)?(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>|[A-Za-z_$][\w$]*\s*;)"""
     ),
 ]
+_JS_OBJECT_ARROW_PAT = re.compile(
+    r"^\s*([A-Za-z_$][\w$]*)\s*:\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*(?::[^=]+)?=>"
+)
 _JS_METHOD_PAT = re.compile(r"""^\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*\{""")
 _JS_LINE_STR_PAT = re.compile(r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//.*$)""")
 _JS_STR_REF_PAT = re.compile(r"""["']([a-zA-Z_][a-zA-Z0-9_:-]{1,63})["']""")
@@ -138,6 +148,8 @@ def js_def(line: str) -> str:
         return ""
     if "(" not in s and "=" not in s and "class" not in s:
         return ""
+    if m := _JS_OBJECT_ARROW_PAT.match(line):
+        return m.group(1)
     for pat in _JS_DEF_PATS:
         m = pat.match(line)
         if m:
@@ -323,10 +335,13 @@ def _infer_fetch_method(lines: list[str], idx: int, col: int = 0) -> str | None:
         return m.group(1).upper()
     if re.search(r"""\bmethod\s*:""", call_src):
         return None
-    if re.match(r"""(?:[\w$]+\.)*fetch\s*\(""", chunk):
+    callee = chunk[:paren].rstrip()
+    name = re.split(r"[.\s]", callee)[-1] if callee else ""
+    verb = name.lower()
+    if name == "fetch" or verb in {"get", "head", "options"}:
         return "GET"
-    if "," not in call_src:
-        return "GET"
+    if verb in {"post", "put", "patch", "delete"}:
+        return verb.upper()
     return None
 
 
@@ -457,9 +472,10 @@ def _axios_base(js: JSSource, fields: dict[str, tuple[int, int]], literals: Lite
     return None
 
 
-def _axios_calls(
-    js: JSSource, route_literals: LiteralPositions | None,
-) -> tuple[list[tuple[Token, str, str | None]], LiteralPositions]:
+AxiosClients = dict[str, str | None]
+
+
+def _axios_clients(js: JSSource) -> tuple[AxiosClients, AxiosClients, LiteralPositions]:
     bindings = list(js.bindings())
     libraries = {
         binding.local for binding in bindings if binding.module == "axios" and binding.member in ("default", "*")
@@ -473,17 +489,78 @@ def _axios_calls(
 
     clients: dict[str, str | None] = dict.fromkeys(libraries, "")
     literals: LiteralPositions = {}
+    configs: dict[str, int] = {}
+    exports: dict[str, str] = {}
     for i, token in enumerate(js.tokens):
-        if token.text not in ("const", "let", "var") or not is_identifier(js.text(i + 1)):
+        if token.text == "export" and js.text(i + 1) == "{":
+            for start, end in js.parts(i + 1):
+                exports[js.text(end - 1)] = js.text(start)
+        direct = token.text == "export" and js.text(i + 1) == "default"
+        if direct:
+            name = js.text(i + 2)
+            exports["default"] = name
+            rhs = i + 2
+        elif token.text in ("const", "let", "var") and is_identifier(js.text(i + 1)):
+            name = js.text(i + 1)
+            assign = i + 2
+            if js.text(assign) == ":":
+                while js.text(assign) not in ("=", ";", "{", ""):
+                    assign += 1
+            if js.text(assign) != "=":
+                continue
+            rhs = assign + 1
+            if js.text(rhs) == "{":
+                configs[name] = rhs
+            if js.text(i - 1) == "export":
+                exports[name] = name
+        else:
             continue
-        if js.text(i + 2) != "=" or js.text(i + 3) not in libraries:
+        if js.text(rhs) not in libraries or js.words(rhs + 1, rhs + 4) != (".", "create", "("):
             continue
-        if js.words(i + 4, i + 7) != (".", "create", "("):
-            continue
-        options = js.parts(i + 6)
-        fields = js.properties(options[0][0]) if options else {}
-        clients[js.text(i + 1)] = _axios_base(js, fields, literals) if "baseURL" in fields else ""
+        options = js.parts(rhs + 3)
+        base: str | None = ""
+        if options:
+            start, end = options[0]
+            obj = configs.get(js.text(start), start) if end == start + 1 else start
+            fields = js.properties(obj)
+            if "baseURL" in fields:
+                base = _axios_base(js, fields, literals)
+            elif js.text(obj) != "{":
+                base = None
+        if direct:
+            name = exports["default"] = "default"
+        clients[name] = base
+    return clients, {key: clients[name] for key, name in exports.items() if name in clients}, literals
 
+
+def imported_axios_clients(files: list[str], root: Path, cache: FileCache) -> dict[str, AxiosClients]:
+    sources = {rel_path(fp, root): fp for fp in files}
+    exports = {}
+    for rel, fp in sources.items():
+        src = cache.read_text(fp)
+        if "axios" in src and "create" in src and "export" in src:
+            _, exported, _ = _axios_clients(cache.read_js(fp))
+            if exported:
+                exports[rel] = exported
+    imports: dict[str, AxiosClients] = {}
+    if exports:
+        for rel, fp in sources.items():
+            src = cache.read_text(fp)
+            if "./" not in src or ("import" not in src and "require" not in src):
+                continue
+            for binding in cache.read_js(fp).bindings():
+                target = resolve_module(rel, binding.module, sources)
+                if binding.member in exports.get(target, {}):
+                    imports.setdefault(rel, {})[binding.local] = exports[target][binding.member]
+    return imports
+
+
+def _axios_calls(
+    js: JSSource, route_literals: LiteralPositions | None, imported: AxiosClients | None,
+) -> tuple[list[tuple[Token, str, str | None]], LiteralPositions]:
+    clients, _, literals = _axios_clients(js)
+    if imported:
+        clients.update(imported)
     calls: list[tuple[Token, str, str | None]] = []
     for i, token in enumerate(js.tokens):
         if token.text not in clients or js.text(i - 1) == ".":
@@ -649,6 +726,7 @@ def extract_api_calls_from_lines(
     *,
     include_enclosing_fn: bool = True,
     route_literals: LiteralPositions | None = None,
+    imported: AxiosClients | None = None,
 ) -> list[ApiCall]:
     """Extract fetch, Axios, and other API URL references from JavaScript or HTML."""
     call_pat, str_pat = _compile_api_pats(api_prefixes)
@@ -659,7 +737,7 @@ def extract_api_calls_from_lines(
         is_vue = rel.endswith(".vue")
         src = "\n".join(lines) if is_vue else cache.read_text(fp)
         has_prefix = any(p in src for p in api_prefixes)
-        has_axios = "axios" in src
+        has_axios = bool(imported) or "axios" in src
         has_wrappers = "class " in src and "fetch" in src and "${this." in src
         has_modules = has_prefix and "./" in src and any(word in src for word in ("import", "export", "require"))
         if not has_prefix and not has_axios and not has_wrappers:
@@ -670,7 +748,7 @@ def extract_api_calls_from_lines(
                 module_literals = _module_literals(js)
             calls = []
             if has_axios:
-                calls, client_literals = _axios_calls(js, route_literals)
+                calls, client_literals = _axios_calls(js, route_literals, imported)
             if has_wrappers:
                 for token, url, path, method in _class_request_calls(js):
                     client_literals.setdefault(url.line, set()).add(url.column)
@@ -681,7 +759,7 @@ def extract_api_calls_from_lines(
                     continue
                 path = raw[idx:]
                 out.append(ApiCall(
-                    raw=path,
+                    raw=raw if _ABSOLUTE_URL.match(raw) else path,
                     norm=normalize_api_path(path),
                     method=method,
                     file=rel,
@@ -724,6 +802,7 @@ def extract_api_calls_from_lines(
                 if idx < 0:
                     continue
                 path = dyn[idx:]
+            shown = path
             is_rel = True
             host = ""
             origin_dynamic = False
@@ -735,6 +814,8 @@ def extract_api_calls_from_lines(
                     host = _api_host(raw_ref)
                     origin_dynamic = raw_ref.startswith("${")
                     is_rel = not host and not origin_dynamic
+                    if _ABSOLUTE_URL.match(raw_ref):
+                        shown = raw_ref
             if via == "call" and start in call_matches:
                 m = call_matches[start]
                 raw_full = m.group(1)
@@ -746,9 +827,13 @@ def extract_api_calls_from_lines(
                 prefix_part = full_call[: full_call.find(raw_full)] if raw_full in full_call else ""
                 origin_dynamic = raw_full.startswith("${") or "+" in prefix_part
                 is_rel = not host and not origin_dynamic
+                if _ABSOLUTE_URL.match(raw_full):
+                    shown = raw_full
+            if dyn is not None and _ABSOLUTE_URL.match(dyn):
+                shown = dyn
             out.append(
                 ApiCall(
-                    raw=path,
+                    raw=shown,
                     norm=normalize_api_path(path),
                     method=method,
                     file=rel,
@@ -835,7 +920,7 @@ def find_js_symbols(
     names = {d["name"] for d in defs}
     calls: list[dict[str, Any]] = []
     if names:
-        call_pat = re.compile(r"""(?<![\w$.])(""" + "|".join(re.escape(n) for n in sorted(names)) + r""")\s*\(""")
+        call_pat = re.compile(r"""(?<![\w$])(""" + "|".join(re.escape(n) for n in sorted(names)) + r""")\s*\(""")
         def_names_by_loc: dict[tuple[str, int], set[str]] = defaultdict(set)
         for d in defs:
             def_names_by_loc[(d["file"], d["line"])].add(d["name"])
@@ -899,6 +984,7 @@ def extract_js_facts(
     include_enclosing_fn: bool = False,
     route_literals: dict[str, LiteralPositions] | None = None,
     hono_files: set[str] | None = None,
+    axios_imports: dict[str, AxiosClients] | None = None,
 ) -> LayerFacts:
     """Extract JS API calls, DOM wiring, window global usage, and env reads."""
     facts = LayerFacts()
@@ -925,7 +1011,8 @@ def extract_js_facts(
                 src, rel, include_hono_c_env=hono_files is not None and rel in hono_files,
             ).items():
                 facts.env_reads.setdefault(key, []).extend(locs)
-        if need_find_or_check and has_js_api_signal(src, config.api_prefixes):
+        imported = axios_imports.get(rel) if axios_imports else None
+        if need_find_or_check and (imported or has_js_api_signal(src, config.api_prefixes)):
             facts.api_calls.extend(
                 extract_api_calls_from_lines(
                     lines,
@@ -934,6 +1021,7 @@ def extract_js_facts(
                     cache,
                     config.api_prefixes,
                     is_js_file=True,
+                    imported=imported,
                     include_enclosing_fn=include_enclosing_fn,
                     route_literals=route_literals.get(rel) if route_literals else None,
                 )
