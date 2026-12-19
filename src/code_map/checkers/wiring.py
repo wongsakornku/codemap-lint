@@ -34,6 +34,15 @@ def _matches_prefix(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix + "/")
 
 
+def _python_request_in_scope(path: str, route_methods: dict[str, set[str]], prefixes: tuple[str, ...]) -> bool:
+    if any(path == pref.rstrip("/") or path.startswith(pref) for pref in prefixes):
+        return True
+    if path in route_methods:
+        return True
+    head = "/" + path.strip("/").split("/", 1)[0]
+    return any(route == head or route.startswith(head + "/") or route.startswith(head + "{") for route in route_methods)
+
+
 def check_wiring(
     facts: LayerFacts,
     config: ProjectConfig,
@@ -111,6 +120,12 @@ def check_wiring(
                 continue
         if f.via == "path_ref" or _is_public_host(f.host):
             continue
+        if f.file.endswith(".py"):
+            if not _python_request_in_scope(f.norm, route_methods, config.api_prefixes):
+                continue
+            # Unmatched Python calls often target another local service; count only local hits.
+            if route_matcher.match(f.norm) is None:
+                continue
         if f.via == "ref" and any(char.isspace() for char in f.norm):
             continue
         if f.origin_dynamic:

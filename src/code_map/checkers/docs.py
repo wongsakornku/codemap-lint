@@ -29,7 +29,18 @@ _DOC_PATH_EXT = (
 ) + _DOC_EXTRA_SOURCE_EXT
 _DOC_PLACEHOLDERS = frozenset({"id", "dom_id", "x", "fn", "key", "name", "query", "file", "path"})
 _DOC_SKIP_WORDS = frozenset({"true", "false", "none", "null", "and", "or", "not", "all"})
+_DOC_BUILTINS = frozenset({
+    "toISOString", "toJSON", "toString", "valueOf", "hasOwnProperty",
+    "stringify", "parseInt", "parseFloat", "encodeURIComponent", "decodeURIComponent",
+    "addEventListener", "removeEventListener", "querySelector", "querySelectorAll",
+    "getElementById", "getElementsByClassName", "createElement", "appendChild",
+    "setTimeout", "setInterval", "clearTimeout", "clearInterval",
+    "JSON.stringify", "JSON.parse", "Object.keys", "Object.values", "Object.entries",
+})
 _DEFAULT_HISTORY_RE = re.compile(r"(?i)\b(?:removed|deleted|retired|deprecated|known gap)\b")
+_EXTERNAL_HEADING_RE = re.compile(r"(?i)\b(?:mcp|gate)\b")
+_HOME_FILE_RE = re.compile(r"~/[^\s`]*?/([A-Za-z0-9._-]+\.[A-Za-z0-9]+)")
+_ABS_PATH_RE = re.compile(r"(?<![\w./])(/[^`\s]+)")
 
 
 def _doc_corpus(discovered: DiscoveredFiles, cache: FileCache, root: Path) -> tuple[set[str], set[str], set[str]]:
@@ -129,6 +140,30 @@ def _doc_path_exists(tok: str, root: Path, rel_paths: set[str], basenames: set[s
     if "/" not in t:
         return t in basenames
     return any(rp.endswith("/" + t) for rp in rel_paths)
+
+
+def _name_known(val: str, words: set[str]) -> bool:
+    if val in words or val in _DOC_BUILTINS:
+        return True
+    prefix = val + "_"
+    return any(word.startswith(prefix) for word in words)
+
+
+def _is_sibling_path(val: str, root: Path) -> bool:
+    rel = _doc_file_path(val).rstrip("/")
+    first = rel.split("/", 1)[0]
+    if not first or (root / first).exists():
+        return False
+    return (root.parent / rel).exists()
+
+
+def _line_has_external_abs_path(line: str, root: Path) -> bool:
+    root_text = str(root)
+    for match in _ABS_PATH_RE.findall(line):
+        path = Path(match)
+        if path.exists() and not str(path.resolve()).startswith(root_text):
+            return True
+    return False
 
 
 def _is_non_repo_slash_token(val: str, root: Path, words: set[str], repo_dirs: set[str]) -> bool:
@@ -258,28 +293,51 @@ def check_docs(
 
     disk_index: tuple[set[str], set[str]] | None = None
     missing: list[dict[str, Any]] = []
+    home_basenames = {
+        name
+        for fp in targets
+        for line in cache.read_lines(fp)
+        for name in _HOME_FILE_RE.findall(line)
+    }
     for fp in targets:
         rel = rel_path(fp, root)
         in_fence = False
         in_gaps = False
-        for lineno, line in enumerate(cache.read_lines(fp), 1):
+        in_external = False
+        doc_lines = cache.read_lines(fp)
+        for lineno, line in enumerate(doc_lines, 1):
             if line.lstrip().startswith("```"):
                 in_fence = not in_fence
                 continue
             if line.startswith("#") and not in_fence:
                 in_gaps = bool(re.search(r"(?i)known gaps", line))
+                in_external = bool(_EXTERNAL_HEADING_RE.search(line))
             if in_fence or in_gaps or _DEFAULT_HISTORY_RE.search(line):
                 continue
             if extra_hist and extra_hist.search(line):
                 continue
+            line_external = "~/" in line or _line_has_external_abs_path(line, root)
+            sibling_on_line = any(
+                _is_sibling_path(tok, root) for tok in _DOC_TICK_PAT.findall(line)
+            )
             for tok in _DOC_TICK_PAT.findall(line):
                 if _is_ignored(tok):
                     continue
+                clean_tok = tok.strip().rstrip(".,;")
+                if (
+                    "/" not in clean_tok
+                    and "." in clean_tok
+                    and not _doc_file_path(clean_tok).endswith(_DOC_PATH_EXT)
+                    and re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+", clean_tok)
+                ):
+                    head = clean_tok.split(".", 1)[0]
+                    if head not in words and head not in _DOC_BUILTINS:
+                        continue
                 for kind, val in _doc_candidates(tok, root, config.api_prefixes):
                     if _is_ignored(val) or (kind == "path" and _is_ignored(_doc_file_path(val))):
                         continue
                     ok = (
-                        val in words
+                        _name_known(val, words) or (in_external and kind == "name")
                         if kind == "name"
                         else _doc_path_exists(val, root, rel_paths, basenames)
                         or _is_non_repo_slash_token(val, root, words, repo_dirs)
@@ -292,6 +350,14 @@ def check_docs(
                         if disk_index is None:
                             disk_index = _disk_path_index(root, config)
                         ok = _doc_path_exists(val, root, disk_index[0], disk_index[1])
+                    if not ok and kind == "path":
+                        path_name = _doc_file_path(val).rstrip("/").rsplit("/", 1)[-1]
+                        ok = (
+                            line_external
+                            or sibling_on_line
+                            or _is_sibling_path(val, root)
+                            or path_name in home_basenames
+                        )
                     if not ok:
                         missing.append(
                             {"file": rel, "line": lineno, "kind": kind, "token": tok, "missing": val}

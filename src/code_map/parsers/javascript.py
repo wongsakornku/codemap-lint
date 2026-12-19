@@ -329,7 +329,13 @@ def _concat_url(line: str, start: int) -> str | None:
         pm = _CONCAT_PART_PAT.match(line, pos)
         if not pm:
             break
-        url += pm.group("lit") if pm.group("lit") is not None else "{}"
+        if pm.group("lit") is not None:
+            url += pm.group("lit")
+        elif url.endswith(("/", "=")):
+            url += "{}"
+        else:
+            # "/api/history" + qs is a query suffix, not a path parameter.
+            break
         pos = pm.end()
     return url
 
