@@ -762,7 +762,7 @@ class CodeMapEngine:
                 return {"status": "unresolved_request"}
             signature = (call.method, call.norm)
             if signature not in traces:
-                keys = match_route_methods(call.norm, route_keys, include_templates=True) or ()
+                keys = match_route_methods(call.norm, route_keys) or ()
                 candidates = [
                     {**route.to_dict(), "match": "normalized" if call.norm == key else "template"}
                     for key in sorted(keys)

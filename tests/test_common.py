@@ -1,9 +1,11 @@
 """Tests for shared constants, parser utilities, and consolidated framework helpers."""
 from __future__ import annotations
 
+import json
 import unittest
+from unittest.mock import patch
 
-from code_map.core.cache import FileCache
+from code_map.core.cache import FileCache, _js_parser_digest
 from code_map.core.constants import (
     DEFAULT_API_PREFIXES,
     DEFAULT_MAX_FILE_BYTES,
@@ -18,6 +20,27 @@ from code_map.frameworks.fastapi import FastAPIAdapter
 from code_map.frameworks.flask import FlaskAdapter
 from code_map.parsers.common import cap_results, enclosing_fn, exact_text_pattern, sub_limit
 from tests.helpers import FakeRepoTestCase
+
+
+class CacheTests(FakeRepoTestCase):
+    def test_cache_is_invalidated_when_tokenizer_changes(self) -> None:
+        source = self.write("client.js", "const item = 1;")
+        cache_dir = self.root / "cache"
+        try:
+            with patch("code_map.core.cache.inspect.getsource", return_value="version one"):
+                _js_parser_digest.cache_clear()
+                first = FileCache(cache_dir).read_js(str(source))
+            entry = next(cache_dir.glob("js-*.json"))
+            contents = json.loads(entry.read_text())
+            contents[1][0][0] = "stale"
+            entry.write_text(json.dumps(contents))
+            with patch("code_map.core.cache.inspect.getsource", return_value="version two"):
+                _js_parser_digest.cache_clear()
+                second = FileCache(cache_dir).read_js(str(source))
+            self.assertEqual(second.tokens, first.tokens)
+            self.assertEqual(second.tokens[0].text, "const")
+        finally:
+            _js_parser_digest.cache_clear()
 
 
 class CommonHelpersTest(unittest.TestCase):

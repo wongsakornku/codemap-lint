@@ -63,10 +63,7 @@ class FlaskCheckTests(FakeRepoTestCase):
         )
         res = CodeMapEngine(self.root).check()
         self.assertEqual([f["norm"] for f in res["unmapped_fetches"]], ["/api/unknown"])
-        self.assertEqual(
-            [(m["method"], m["norm"], m["allowed"]) for m in res["method_mismatches"]],
-            [("GET", "/api/orders/create", ["POST"])],
-        )
+        self.assertEqual(res["method_mismatches"], [])
 
     def test_flask_module_alias_multiple_prefixes_rule_kw_and_outline(self) -> None:
         self.write(

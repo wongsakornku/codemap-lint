@@ -1,10 +1,31 @@
 """Tests for the URL templates shared by framework adapters and client parsers."""
 from code_map.core.engine import CodeMapEngine
-from code_map.frameworks.common import normalize_api_path
+from code_map.frameworks.common import match_route_methods, normalize_api_path
 from tests.helpers import FakeRepoTestCase
 
 
 class RoutePathTests(FakeRepoTestCase):
+    def test_exact_and_template_routes_are_both_considered(self) -> None:
+        self.write("server.py", """
+            from fastapi import FastAPI
+            app = FastAPI()
+            @app.post("/api/items/42")
+            def exact(): pass
+            @app.get("/api/items/{key}")
+            def template(): pass
+            """)
+        self.write("client.js", "fetch('/api/items/42');\n")
+        engine = CodeMapEngine(self.root)
+        self.assertEqual(engine.check()["method_mismatches"], [])
+        self.assertEqual(
+            match_route_methods("/api/items/42", {
+                "/api/items/42": {"POST"}, "/api/items/{}": {"GET"}, "/api/{**}": {"PUT"},
+            }),
+            {"POST", "GET", "PUT"},
+        )
+        routes = engine.find("/api/items/42", exact=True)["routes"]
+        self.assertEqual({r["path"] for r in routes}, {"/api/items/42", "/api/items/{key}"})
+
     def test_node_and_go_route_templates(self) -> None:
         paths = {
             "/api/items/:item-id": "/api/items/{}",

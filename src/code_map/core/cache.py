@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import inspect
 import json
+import sys
+from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Optional
@@ -13,6 +16,17 @@ from code_map import __version__
 if TYPE_CHECKING:
     from code_map.parsers.go_lang import GoSource
     from code_map.parsers.js_source import JSSource
+
+
+@lru_cache(maxsize=1)
+def _js_parser_digest() -> str | None:
+    from code_map.parsers import js_source
+
+    try:
+        source = inspect.getsource(js_source)
+    except (OSError, TypeError):
+        return None
+    return hashlib.sha256(source.encode()).hexdigest()
 
 
 class FileCache:
@@ -83,10 +97,12 @@ class FileCache:
         from code_map.parsers.js_source import JSSource, Token
 
         assert self._parse_cache is not None
+        parser_digest = _js_parser_digest()
+        if parser_digest is None:
+            return JSSource(source)
         path_key = hashlib.sha256(str(Path(fp).absolute()).encode(errors="surrogatepass")).hexdigest()
         entry = self._parse_cache / f"js-{path_key}.json"
-        # Bump the schema when tokenization or the stored representation changes.
-        key = ["js-1", __version__, hashlib.sha256(source.encode()).hexdigest()]
+        key = ["js-1", __version__, list(sys.version_info[:3]), parser_digest, hashlib.sha256(source.encode()).hexdigest()]
         try:
             stored_key, records, pairs = json.loads(entry.read_bytes())
             if stored_key == key and isinstance(records, list) and isinstance(pairs, list):
