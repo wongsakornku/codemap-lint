@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from code_map.core.cache import FileCache
-from code_map.core.constants import DEFAULT_OUTPUT_LIMIT
-from code_map.core.models import LayerFacts, Location, OutlineItem, ProjectConfig
+from code_map.core.constants import DEFAULT_OUTPUT_LIMIT, HTTP_VERBS
+from code_map.core.models import ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
+from code_map.frameworks.common import normalize_api_path
 from code_map.parsers.common import cap_results, enclosing_fn, exact_text_pattern, sub_limit
 
 _ATTR_FUNCS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
@@ -517,6 +518,214 @@ def _find_py_env_wrappers(files: list[str], cache: FileCache) -> set[str]:
     return wrappers
 
 
+_PY_HTTP_MODULES = frozenset({"urllib.request", "urllib", "requests", "httpx", "aiohttp"})
+_PY_HTTP_FUNCS = frozenset({"Request", "urlopen", "request"})
+_PY_HTTP_VERBS = frozenset(v.lower() for v in HTTP_VERBS)
+_PY_THREAD_FUNCS = frozenset({"to_thread", "run_in_executor"})
+_PY_PATH_PARAM_NAMES = frozenset({"path", "url", "endpoint", "route", "api_path"})
+
+
+def _const_str(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _path_from_ast(node: ast.AST | None) -> str | None:
+    if node is None:
+        return None
+    if (value := _const_str(node)) is not None:
+        return value if value.startswith("/") else None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for item in node.values:
+            if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                parts.append(item.value)
+            else:
+                parts.append("{}")
+        text = "".join(parts)
+        return text if text.startswith("/") else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _path_from_ast(node.left) or _const_str(node.left)
+        right = _path_from_ast(node.right) or _const_str(node.right) or "{}"
+        if left and (left.startswith("/") or left.startswith("{}")):
+            return left + right
+    return None
+
+
+def _call_attr(node: ast.Call) -> str:
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    return ""
+
+
+def _module_http_names(tree: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _PY_HTTP_MODULES or alias.name.startswith("urllib"):
+                    names.add(alias.asname or alias.name.split(".")[0])
+                    names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module in _PY_HTTP_MODULES or node.module.startswith("urllib"):
+                for alias in node.names:
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def _is_http_library_call(node: ast.Call, http_names: set[str]) -> bool:
+    attr = _call_attr(node)
+    if attr in _PY_HTTP_FUNCS or attr.lower() in _PY_HTTP_VERBS:
+        if isinstance(node.func, ast.Name):
+            return node.func.id in http_names or node.func.id in _PY_HTTP_FUNCS
+        if isinstance(node.func, ast.Attribute):
+            receiver = node.func.value
+            if isinstance(receiver, ast.Name) and receiver.id in http_names:
+                return True
+            if isinstance(receiver, ast.Attribute) and receiver.attr in {"request", "requests", "httpx"}:
+                return True
+            if attr in _PY_HTTP_FUNCS:
+                return True
+    return False
+
+
+def _fn_uses_http(node: ast.AST, http_names: set[str]) -> bool:
+    return any(isinstance(child, ast.Call) and _is_http_library_call(child, http_names) for child in ast.walk(node))
+
+
+def _fn_param_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    args = [a.arg for a in getattr(node.args, "posonlyargs", []) + node.args.args]
+    if args and args[0] in {"self", "cls"}:
+        args = args[1:]
+    return args
+
+
+def _http_wrapper_signature(
+    node: ast.FunctionDef | ast.AsyncFunctionDef, http_names: set[str],
+) -> tuple[int | None, int] | None:
+    if not _fn_uses_http(node, http_names):
+        return None
+    params = _fn_param_names(node)
+    if not params:
+        return None
+    path_idx = next((i for i, name in enumerate(params) if name in _PY_PATH_PARAM_NAMES), None)
+    if path_idx is None:
+        return None
+    method_idx = next((i for i, name in enumerate(params) if name == "method"), None)
+    return method_idx, path_idx
+
+
+def _find_py_http_wrappers(files: list[str], cache: FileCache) -> dict[str, tuple[int | None, int]]:
+    wrappers: dict[str, tuple[int | None, int]] = {}
+    for fp in files:
+        src = cache.read_text(fp)
+        if not any(token in src for token in ("urllib", "requests", "httpx", "aiohttp", "urlopen")):
+            continue
+        tree = cache.parse_ast(fp)
+        if not isinstance(tree, ast.Module):
+            continue
+        http_names = _module_http_names(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if sig := _http_wrapper_signature(node, http_names):
+                    wrappers[node.name] = sig
+    return wrappers
+
+
+def _decorator_call_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                for child in ast.walk(dec):
+                    if isinstance(child, ast.Call):
+                        ids.add(id(child))
+    return ids
+
+
+def _wrapper_call_args(node: ast.Call, wrappers: dict[str, tuple[int | None, int]]) -> tuple[str, list[ast.AST]] | None:
+    name = _call_attr(node)
+    if name in wrappers:
+        return name, list(node.args)
+    if name in _PY_THREAD_FUNCS and node.args:
+        target = node.args[1] if name == "run_in_executor" and len(node.args) > 1 else node.args[0]
+        target_name = ""
+        if isinstance(target, ast.Name):
+            target_name = target.id
+        elif isinstance(target, ast.Attribute):
+            target_name = target.attr
+        if target_name in wrappers:
+            start = 2 if name == "run_in_executor" else 1
+            return target_name, list(node.args[start:])
+    return None
+
+
+def extract_python_api_calls(
+    files: list[str],
+    root: Path,
+    cache: FileCache,
+    *,
+    all_py_files: list[str] | None = None,
+) -> list[ApiCall]:
+    """Extract Python HTTP client calls, including one-hop request wrappers."""
+    wrappers = _find_py_http_wrappers(all_py_files if all_py_files is not None else files, cache)
+    calls: list[ApiCall] = []
+    seen: set[tuple[str, int, str, str | None]] = set()
+    for fp in files:
+        src = cache.read_text(fp)
+        if not any(token in src for token in ("urllib", "requests", "httpx", "aiohttp", "urlopen", "/")):
+            continue
+        tree = cache.parse_ast(fp)
+        if not isinstance(tree, ast.Module):
+            continue
+        http_names = _module_http_names(tree)
+        skip = _decorator_call_ids(tree)
+        rel = rel_path(fp, root)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or id(node) in skip:
+                continue
+            method: str | None = None
+            path: str | None = None
+            wrapper = ""
+            if bound := _wrapper_call_args(node, wrappers):
+                wrapper, args = bound
+                method_idx, path_idx = wrappers[wrapper]
+                if path_idx < len(args):
+                    path = _path_from_ast(args[path_idx])
+                if method_idx is not None and method_idx < len(args):
+                    verb = _const_str(args[method_idx])
+                    method = verb.upper() if verb and verb.upper() in HTTP_VERBS else None
+            elif _is_http_library_call(node, http_names) and node.args:
+                attr = _call_attr(node)
+                path = _path_from_ast(node.args[0])
+                if attr.lower() in _PY_HTTP_VERBS:
+                    method = attr.upper()
+                elif attr == "request" and node.args:
+                    verb = _const_str(node.args[0])
+                    method = verb.upper() if verb and verb.upper() in HTTP_VERBS else None
+                    path = _path_from_ast(node.args[1]) if len(node.args) > 1 else path
+            if not path:
+                continue
+            norm = normalize_api_path(path)
+            key = (rel, getattr(node, "lineno", 1), norm, method)
+            if key in seen:
+                continue
+            seen.add(key)
+            calls.append(ApiCall(
+                raw=path,
+                norm=norm,
+                method=method,
+                file=rel,
+                line=getattr(node, "lineno", 1),
+                via="call",
+                wrapper=wrapper,
+            ))
+    return calls
+
+
 def extract_python_facts(
     files: list[str],
     root: Path,
@@ -616,5 +825,15 @@ def extract_python_facts(
         for k in known_keys:
             if k in quoted or any(k.startswith(p) for p in prefixes):
                 facts.config_used_keys.add(k)
+
+    if mode in ("check", "find"):
+        facts.api_calls.extend(
+            extract_python_api_calls(
+                files,
+                root,
+                cache,
+                all_py_files=all_py_files if all_py_files is not None else files,
+            )
+        )
 
     return facts

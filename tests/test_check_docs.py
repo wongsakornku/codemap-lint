@@ -178,3 +178,33 @@ class CheckDocsTests(FakeRepoTestCase):
 
         res = CodeMapEngine(self.root).check_docs()
         self.assertEqual([(m["kind"], m["missing"]) for m in res["missing"]], [("path", "src/missing.py")])
+
+    def test_ignores_language_builtins_external_docs_and_prefixed_names(self) -> None:
+        sibling = self.root.parent / f"{self.root.name}-shared-notes"
+        sibling.mkdir()
+        (sibling / "index.md").write_text("shared notes\n", encoding="utf-8")
+        self.write("src/risk.py", "risk_limit_usd = 1\nrisk_limit_pct = 2\n")
+        self.write("docs/ops.md", "The host backup helper is `~/.local/bin/backup-tool.sh`.\n")
+        self.write(
+            "AGENTS.md",
+            f"""
+            Do not use `toISOString` for local dates. Ignore `otherOptions.enabled`.
+            Limits live in `risk_limit`. Broken name: `ghost_limit`.
+            Read `{sibling.name}/index.md` and `wiki/page.md` for background.
+            Profile data lives in `~/.config/sample/PROFILE.md` next to `PROFILE.md`.
+            Still flag `docs/missing.md`.
+            Host helper `backup-tool.sh` is documented with the profile files.
+
+            ## Task gate
+            Call `get_workspace` then `move_task`.
+            """,
+        )
+        try:
+            res = CodeMapEngine(self.root).check_docs()
+        finally:
+            (sibling / "index.md").unlink(missing_ok=True)
+            sibling.rmdir()
+        self.assertEqual(
+            [(m["kind"], m["missing"]) for m in res["missing"]],
+            [("name", "ghost_limit"), ("path", "docs/missing.md")],
+        )

@@ -853,3 +853,35 @@ class NodeWebIntegrationTests(FakeRepoTestCase):
         traced = engine.trace("/api/generate", to="buildClient", max_depth=3)
         self.assertTrue(traced["found"])
         self.assertEqual(traced["path"][-1]["to"], "buildClient")
+
+    def test_concat_query_suffix_matches_static_route(self) -> None:
+        self.write(
+            "server.ts",
+            """
+            import http from "node:http";
+            export const server = http.createServer((req, res) => {
+              const url = new URL(req.url || "/", "http://localhost");
+              if (url.pathname === "/api/history") {
+                res.end("ok");
+              }
+              if (url.pathname.startsWith("/api/items/")) {
+                res.end("item");
+              }
+            });
+            """,
+        )
+        self.write(
+            "index.html",
+            """
+            <script>
+              async function api(path) { return fetch(path); }
+              async function loadHistory(qs) { return api("/api/history" + qs); }
+              async function loadItem(id) { return api("/api/items/" + id); }
+            </script>
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual(check["unmapped_fetches"], [])
+        self.assertEqual(engine.find("/api/history", exact=True)["fetches"][0]["norm"], "/api/history")
+        self.assertEqual(engine.find("/api/items", exact=True)["fetches"][0]["norm"], "/api/items/{}")

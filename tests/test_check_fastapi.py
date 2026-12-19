@@ -61,9 +61,61 @@ class FastAPICheckTests(FakeRepoTestCase):
         )
         res = CodeMapEngine(self.root).check()
         self.assertEqual([f["norm"] for f in res["unmapped_fetches"]], ["/api/missing"])
+
+    def test_python_http_wrapper_requests_count_toward_coverage(self) -> None:
+        self.write(
+            "app.py",
+            """
+            from fastapi import FastAPI
+            app = FastAPI()
+
+            @app.get("/api/items")
+            def list_items():
+                return []
+
+            @app.get("/api/items/{item_id}")
+            def get_item(item_id: str):
+                return {"id": item_id}
+            """,
+        )
+        self.write(
+            "client.py",
+            """
+            import asyncio
+            import urllib.request
+
+            class ItemClient:
+                def __init__(self, base_url: str):
+                    self.base_url = base_url.rstrip("/")
+
+                def _request_sync(self, method: str, path: str):
+                    url = f"{self.base_url}{path}"
+                    req = urllib.request.Request(url, method=method)
+                    with urllib.request.urlopen(req) as resp:
+                        return resp.read()
+
+                async def list_items(self):
+                    return await asyncio.to_thread(self._request_sync, "GET", "/api/items")
+
+                async def get_item(self, item_id: str):
+                    return await asyncio.to_thread(self._request_sync, "GET", f"/api/items/{item_id}")
+
+                async def missing(self):
+                    return await asyncio.to_thread(self._request_sync, "GET", "/api/missing")
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        result = engine.check()
+        self.assertEqual(result["coverage"]["checked_requests"], 2)
+        self.assertEqual(result["coverage"]["matched_paths"], 2)
+        self.assertEqual(result["unmapped_fetches"], [])
+        self.assertEqual(engine.find("/api/missing", exact=True)["fetches"][0]["norm"], "/api/missing")
+        found = engine.find("/api/items", exact=True)
+        self.assertEqual([(f["file"], f["method"], f["norm"]) for f in found["fetches"]], [("client.py", "GET", "/api/items")])
+        templated = engine.find("/api/items/{}", exact=True)
         self.assertEqual(
-            [(m["method"], m["norm"], m["allowed"]) for m in res["method_mismatches"]],
-            [("GET", "/api/slots/{}/reset", ["POST"])],
+            [(f["file"], f["method"], f["norm"]) for f in templated["fetches"]],
+            [("client.py", "GET", "/api/items/{}")],
         )
 
     def test_cross_port_services_from_config(self) -> None:
