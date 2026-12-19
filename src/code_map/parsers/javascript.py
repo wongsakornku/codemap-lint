@@ -90,6 +90,9 @@ _PATH_PREDICATES = frozenset({
     "startsWith", "endsWith", "includes", "indexOf", "lastIndexOf", "match", "search", "replace", "replaceAll", "split",
 })
 _VERB_PREFIX_PAT = re.compile(r"""\(\s*["'](GET|POST|PUT|DELETE|PATCH)["']\s*,\s*$""")
+_FETCH_METHOD_VAL_PAT = re.compile(r"""\bmethod\s*:\s*["']([A-Za-z]+)["']""")
+_FETCH_METHOD_KEY_PAT = re.compile(r"""\bmethod\s*:""")
+_CALLEE_SPLIT_PAT = re.compile(r"[.\s]")
 _CONCAT_PART_PAT = re.compile(
     r"""\s*\+\s*(?:(?P<q>["'])(?P<lit>(?:\\.|(?!(?P=q)).)*)(?P=q)|(?P<expr>[A-Za-z_$][\w$.]*(?:\([^()]*\))?))"""
 )
@@ -360,13 +363,14 @@ def _infer_fetch_method(lines: list[str], idx: int, col: int = 0) -> str | None:
                     break
         i += 1
     call_src = chunk[:end]
-    m = re.search(r"""\bmethod\s*:\s*["']([A-Za-z]+)["']""", call_src)
-    if m:
-        return m.group(1).upper()
-    if re.search(r"""\bmethod\s*:""", call_src):
-        return None
+    if "method" in call_src:
+        m = _FETCH_METHOD_VAL_PAT.search(call_src)
+        if m:
+            return m.group(1).upper()
+        if _FETCH_METHOD_KEY_PAT.search(call_src):
+            return None
     callee = chunk[:paren].rstrip()
-    name = re.split(r"[.\s]", callee)[-1] if callee else ""
+    name = _CALLEE_SPLIT_PAT.split(callee)[-1] if callee else ""
     verb = name.lower()
     if name == "fetch" or verb in {"get", "head", "options"}:
         return "GET"
@@ -915,11 +919,29 @@ def extract_api_calls_from_lines(
             return sorted(out, key=lambda call: call.line) if http_wrappers else out
     in_block = False
     for lineno, raw_line in enumerate(lines, 1):
-        line, in_block = strip_js_comments(raw_line, in_block)
+        if not in_block and "//" not in raw_line and "/*" not in raw_line:
+            line = raw_line
+        else:
+            line, in_block = strip_js_comments(raw_line, in_block)
         if not any(p in line for p in api_prefixes):
             continue
-        call_matches = {m.start(): m for m in call_pat.finditer(line)}
-        for path, start, via in api_refs_in_line(line, api_prefixes):
+        call_matches: dict[int, re.Match[str]] = {}
+        raw_refs: list[tuple[str, int, str]] = []
+        spans: list[tuple[int, int]] = []
+        for m in call_pat.finditer(line):
+            start = m.start()
+            call_matches[start] = m
+            raw_refs.append((m.group(1), start, "call"))
+            spans.append(m.span(1))
+        for m in str_pat.finditer(line):
+            if spans and any(a <= m.start(1) < b for a, b in spans):
+                continue
+            raw_refs.append((m.group(1), m.start(), "ref"))
+        for raw_cand, start, via in raw_refs:
+            idx = _find_prefix_idx(raw_cand, api_prefixes)
+            if idx < 0:
+                continue
+            path = raw_cand[idx:]
             if via == "call" and start in call_matches:
                 lit_start = call_matches[start].start(1) - 1
             elif via == "ref":

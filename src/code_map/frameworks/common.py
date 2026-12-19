@@ -12,6 +12,11 @@ from code_map.core.models import ProjectConfig
 _COLON_PARAM_PAT = re.compile(r"(?<=/):[A-Za-z_][\w-]*(?:\?(?=/|\?|$))?(?=/|\?|$)")
 _STAR_PARAM_PAT = re.compile(r"(?<=/)\*(?:[A-Za-z_][\w-]*)?(?=/|$)")
 _GO_TEMPLATE_PARAM_PAT = re.compile(r"\{\{.*?\}\}")
+_QS_INTERP_PAT = re.compile(r"\$\{[a-zA-Z0-9_]*qs[^}]*\}$")
+_JS_TEMPLATE_PARAM_PAT = re.compile(r"\$\{[^}]+\}")
+_BRACE_PARAM_PAT = re.compile(r"\{[^}]+\}")
+_BRACKET_PARAM_PAT = re.compile(r"\[(?:\[?\.\.\.)?[^\]]+\]\]?")
+_ANGLE_PARAM_PAT = re.compile(r"<[^>]+>")
 _CATCH_ALL = re.compile(r"/(\[\[\.\.\.[^/]+\]\]|\[\.\.\.[^/]+\]|\*[\w-]*|\{[^/]+:path\}|\{[^/]+\.\.\.\}|<path:[^/]+>)/*$")
 
 
@@ -26,16 +31,20 @@ def normalize_api_path(path: str) -> str:
     p = p.partition("?")[0].partition("#")[0].rstrip()
     if "*" in p:
         p = _STAR_PARAM_PAT.sub("{}", p)
-    # Strip trailing template query-string interpolations like /api/items${qs}
-    p = re.sub(r"\$\{[a-zA-Z0-9_]*qs[^}]*\}$", "", p)
-    # JS template expressions ${id} -> {}
-    p = re.sub(r"\$\{[^}]+\}", "{}", p)
-    # FastAPI/OpenAPI/Spring params {item_id} -> {}
-    p = re.sub(r"\{[^}]+\}", "{}", p)
-    # Next.js App Router params [id], [...slug], [[...slug]] -> {}
-    p = re.sub(r"\[(?:\[?\.\.\.)?[^\]]+\]\]?", "{}", p)
-    # Flask/Werkzeug params <int:item_id> or <item_id> -> {}
-    p = re.sub(r"<[^>]+>", "{}", p)
+    if "${" in p:
+        # Strip trailing template query-string interpolations like /api/items${qs}
+        p = _QS_INTERP_PAT.sub("", p)
+        # JS template expressions ${id} -> {}
+        p = _JS_TEMPLATE_PARAM_PAT.sub("{}", p)
+    if "{" in p:
+        # FastAPI/OpenAPI/Spring params {item_id} -> {}
+        p = _BRACE_PARAM_PAT.sub("{}", p)
+    if "[" in p:
+        # Next.js App Router params [id], [...slug], [[...slug]] -> {}
+        p = _BRACKET_PARAM_PAT.sub("{}", p)
+    if "<" in p:
+        # Flask/Werkzeug params <int:item_id> or <item_id> -> {}
+        p = _ANGLE_PARAM_PAT.sub("{}", p)
     return p.rstrip("/") or "/"
 
 

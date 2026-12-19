@@ -110,28 +110,18 @@ def _aliases_for(node: GraphNode) -> tuple[str, ...]:
 
 def _py_callees(fn_node: ast.AST) -> list[tuple[str, int]]:
     out: list[tuple[str, int]] = []
-
-    class _CallFinder(ast.NodeVisitor):
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            if node is fn_node:
-                self.generic_visit(node)
-
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            if node is fn_node:
-                self.generic_visit(node)
-
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            if node is fn_node:
-                self.generic_visit(node)
-
-        def visit_Call(self, node: ast.Call) -> None:
-            if isinstance(node.func, ast.Name):
-                out.append((node.func.id, node.lineno))
-            elif isinstance(node.func, ast.Attribute):
-                out.append((node.func.attr, node.lineno))
-            self.generic_visit(node)
-
-    _CallFinder().visit(fn_node)
+    stack = list(ast.iter_child_nodes(fn_node))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                out.append((func.id, node.lineno))
+            elif isinstance(func, ast.Attribute):
+                out.append((func.attr, node.lineno))
+        stack.extend(ast.iter_child_nodes(node))
     return out
 
 

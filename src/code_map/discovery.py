@@ -121,7 +121,14 @@ _MINIFIED_PROBE_BYTES = 8192
 
 def rel_path(path: str | Path, root: Path) -> str:
     """Return normalized POSIX relative path from root."""
-    return os.path.relpath(str(path), str(root)).replace("\\", "/")
+    s = path if isinstance(path, str) else str(path)
+    rs = str(root)
+    prefix = rs if rs.endswith(os.sep) else rs + os.sep
+    if s.startswith(prefix):
+        rel = s[len(prefix):]
+        if ".." not in rel and "//" not in rel:
+            return rel if os.sep == "/" else rel.replace("\\", "/")
+    return os.path.relpath(s, rs).replace("\\", "/")
 
 
 def find_project_root(start: Path) -> Path:

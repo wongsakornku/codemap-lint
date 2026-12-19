@@ -213,7 +213,7 @@ class CodeMapEngine:
 
         for adapter in self._adapters_for(discovered):
             adapter_name = getattr(adapter, "name", type(adapter).__name__)
-            if mode in ("check", "find") and adapter_name == "node_web":
+            if mode in ("check", "find", "trace") and adapter_name == "node_web":
                 _merge_guarded(
                     adapter_name,
                     adapter.extract_facts,
@@ -224,7 +224,7 @@ class CodeMapEngine:
                     route_literals=route_literals,
                     hono_files=hono_files,
                 )
-            elif mode in ("check", "find") and adapter_name in ("vite", "tanstack"):
+            elif mode in ("check", "find", "trace") and adapter_name in ("vite", "tanstack"):
                 _merge_guarded(
                     adapter_name,
                     adapter.extract_facts,
@@ -274,6 +274,57 @@ class CodeMapEngine:
                 from code_map.parsers.html_templates import extract_html_facts
 
                 _merge_guarded("html", extract_html_facts, html_and_jsp, self.root, self.cache, self.config, mode="docs")
+        elif mode == "trace":
+            js_non_vendor = discovered.js_non_vendor_files
+            ts_files = discovered.ts_files
+            if ts_files or js_non_vendor:
+                from code_map.parsers.javascript import imported_axios_clients, imported_http_wrappers
+
+                axios_imports = imported_axios_clients(
+                    ts_files + js_non_vendor, self.root, self.cache,
+                )
+                http_imports = imported_http_wrappers(
+                    ts_files + js_non_vendor, self.root, self.cache, self.config.http_wrappers,
+                )
+            else:
+                axios_imports = {}
+                http_imports = {}
+            vue_targets = [fp for fp in html_and_jsp if fp.endswith(".vue")]
+            if js_non_vendor or vue_targets:
+                from code_map.parsers.javascript import extract_js_facts
+
+                _merge_guarded(
+                    "javascript",
+                    extract_js_facts,
+                    js_non_vendor,
+                    js_non_vendor,
+                    vue_targets,
+                    self.root,
+                    self.cache,
+                    self.config,
+                    mode="find",
+                    include_enclosing_fn=False,
+                    route_literals=route_literals,
+                    hono_files=hono_files,
+                    axios_imports=axios_imports,
+                    http_imports=http_imports,
+                )
+            if ts_files:
+                from code_map.parsers.typescript import extract_ts_facts
+
+                _merge_guarded(
+                    "typescript",
+                    extract_ts_facts,
+                    ts_files,
+                    self.root,
+                    self.cache,
+                    self.config,
+                    include_enclosing_fn=False,
+                    route_literals=route_literals,
+                    hono_files=hono_files,
+                    axios_imports=axios_imports,
+                    http_imports=http_imports,
+                )
         elif mode != "routes":
             # Resolve enclosing JS function lazily in find() so unrelated JS files are skipped.
             include_enclosing = False
@@ -553,7 +604,7 @@ class CodeMapEngine:
 
         self.cache.clear()
         discovered = self._discover()
-        facts = self._collect_facts(discovered, mode="check")
+        facts = self._collect_facts(discovered, mode="trace")
         graph = build_call_graph(facts, discovered, self.root, self.cache)
 
         starts = graph.resolve(start)
