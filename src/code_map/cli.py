@@ -23,6 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--config", default="", metavar="FILE", help="Path to a .codemap.toml (or pyproject.toml) config file")
     ap.add_argument("--parse-cache", type=Path, metavar="DIR", help="Reuse JS/TS tokenization across commands in DIR")
     ap.add_argument("--explain-config", action="store_true", help="Show the selected config and effective output limit")
+    ap.add_argument("--doctor", action="store_true", help="Inspect discovered files, adapters, plugins, cache, and diagnostics")
     ap.add_argument("--outline", default="", metavar="FILE", help="Print compact symbol/line-range outline for a file")
     ap.add_argument(
         "--find",
@@ -30,7 +31,17 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="QUERY",
         help="Trace symbols, routes, DOM ids, env vars, or settings across layers (comma-separated for multiple)",
     )
+    ap.add_argument("--trace", default="", metavar="TARGET", help="Trace multi-hop call chain from a route or function")
+    ap.add_argument("--to", default="", metavar="TARGET", help="Target route or function for shortest-path --trace")
+    ap.add_argument("--depth", type=int, default=4, help="Maximum hop depth for --trace (default: 4)")
     ap.add_argument("--check", action="store_true", help="Check cross-layer wiring contracts (default mode)")
+    ap.add_argument(
+        "--min-confidence",
+        choices=("low", "medium", "high"),
+        default="low",
+        help="Minimum confidence level for --check request findings (default: low)",
+    )
+    ap.add_argument("--hotspots", action="store_true", help="Include 90-day git change hotspots in --check")
     ap.add_argument(
         "--check-docs",
         nargs="*",
@@ -63,9 +74,15 @@ def _update_mixed(args: argparse.Namespace) -> bool:
         args.config,
         args.parse_cache,
         args.explain_config,
+        args.doctor,
         args.outline,
         args.find,
+        args.trace,
+        args.to,
+        args.depth != 4,
         args.check,
+        args.min_confidence != "low",
+        args.hotspots,
         args.check_docs is not None,
         args.kind,
         args.exact,
@@ -120,7 +137,13 @@ def main(argv: list[str] | None = None) -> int:
         return _input_error("--kind requires --find", args.as_json)
     if args.limit is not None and args.limit < 0:
         return _input_error("--limit must be a non-negative integer", args.as_json)
-    if args.explain_config and (args.check or args.find or args.outline or args.check_docs is not None):
+    if args.depth < 0:
+        return _input_error("--depth must be a non-negative integer", args.as_json)
+    if args.to and not args.trace:
+        return _input_error("--to requires --trace", args.as_json)
+    if args.explain_config and (
+        args.check or args.find or args.outline or args.check_docs is not None or args.doctor or args.trace
+    ):
         return _input_error("--explain-config cannot be combined with a search or check", args.as_json)
     root = Path(args.root).resolve() if args.root else find_project_root(Path.cwd())
     if not root.is_dir():
@@ -178,6 +201,30 @@ def main(argv: list[str] | None = None) -> int:
             print(format_outline(res))
         return 1 if res.get("error") else 0
 
+    if args.doctor:
+        res = engine.doctor()
+        if args.as_json:
+            print(format_json(res))
+        else:
+            from code_map.formatters.text import format_doctor
+
+            print(format_doctor(res))
+        return 0
+
+    if args.trace:
+        res = engine.trace(args.trace, to=args.to, max_depth=args.depth)
+        if args.as_json:
+            print(format_json(res))
+        else:
+            from code_map.formatters.text import format_trace
+
+            print(format_trace(res))
+        if res.get("error"):
+            return 1
+        if args.to and not res.get("found"):
+            return 1
+        return 0
+
     if args.find:
         queries = [q.strip() for q in args.find.split(",") if q.strip()] or [args.find]
         results = engine.find_many(
@@ -198,10 +245,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if any(r.get("error") for r in results) else 0
 
     # Default or --check
-    res = engine.check()
-    has_errors = any(bool(res.get(k)) for k in ERROR_KEYS)
+    res = engine.check(min_confidence=args.min_confidence, hotspots=args.hotspots)
+    plugin_errors = any(item.get("severity") == "error" for item in res.get("plugin_findings", ()))
+    has_errors = any(bool(res.get(k)) for k in ERROR_KEYS) or plugin_errors
     has_info = any(bool(res.get(k)) for k in INFO_KEYS)
-    out_res = {k: v for k, v in res.items() if k not in INFO_KEYS and k != "coverage"} if args.errors_only else res
+    hidden = set(INFO_KEYS) | {"coverage", "diagnostics", "hotspots"}
+    out_res = {k: v for k, v in res.items() if k not in hidden} if args.errors_only else res
     if args.as_json:
         print(format_json(out_res))
     else:

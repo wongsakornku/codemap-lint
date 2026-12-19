@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import re
+import sys
 from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from code_map import __version__
 from code_map.config import load_config
 from code_map.core.cache import FileCache
 from code_map.core.constants import (
@@ -18,7 +20,7 @@ from code_map.core.constants import (
     JVM_EXTS,
     TS_EXTS,
 )
-from code_map.core.models import ApiCall, DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
+from code_map.core.models import ApiCall, Diagnostic, DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import discover_files, find_nested_git_repos, rel_path
 
 if TYPE_CHECKING:
@@ -37,6 +39,7 @@ ERROR_KEYS: tuple[str, ...] = (
 
 INFO_KEYS: tuple[str, ...] = (
     "unresolved_routes",
+    "duplicate_routes",
     "unresolved_api_origins",
     "unresolved_api_wrappers",
     "proxied_fetches",
@@ -189,41 +192,88 @@ class CodeMapEngine:
         mode: str = "check",
         needles: set[str] | None = None,
     ) -> LayerFacts:
+        from code_map.core.plugins import discover_framework_adapters
+
         facts = LayerFacts()
         route_literals: dict[str, LiteralPositions] = {}
         hono_files: set[str] = set()
+
+        def _merge_guarded(producer: str, fn: Any, *args: Any, **kwargs: Any) -> None:
+            try:
+                facts.merge(fn(*args, **kwargs))
+            except Exception as exc:
+                facts.diagnostics.append(
+                    Diagnostic(
+                        code="ADAPTER_ERROR",
+                        severity="warning",
+                        message=f"{producer} failed: {type(exc).__name__}: {exc}",
+                        producer=producer,
+                    )
+                )
+
         for adapter in self._adapters_for(discovered):
-            adapter_name = getattr(adapter, "name", "")
+            adapter_name = getattr(adapter, "name", type(adapter).__name__)
             if mode in ("check", "find") and adapter_name == "node_web":
-                facts.merge(adapter.extract_facts(
-                    discovered, self.root, self.cache, self.config, route_literals=route_literals, hono_files=hono_files,
-                ))
+                _merge_guarded(
+                    adapter_name,
+                    adapter.extract_facts,
+                    discovered,
+                    self.root,
+                    self.cache,
+                    self.config,
+                    route_literals=route_literals,
+                    hono_files=hono_files,
+                )
             elif mode in ("check", "find") and adapter_name in ("vite", "tanstack"):
-                facts.merge(adapter.extract_facts(
-                    discovered, self.root, self.cache, self.config, route_literals=route_literals,
-                ))
+                _merge_guarded(
+                    adapter_name,
+                    adapter.extract_facts,
+                    discovered,
+                    self.root,
+                    self.cache,
+                    self.config,
+                    route_literals=route_literals,
+                )
             else:
-                facts.merge(adapter.extract_facts(discovered, self.root, self.cache, self.config))
+                _merge_guarded(adapter_name, adapter.extract_facts, discovered, self.root, self.cache, self.config)
+
+        ext_adapters, plugin_diags = discover_framework_adapters()
+        facts.diagnostics.extend(plugin_diags)
+        for ext_adapter in ext_adapters:
+            ext_name = getattr(ext_adapter, "name", type(ext_adapter).__name__)
+            try:
+                if ext_adapter.detect(discovered, self.cache):
+                    facts.merge(ext_adapter.extract_facts(discovered, self.root, self.cache, self.config))
+            except Exception as exc:
+                facts.diagnostics.append(
+                    Diagnostic(
+                        code="ADAPTER_ERROR",
+                        severity="warning",
+                        message=f"{ext_name} failed: {type(exc).__name__}: {exc}",
+                        producer=ext_name,
+                    )
+                )
+
         html_and_jsp = discovered.html_files + discovered.jsp_files
         if mode == "docs":
             if discovered.js_files:
                 from code_map.parsers.javascript import extract_js_facts
 
-                facts.merge(
-                    extract_js_facts(
-                        discovered.js_files,
-                        discovered.js_non_vendor_files,
-                        html_and_jsp,
-                        self.root,
-                        self.cache,
-                        self.config,
-                        mode="docs",
-                    )
+                _merge_guarded(
+                    "javascript",
+                    extract_js_facts,
+                    discovered.js_files,
+                    discovered.js_non_vendor_files,
+                    html_and_jsp,
+                    self.root,
+                    self.cache,
+                    self.config,
+                    mode="docs",
                 )
             if html_and_jsp:
                 from code_map.parsers.html_templates import extract_html_facts
 
-                facts.merge(extract_html_facts(html_and_jsp, self.root, self.cache, self.config, mode="docs"))
+                _merge_guarded("html", extract_html_facts, html_and_jsp, self.root, self.cache, self.config, mode="docs")
         elif mode != "routes":
             # Resolve enclosing JS function lazily in find() so unrelated JS files are skipped.
             include_enclosing = False
@@ -272,46 +322,46 @@ class CodeMapEngine:
             if py_files or self.config.settings.sources:
                 from code_map.parsers.python_ast import extract_python_facts
 
-                facts.merge(extract_python_facts(py_files, self.root, self.cache, self.config, mode=mode))
+                _merge_guarded("python", extract_python_facts, py_files, self.root, self.cache, self.config, mode=mode)
             if js_files or (mode == "check" and html_targets):
                 from code_map.parsers.javascript import extract_js_facts
 
-                facts.merge(
-                    extract_js_facts(
-                        js_files,
-                        js_non_vendor,
-                        html_targets,
-                        self.root,
-                        self.cache,
-                        self.config,
-                        mode=mode,
-                        include_enclosing_fn=include_enclosing,
-                        route_literals=route_literals,
-                        hono_files=hono_files,
-                        axios_imports=axios_imports,
-                        http_imports=http_imports,
-                    )
+                _merge_guarded(
+                    "javascript",
+                    extract_js_facts,
+                    js_files,
+                    js_non_vendor,
+                    html_targets,
+                    self.root,
+                    self.cache,
+                    self.config,
+                    mode=mode,
+                    include_enclosing_fn=include_enclosing,
+                    route_literals=route_literals,
+                    hono_files=hono_files,
+                    axios_imports=axios_imports,
+                    http_imports=http_imports,
                 )
             if ts_files:
                 from code_map.parsers.typescript import extract_ts_facts
 
-                facts.merge(
-                    extract_ts_facts(
-                        ts_files,
-                        self.root,
-                        self.cache,
-                        self.config,
-                        include_enclosing_fn=include_enclosing,
-                        route_literals=route_literals,
-                        hono_files=hono_files,
-                        axios_imports=axios_imports,
-                        http_imports=http_imports,
-                    )
+                _merge_guarded(
+                    "typescript",
+                    extract_ts_facts,
+                    ts_files,
+                    self.root,
+                    self.cache,
+                    self.config,
+                    include_enclosing_fn=include_enclosing,
+                    route_literals=route_literals,
+                    hono_files=hono_files,
+                    axios_imports=axios_imports,
+                    http_imports=http_imports,
                 )
             if go_files:
                 from code_map.parsers.go_lang import extract_go_facts
 
-                facts.merge(extract_go_facts(go_files, self.root, self.cache))
+                _merge_guarded("go", extract_go_facts, go_files, self.root, self.cache)
             if mode == "find":
                 pom_files = [fp for fp in discovered.all_files if Path(fp).name == "pom.xml"]
                 if pom_files:
@@ -322,25 +372,25 @@ class CodeMapEngine:
             if discovered.java_files or discovered.spring_config_files:
                 from code_map.parsers.java_spring import extract_java_facts
 
-                facts.merge(
-                    extract_java_facts(
-                        discovered.java_files,
-                        discovered.spring_config_files,
-                        self.root,
-                        self.cache,
-                        self.config,
-                        resource_files=discovered.other_files,
-                        include_webclient=mode == "find",
-                    )
+                _merge_guarded(
+                    "java_spring",
+                    extract_java_facts,
+                    discovered.java_files,
+                    discovered.spring_config_files,
+                    self.root,
+                    self.cache,
+                    self.config,
+                    resource_files=discovered.other_files,
+                    include_webclient=mode == "find",
                 )
             if html_targets:
                 from code_map.parsers.html_templates import extract_html_facts
 
-                facts.merge(extract_html_facts(html_targets, self.root, self.cache, self.config, mode=mode))
+                _merge_guarded("html", extract_html_facts, html_targets, self.root, self.cache, self.config, mode=mode)
             if env_files or shell_files:
                 from code_map.parsers.env_shell import extract_env_shell_facts
 
-                facts.merge(extract_env_shell_facts(env_files, shell_files, self.root, self.cache))
+                _merge_guarded("env_shell", extract_env_shell_facts, env_files, shell_files, self.root, self.cache)
 
         if facts.routes:
             seen_routes: set[tuple[str, str, str, int, str, int]] = set()
@@ -351,6 +401,18 @@ class CodeMapEngine:
                     seen_routes.add(key)
                     deduped.append(r)
             facts.routes = deduped
+
+        if self.cache.diagnostics:
+            seen_diag = set(facts.diagnostics)
+            for diag in self.cache.diagnostics:
+                rel_diag = (
+                    replace(diag, file=rel_path(diag.file, self.root))
+                    if diag.file and Path(diag.file).is_absolute()
+                    else diag
+                )
+                if rel_diag not in seen_diag:
+                    seen_diag.add(rel_diag)
+                    facts.diagnostics.append(rel_diag)
         return facts
 
     def outline(self, filepath: str) -> dict[str, Any]:
@@ -421,17 +483,204 @@ class CodeMapEngine:
             **({"parser_fallback": "javascript"} if parser_fallback else {}),
         }
 
-    def check(self) -> dict[str, Any]:
+    def check(self, *, min_confidence: str = "low", hotspots: bool = False) -> dict[str, Any]:
         """Run all cross-layer contract checks."""
         from code_map.checkers.config_env import check_config_and_env
         from code_map.checkers.wiring import check_wiring
+        from code_map.core.plugins import discover_contract_checkers
 
         self.cache.clear()
         discovered = self._discover()
         facts = self._collect_facts(discovered, mode="check")
-        wiring = check_wiring(facts, self.config)
+        wiring = check_wiring(facts, self.config, min_confidence=min_confidence)
         cfg_env = check_config_and_env(facts, discovered, self.cache, self.config)
-        return {**wiring, **cfg_env, "nested_git_repos": find_nested_git_repos(self.root)}
+
+        checkers, plugin_diags = discover_contract_checkers()
+        facts.diagnostics.extend(plugin_diags)
+        plugin_findings: list[dict[str, Any]] = []
+        for checker in checkers:
+            cname = getattr(checker, "rule_id", type(checker).__name__)
+            try:
+                for item in checker.check(facts, discovered, self.root, self.cache, self.config):
+                    entry: dict[str, Any] = {
+                        "rule_id": item.rule_id,
+                        "severity": item.severity,
+                        "message": item.message,
+                    }
+                    if item.location is not None:
+                        entry["location"] = item.location.to_dict()
+                    if item.meta:
+                        entry["meta"] = item.meta
+                    plugin_findings.append(entry)
+            except Exception as exc:
+                facts.diagnostics.append(
+                    Diagnostic(
+                        code="CHECKER_ERROR",
+                        severity="warning",
+                        message=f"{cname} failed: {type(exc).__name__}: {exc}",
+                        producer=cname,
+                    )
+                )
+
+        out: dict[str, Any] = {
+            **wiring,
+            **cfg_env,
+            "nested_git_repos": find_nested_git_repos(self.root),
+            "diagnostics": [d.to_dict() for d in facts.diagnostics],
+        }
+        if plugin_findings:
+            out["plugin_findings"] = plugin_findings
+        if hotspots:
+            from code_map.core.hotspots import git_change_counts
+
+            counts = git_change_counts(self.root)
+            out["hotspots"] = [
+                {"file": path, "commits": count}
+                for path, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
+            ]
+        return out
+
+    def trace(
+        self,
+        start: str,
+        *,
+        to: str = "",
+        max_depth: int = 4,
+        direction: str = "downstream",
+    ) -> dict[str, Any]:
+        """Trace multi-hop call chains or shortest path between two symbols/routes."""
+        from code_map.core.graph import build_call_graph, shortest_path, walk_chain
+
+        self.cache.clear()
+        discovered = self._discover()
+        facts = self._collect_facts(discovered, mode="check")
+        graph = build_call_graph(facts, discovered, self.root, self.cache)
+
+        starts = graph.resolve(start)
+        if not starts:
+            out: dict[str, Any] = {"start": start, "error": f"target not found in call graph: {start}"}
+            if to:
+                out["to"] = to
+            return out
+
+        if to:
+            ends = graph.resolve(to)
+            if not ends:
+                return {"start": start, "to": to, "error": f"target not found in call graph: {to}"}
+            best: list[dict[str, Any]] | None = None
+            for s in starts:
+                for e in ends:
+                    cand = shortest_path(graph, s, e, max_depth=max(max_depth, 1))
+                    if cand is not None and (best is None or len(cand) < len(best)):
+                        best = cand
+            return {"start": start, "to": to, "found": best is not None, "path": best or []}
+
+        chains = [
+            walk_chain(graph, nid, max_depth=max_depth, direction=direction)
+            for nid in starts
+        ]
+        return {
+            "start": start,
+            "direction": direction,
+            "max_depth": max_depth,
+            "chains": chains,
+        }
+
+    def doctor(self) -> dict[str, Any]:
+        """Inspect project discovery, active adapters/plugins, config, cache, and diagnostics."""
+        from code_map.core.plugins import discover_contract_checkers, discover_framework_adapters
+
+        self.cache.clear()
+        discovered = self._discover()
+        diagnostics: list[Diagnostic] = []
+
+        detected: list[str] = []
+        for adapter in self._adapters_for(discovered):
+            name = getattr(adapter, "name", type(adapter).__name__)
+            try:
+                if adapter.detect(discovered, self.cache):
+                    detected.append(name)
+            except Exception as exc:
+                diagnostics.append(
+                    Diagnostic(
+                        code="ADAPTER_ERROR",
+                        severity="warning",
+                        message=f"{name}.detect failed: {type(exc).__name__}: {exc}",
+                        producer=name,
+                    )
+                )
+
+        ext_adapters, a_diags = discover_framework_adapters()
+        ext_checkers, c_diags = discover_contract_checkers()
+        diagnostics.extend(a_diags)
+        diagnostics.extend(c_diags)
+
+        for ext_adapter in ext_adapters:
+            name = getattr(ext_adapter, "name", type(ext_adapter).__name__)
+            try:
+                if ext_adapter.detect(discovered, self.cache):
+                    detected.append(name)
+            except Exception as exc:
+                diagnostics.append(
+                    Diagnostic(
+                        code="ADAPTER_ERROR",
+                        severity="warning",
+                        message=f"{name}.detect failed: {type(exc).__name__}: {exc}",
+                        producer=name,
+                    )
+                )
+
+        for diag in self.cache.diagnostics:
+            rel_diag = (
+                replace(diag, file=rel_path(diag.file, self.root))
+                if diag.file and Path(diag.file).is_absolute()
+                else diag
+            )
+            diagnostics.append(rel_diag)
+
+        cache_path = getattr(self.cache, "_parse_cache", None)
+        cache_entries = 0
+        if cache_path is not None and cache_path.is_dir():
+            cache_entries = sum(1 for p in cache_path.iterdir() if p.name.startswith("js-") and p.suffix == ".json")
+
+        return {
+            "version": __version__,
+            "python_version": ".".join(str(x) for x in sys.version_info[:3]),
+            "root": str(self.root),
+            "config": {
+                "source": str(self.config.source) if self.config.source else "defaults",
+                "output_limit": self.config.output_limit,
+                "max_file_bytes": self.config.max_file_bytes,
+            },
+            "files": {
+                "total": len(discovered.all_files),
+                "python": len(discovered.py_files),
+                "py_tests": len(discovered.py_test_files),
+                "js": len(discovered.js_files),
+                "ts": len(discovered.ts_files),
+                "ts_tests": len(discovered.ts_test_files),
+                "go": len(discovered.go_files),
+                "java_kotlin": len(discovered.java_files),
+                "html": len(discovered.html_files),
+                "jsp": len(discovered.jsp_files),
+                "spring_config": len(discovered.spring_config_files),
+                "env": len(discovered.env_files),
+                "shell": len(discovered.shell_files),
+                "docs": len(discovered.doc_files),
+            },
+            "skipped_oversized": discovered.skipped_oversized,
+            "detected_frameworks": detected,
+            "plugins": {
+                "framework_adapters": [getattr(a, "name", type(a).__name__) for a in ext_adapters],
+                "contract_checkers": [getattr(c, "rule_id", type(c).__name__) for c in ext_checkers],
+            },
+            "parse_cache": {
+                "enabled": cache_path is not None,
+                "path": str(cache_path) if cache_path is not None else "",
+                "entries": cache_entries,
+            },
+            "diagnostics": [d.to_dict() for d in diagnostics],
+        }
 
     def check_docs(self, doc_files: list[str] | None = None) -> dict[str, Any]:
         """Check backticked names, paths, routes, and #dom_ids in project documentation."""

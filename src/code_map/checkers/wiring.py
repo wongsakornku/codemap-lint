@@ -1,4 +1,4 @@
-"""Cross-layer wiring checkers: routes <-> fetches, events <-> handlers, DOM ids, window globals."""
+"""Cross-layer wiring checkers: routes <-> fetches, duplicate routes, events, DOM ids."""
 from __future__ import annotations
 
 import fnmatch
@@ -8,6 +8,8 @@ from typing import Any
 
 from code_map.core.models import LayerFacts, ProjectConfig
 from code_map.frameworks.common import RouteMatcher, route_match_key
+
+_CONFIDENCE_RANK: dict[str, int] = {"low": 0, "medium": 1, "high": 2}
 
 
 def _web_service(file_rel: str, config: ProjectConfig) -> str:
@@ -32,17 +34,48 @@ def _matches_prefix(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix + "/")
 
 
-def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
-    """Run route/fetch, cross-service, event handler, DOM ID, and unused window checks."""
+def check_wiring(
+    facts: LayerFacts,
+    config: ProjectConfig,
+    *,
+    min_confidence: str = "low",
+) -> dict[str, Any]:
+    """Run route/fetch, duplicate route, cross-service, event handler, DOM ID, and unused window checks."""
+    conf_threshold = _CONFIDENCE_RANK.get(min_confidence, 0)
     route_methods: dict[str, set[str]] = defaultdict(set)
     route_services: dict[str, set[str]] = defaultdict(set)
+    grouped_routes: dict[tuple[str, str, str, str], dict[tuple[str, int], dict[str, Any]]] = defaultdict(dict)
     for r in facts.routes:
         if r.mount_unresolved:
             continue
         key = route_match_key(r.path, r.norm)
-        route_methods[key].update(m.strip().upper() for m in r.method.split(",") if m.strip())
+        methods = [m.strip().upper() for m in r.method.split(",") if m.strip()]
+        route_methods[key].update(methods)
         if r.service:
             route_services[key].add(r.service)
+        for method in methods:
+            loc_key = (r.file, r.line)
+            loc_entry: dict[str, Any] = {"file": r.file, "line": r.line, "path": r.path}
+            if r.handler:
+                loc_entry["handler"] = r.handler
+            grouped_routes[(r.service, method, key, r.accept)][loc_key] = loc_entry
+
+    base_dup_routes = config.baseline.get("duplicate_routes", set())
+    duplicate_routes: list[dict[str, Any]] = []
+    for (service, method, key, _accept), locs_map in sorted(grouped_routes.items()):
+        if len(locs_map) <= 1:
+            continue
+        sig = f"{method} {key}"
+        if sig in base_dup_routes or key in base_dup_routes:
+            continue
+        entry: dict[str, Any] = {
+            "method": method,
+            "path": key,
+            "locations": list(locs_map.values()),
+        }
+        if service:
+            entry["service"] = service
+        duplicate_routes.append(entry)
 
     external_proxy_prefixes = tuple(
         sorted(
@@ -84,6 +117,7 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
             unresolved_api_origins.append({**f.to_dict(), "reason": "host or base URL could not be determined statically"})
             continue
         checked += 1
+        call_conf = _CONFIDENCE_RANK.get(f.effective_confidence, 2)
         allowed = route_matcher.match(f.norm)
         if allowed is None:
             signature = f"{f.method} {f.norm}" if f.method else f.norm
@@ -94,13 +128,13 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
                 if f.norm not in base_proxied and f.raw not in base_proxied:
                     proxied_fetches.append(f.to_dict())
                 continue
-            if f.norm not in base_unmapped and f.raw not in base_unmapped:
+            if call_conf >= conf_threshold and f.norm not in base_unmapped and f.raw not in base_unmapped:
                 unmapped_fetches.append(f.to_dict())
             continue
         matched += 1
         if f.method and "ANY" not in allowed and f.method not in allowed:
             sig = f"{f.method} {f.norm}"
-            if sig not in base_method and f.norm not in base_method:
+            if call_conf >= conf_threshold and sig not in base_method and f.norm not in base_method:
                 method_mismatches.append({**f.to_dict(), "allowed": sorted(allowed)})
         if service_matcher is not None and f.is_relative:
             svcs = service_matcher.match(f.norm)
@@ -140,6 +174,7 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
             **({"unresolved_wrapper_calls": len(unresolved_api_wrappers)} if unresolved_api_wrappers else {}),
         },
         "unresolved_routes": facts.unresolved_routes,
+        "duplicate_routes": duplicate_routes,
         "unmapped_fetches": unmapped_fetches,
         "method_mismatches": method_mismatches,
         "cross_port_fetches": cross_port_fetches,

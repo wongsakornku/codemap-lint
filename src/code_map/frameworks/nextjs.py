@@ -130,10 +130,24 @@ class NextJSAdapter:
                 continue
             norm = normalize_api_path(url_path)
             js = cache.read_js(fp)
-            if PAGES_API_RE.search(rel):
+            is_pages = bool(PAGES_API_RE.search(rel))
+            if is_pages:
                 methods = _pages_methods(js).items()
             else:
                 methods = ((name, line) for name, line in _value_exports(js) if name in _HTTP_VERBS)
             for method, line in methods:
-                facts.routes.append(RouteDef(method=method, path=url_path, norm=norm, file=rel, line=line))
+                if is_pages:
+                    facts.routes.append(RouteDef(method=method, path=url_path, norm=norm, file=rel, line=line))
+                else:
+                    facts.routes.append(
+                        RouteDef(
+                            method=method,
+                            path=url_path,
+                            norm=norm,
+                            file=rel,
+                            line=line,
+                            handler=method,
+                            handler_line=line,
+                        )
+                    )
         return facts

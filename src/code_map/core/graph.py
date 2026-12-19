@@ -1,0 +1,454 @@
+"""Multi-hop cross-layer call graph and BFS / bidirectional shortest-path trace."""
+from __future__ import annotations
+
+import ast
+import re
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from code_map.core.cache import FileCache
+from code_map.core.models import DiscoveredFiles, LayerFacts, RouteDef
+from code_map.discovery import rel_path
+from code_map.frameworks.common import RouteMatcher, normalize_api_path, route_match_key
+
+_CALL_NAME_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\s*\(")
+_JS_KEYWORDS = frozenset(
+    {"if", "for", "while", "switch", "catch", "return", "typeof", "delete", "void", "await", "new", "function"}
+)
+
+
+@dataclass(frozen=True)
+class GraphNode:
+    """Vertex in the lightweight multi-hop call graph."""
+
+    id: str
+    kind: str  # "route" | "py_fn" | "js_fn" | "symbol"
+    label: str
+    file: str = ""
+    line: int = 0
+
+
+@dataclass(frozen=True)
+class GraphEdge:
+    """Directed relationship between two GraphNodes."""
+
+    source: str
+    target: str
+    kind: str  # "calls" | "handles" | "fetches"
+    file: str = ""
+    line: int = 0
+
+
+@dataclass
+class CallGraph:
+    """In-memory adjacency lists and name indexes for BFS trace queries."""
+
+    nodes: dict[str, GraphNode] = field(default_factory=dict)
+    outgoing: dict[str, list[GraphEdge]] = field(default_factory=lambda: defaultdict(list))
+    incoming: dict[str, list[GraphEdge]] = field(default_factory=lambda: defaultdict(list))
+    by_name: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
+    _seen_edges: set[tuple[str, str, str, str, int]] = field(default_factory=set)
+
+    def add_node(self, node: GraphNode) -> None:
+        existing = self.nodes.get(node.id)
+        if existing is None or (not existing.file and node.file):
+            self.nodes[node.id] = node
+        for alias in _aliases_for(node):
+            bucket = self.by_name[alias]
+            if node.id not in bucket:
+                bucket.append(node.id)
+
+    def add_edge(self, edge: GraphEdge) -> None:
+        sig = (edge.source, edge.target, edge.kind, edge.file, edge.line)
+        if sig in self._seen_edges:
+            return
+        self._seen_edges.add(sig)
+        self.outgoing[edge.source].append(edge)
+        self.incoming[edge.target].append(edge)
+
+    def resolve(self, query: str) -> list[str]:
+        """Resolve a user target string (node id, function name, or route/path) to node IDs."""
+        q = query.strip()
+        if not q:
+            return []
+        if q in self.nodes:
+            return [q]
+        if q in self.by_name:
+            return list(self.by_name[q])
+        if q.startswith("/"):
+            norm = normalize_api_path(q)
+            exact = [nid for nid, n in self.nodes.items() if n.kind == "route" and n.label.endswith(f" {norm}")]
+            if exact:
+                return sorted(exact)
+            routes = {
+                n.id: n for n in self.nodes.values() if n.kind == "route" and " " in n.label
+            }
+            if routes:
+                matcher = RouteMatcher({n.label.split(" ", 1)[1]: {nid} for nid, n in routes.items()})
+                matched = matcher.match(norm)
+                if matched:
+                    return sorted(matched)
+        q_lower = q.lower()
+        partial = [nid for nid, n in self.nodes.items() if n.label.lower() == q_lower]
+        return sorted(partial)
+
+
+def _aliases_for(node: GraphNode) -> tuple[str, ...]:
+    out = [node.id, node.label]
+    if "." in node.label:
+        out.append(node.label.rsplit(".", 1)[-1])
+    if node.kind == "route" and " " in node.label:
+        out.append(node.label.split(" ", 1)[1])
+    return tuple(dict.fromkeys(a for a in out if a))
+
+
+def _py_callees(fn_node: ast.AST) -> list[tuple[str, int]]:
+    out: list[tuple[str, int]] = []
+    for sub in ast.walk(fn_node):
+        if sub is not fn_node and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(sub, ast.Call):
+            if isinstance(sub.func, ast.Name):
+                out.append((sub.func.id, sub.lineno))
+            elif isinstance(sub.func, ast.Attribute):
+                out.append((sub.func.attr, sub.lineno))
+    return out
+
+
+def _index_python(
+    graph: CallGraph,
+    py_files: list[str],
+    root: Path,
+    cache: FileCache,
+) -> dict[tuple[str, int], str]:
+    loc_to_node: dict[tuple[str, int], str] = {}
+    name_to_nodes: dict[str, list[str]] = defaultdict(list)
+    file_defs: dict[str, dict[str, str]] = defaultdict(dict)
+    pending_calls: list[tuple[str, str, str, int]] = []
+
+    for fp in py_files:
+        tree = cache.parse_ast(fp)
+        if tree is None:
+            continue
+        rel = rel_path(fp, root)
+
+        class _Walker(ast.NodeVisitor):
+            def __init__(self) -> None:
+                self.cls_stack: list[str] = []
+
+            def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                self.cls_stack.append(node.name)
+                self.generic_visit(node)
+                self.cls_stack.pop()
+
+            def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+                qual = f"{self.cls_stack[-1]}.{node.name}" if self.cls_stack else node.name
+                nid = f"py:{rel}:{qual}"
+                graph.add_node(GraphNode(id=nid, kind="py_fn", label=qual, file=rel, line=node.lineno))
+                loc_to_node[(rel, node.lineno)] = nid
+                name_to_nodes[node.name].append(nid)
+                if qual != node.name:
+                    name_to_nodes[qual].append(nid)
+                file_defs[rel][node.name] = nid
+                file_defs[rel][qual] = nid
+                for callee_name, lineno in _py_callees(node):
+                    pending_calls.append((nid, rel, callee_name, lineno))
+
+            visit_FunctionDef = _visit_fn
+            visit_AsyncFunctionDef = _visit_fn
+
+        _Walker().visit(tree)
+
+    for src_id, rel, callee_name, lineno in pending_calls:
+        target = file_defs.get(rel, {}).get(callee_name)
+        if target is None:
+            cands = name_to_nodes.get(callee_name, ())
+            if len(cands) == 1:
+                target = cands[0]
+        if target is not None and target != src_id:
+            graph.add_edge(GraphEdge(source=src_id, target=target, kind="calls", file=rel, line=lineno))
+    return loc_to_node
+
+
+def _index_js_ts(
+    graph: CallGraph,
+    js_ts_files: list[str],
+    root: Path,
+    cache: FileCache,
+) -> tuple[dict[tuple[str, str], str], dict[str, list[tuple[int, int, str]]]]:
+    from code_map.parsers.javascript import outline_js
+    from code_map.parsers.typescript import outline_ts_react
+
+    by_file_name: dict[tuple[str, str], str] = {}
+    file_spans: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+    name_to_nodes: dict[str, list[str]] = defaultdict(list)
+    file_defs: dict[str, dict[str, str]] = defaultdict(dict)
+    pending: list[tuple[str, str, str, int]] = []
+
+    for fp in js_ts_files:
+        rel = rel_path(fp, root)
+        lines = cache.read_lines(fp)
+        items = outline_ts_react(lines) if rel.endswith((".ts", ".tsx", ".mts", ".cts")) else outline_js(lines)
+        for it in items:
+            if it.kind not in ("fn", "hook", "component", "method"):
+                continue
+            nid = f"js:{rel}:{it.name}"
+            graph.add_node(GraphNode(id=nid, kind="js_fn", label=it.name, file=rel, line=it.start_line))
+            by_file_name[(rel, it.name)] = nid
+            name_to_nodes[it.name].append(nid)
+            file_defs[rel][it.name] = nid
+            start = max(it.start_line, 1)
+            end = min(max(it.end_line, start), len(lines))
+            file_spans[rel].append((start, end, nid))
+            for lineno in range(start + 1, end + 1):
+                for m in _CALL_NAME_RE.finditer(lines[lineno - 1]):
+                    callee = m.group(1)
+                    if callee != it.name and callee not in _JS_KEYWORDS:
+                        pending.append((nid, rel, callee, lineno))
+
+    for src_id, rel, callee, lineno in pending:
+        target = file_defs.get(rel, {}).get(callee)
+        if target is None:
+            cands = name_to_nodes.get(callee, ())
+            if len(cands) == 1:
+                target = cands[0]
+        if target is not None and target != src_id:
+            graph.add_edge(GraphEdge(source=src_id, target=target, kind="calls", file=rel, line=lineno))
+    return by_file_name, file_spans
+
+
+def _enclosing_js_node(file_spans: dict[str, list[tuple[int, int, str]]], rel: str, line: int) -> str | None:
+    best_id: str | None = None
+    best_span = 10**9
+    for start, end, nid in file_spans.get(rel, ()):
+        if start <= line <= end and (end - start) < best_span:
+            best_span = end - start
+            best_id = nid
+    return best_id
+
+
+def build_call_graph(
+    facts: LayerFacts,
+    discovered: DiscoveredFiles,
+    root: Path,
+    cache: FileCache,
+) -> CallGraph:
+    """Build a cross-layer directed graph connecting client callers, HTTP routes, and functions."""
+    graph = CallGraph()
+    py_locs = _index_python(graph, discovered.py_files, root, cache)
+    js_files = list(dict.fromkeys(discovered.js_non_vendor_files + discovered.ts_files))
+    js_names, js_spans = _index_js_ts(graph, js_files, root, cache)
+
+    routes_by_key: dict[str, list[RouteDef]] = defaultdict(list)
+    for r in facts.routes:
+        if r.mount_unresolved:
+            continue
+        key = route_match_key(r.path, r.norm)
+        routes_by_key[key].append(r)
+        methods = [m.strip().upper() for m in r.method.split(",") if m.strip()]
+        for method in methods:
+            route_id = f"route:{method} {r.norm}"
+            graph.add_node(GraphNode(id=route_id, kind="route", label=f"{method} {r.norm}", file=r.file, line=r.line))
+            handler_id = None
+            if r.handler_line:
+                handler_id = py_locs.get((r.file, r.handler_line))
+            if handler_id is None and r.handler:
+                candidates = graph.resolve(r.handler)
+                same_file = [c for c in candidates if graph.nodes[c].file == r.file]
+                if len(same_file) == 1:
+                    handler_id = same_file[0]
+                elif len(candidates) == 1:
+                    handler_id = candidates[0]
+            if handler_id is None and r.handler:
+                handler_id = f"sym:{r.file}:{r.handler}"
+                graph.add_node(
+                    GraphNode(
+                        id=handler_id,
+                        kind="symbol",
+                        label=r.handler,
+                        file=r.file,
+                        line=r.handler_line or r.line,
+                    )
+                )
+            if handler_id is not None:
+                graph.add_edge(GraphEdge(source=route_id, target=handler_id, kind="handles", file=r.file, line=r.line))
+
+    matcher = RouteMatcher({key: {key} for key in routes_by_key})
+    for call in facts.api_calls:
+        if call.via == "path_ref" or call.origin_dynamic or call.unresolved_arguments:
+            continue
+        matched_keys = matcher.match(call.norm)
+        if not matched_keys:
+            continue
+        if call.enclosing_fn:
+            caller_id = js_names.get((call.file, call.enclosing_fn))
+            if caller_id is None:
+                caller_id = f"js:{call.file}:{call.enclosing_fn}"
+                graph.add_node(
+                    GraphNode(id=caller_id, kind="js_fn", label=call.enclosing_fn, file=call.file, line=call.line)
+                )
+        else:
+            caller_id = _enclosing_js_node(js_spans, call.file, call.line)
+            if caller_id is None:
+                caller_id = f"site:{call.file}:{call.line}"
+                graph.add_node(
+                    GraphNode(id=caller_id, kind="symbol", label=f"{call.file}:{call.line}", file=call.file, line=call.line)
+                )
+        for key in sorted(matched_keys):
+            for r in routes_by_key[key]:
+                methods = [m.strip().upper() for m in r.method.split(",") if m.strip()]
+                for method in methods:
+                    if call.method and method != "ANY" and call.method.upper() != method:
+                        continue
+                    route_id = f"route:{method} {r.norm}"
+                    graph.add_edge(
+                        GraphEdge(source=caller_id, target=route_id, kind="fetches", file=call.file, line=call.line)
+                    )
+    return graph
+
+
+def walk_chain(
+    graph: CallGraph,
+    start_id: str,
+    *,
+    max_depth: int = 4,
+    direction: str = "downstream",
+) -> dict[str, Any]:
+    """Depth-limited BFS tree from ``start_id`` with cycle deduplication."""
+    node = graph.nodes[start_id]
+    root_tree: dict[str, Any] = {
+        "node": node.id,
+        "kind": node.kind,
+        "label": node.label,
+        "file": node.file,
+        "line": node.line,
+        "depth": 0,
+        "children": [],
+    }
+    if max_depth <= 0:
+        return root_tree
+
+    visited: set[str] = {start_id}
+    frontier: deque[tuple[str, dict[str, Any]]] = deque([(start_id, root_tree)])
+    while frontier:
+        cur_id, tree_node = frontier.popleft()
+        depth = tree_node["depth"]
+        if depth >= max_depth:
+            continue
+        edges = graph.outgoing.get(cur_id, ()) if direction == "downstream" else graph.incoming.get(cur_id, ())
+        for edge in edges:
+            nxt_id = edge.target if direction == "downstream" else edge.source
+            if nxt_id in visited:
+                continue
+            visited.add(nxt_id)
+            nxt = graph.nodes.get(nxt_id, GraphNode(id=nxt_id, kind="symbol", label=nxt_id))
+            child: dict[str, Any] = {
+                "node": nxt.id,
+                "kind": nxt.kind,
+                "label": nxt.label,
+                "edge": edge.kind,
+                "file": nxt.file or edge.file,
+                "line": nxt.line or edge.line,
+                "depth": depth + 1,
+                "children": [],
+            }
+            tree_node["children"].append(child)
+            frontier.append((nxt_id, child))
+    return root_tree
+
+
+def shortest_path(
+    graph: CallGraph,
+    start_id: str,
+    end_id: str,
+    *,
+    max_depth: int = 6,
+) -> list[dict[str, Any]] | None:
+    """Bidirectional BFS shortest path over directed graph edges."""
+    if start_id == end_id:
+        return []
+    if max_depth < 1:
+        return None
+
+    fwd_parents: dict[str, tuple[str | None, GraphEdge | None]] = {start_id: (None, None)}
+    bwd_parents: dict[str, tuple[str | None, GraphEdge | None]] = {end_id: (None, None)}
+    fwd_layer = [start_id]
+    bwd_layer = [end_id]
+
+    for _ in range(max_depth):
+        fwd_layer, meet = _expand_bfs(graph, fwd_layer, fwd_parents, bwd_parents, forward=True)
+        if meet is not None:
+            return _stitch_path(graph, meet, fwd_parents, bwd_parents)
+        if not fwd_layer:
+            return None
+        bwd_layer, meet = _expand_bfs(graph, bwd_layer, bwd_parents, fwd_parents, forward=False)
+        if meet is not None:
+            return _stitch_path(graph, meet, fwd_parents, bwd_parents)
+        if not bwd_layer:
+            return None
+    return None
+
+
+def _expand_bfs(
+    graph: CallGraph,
+    layer: list[str],
+    own: dict[str, tuple[str | None, GraphEdge | None]],
+    other: dict[str, tuple[str | None, GraphEdge | None]],
+    *,
+    forward: bool,
+) -> tuple[list[str], str | None]:
+    nxt_layer: list[str] = []
+    for cur in layer:
+        edges = graph.outgoing.get(cur, ()) if forward else graph.incoming.get(cur, ())
+        for edge in edges:
+            nbr = edge.target if forward else edge.source
+            if nbr in own:
+                continue
+            own[nbr] = (cur, edge)
+            if nbr in other:
+                return nxt_layer, nbr
+            nxt_layer.append(nbr)
+    return nxt_layer, None
+
+
+def _stitch_path(
+    graph: CallGraph,
+    meeting: str,
+    fwd_parents: dict[str, tuple[str | None, GraphEdge | None]],
+    bwd_parents: dict[str, tuple[str | None, GraphEdge | None]],
+) -> list[dict[str, Any]]:
+    fwd_edges: list[GraphEdge] = []
+    cur: str | None = meeting
+    while cur is not None:
+        parent, edge = fwd_parents[cur]
+        if edge is None:
+            break
+        fwd_edges.append(edge)
+        cur = parent
+    fwd_edges.reverse()
+
+    bwd_edges: list[GraphEdge] = []
+    cur = meeting
+    while cur is not None:
+        parent, edge = bwd_parents[cur]
+        if edge is None:
+            break
+        bwd_edges.append(edge)
+        cur = parent
+
+    def _edge_dict(edge: GraphEdge) -> dict[str, Any]:
+        src = graph.nodes.get(edge.source)
+        dst = graph.nodes.get(edge.target)
+        return {
+            "from": src.label if src else edge.source,
+            "from_id": edge.source,
+            "to": dst.label if dst else edge.target,
+            "to_id": edge.target,
+            "kind": edge.kind,
+            "file": edge.file,
+            "line": edge.line,
+        }
+
+    return [_edge_dict(e) for e in fwd_edges + bwd_edges]

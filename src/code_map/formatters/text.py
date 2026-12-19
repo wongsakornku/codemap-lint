@@ -391,6 +391,11 @@ def format_check(res: dict[str, Any], info_limit: int = 40) -> str:
         for route in res["unresolved_routes"]:
             expressions = ", ".join(route["expressions"])
             lines.append(f"  {route['fn']} -> {route['file']}:{route['line']} ({expressions})")
+    if res.get("duplicate_routes"):
+        lines.append("info duplicate_routes:")
+        for dup in res["duplicate_routes"]:
+            svc = f" [{dup['service']}]" if dup.get("service") else ""
+            lines.append(f"  {dup['method']} {dup['path']}{svc}: {format_locs(dup['locations'])}")
     if res.get("unresolved_api_origins"):
         lines.append("info unresolved_api_origins:")
         for f in res["unresolved_api_origins"]:
@@ -439,8 +444,84 @@ def format_check(res: dict[str, Any], info_limit: int = 40) -> str:
         lines.append(
             f"info nested_git_repos: root has no .git/.codemap.toml but contains {len(repos)} git repos ({shown}); rerun with --root <repo>"
         )
+    if res.get("plugin_findings"):
+        lines.append("plugin_findings:")
+        for item in res["plugin_findings"]:
+            loc = item.get("location")
+            where = f" -> {loc['file']}:{loc['line']}" if loc else ""
+            lines.append(f"  [{item['severity']}] {item['rule_id']}: {item['message']}{where}")
+    if res.get("diagnostics"):
+        lines.append("diagnostics:")
+        for diag in res["diagnostics"]:
+            line_part = f":{diag['line']}" if diag.get("line") else ""
+            loc = f" ({diag['file']}{line_part})" if diag.get("file") else ""
+            lines.append(f"  [{diag['severity']}] {diag['code']}{loc}: {diag['message']}")
+    if res.get("hotspots"):
+        lines.append("git_hotspots (90d):")
+        for item in res["hotspots"]:
+            lines.append(f"  {item['commits']:>4}  {item['file']}")
     if omitted:
         lines.append("# info omitted: " + ", ".join(omitted) + " (rerun with --all for details)")
+    return "\n".join(lines)
+
+
+def format_doctor(res: dict[str, Any]) -> str:
+    """Render --doctor inspection output."""
+    lines = [
+        f"codemap-lint {res['version']} (Python {res['python_version']})",
+        f"root: {res['root']}",
+        f"config: {res['config']['source']} (limit={res['config']['output_limit']}, max_file_bytes={res['config']['max_file_bytes']})",
+    ]
+    files = res.get("files") or {}
+    nonzero = ", ".join(f"{k}={v}" for k, v in files.items() if k != "total" and v)
+    lines.append(f"files: total={files.get('total', 0)}" + (f" ({nonzero})" if nonzero else ""))
+    lines.append("frameworks: " + (", ".join(res.get("detected_frameworks") or ()) or "(none detected)"))
+    plugins = res.get("plugins") or {}
+    lines.append(
+        "plugins: "
+        f"adapters={','.join(plugins.get('framework_adapters') or ()) or 'none'} "
+        f"checkers={','.join(plugins.get('contract_checkers') or ()) or 'none'}"
+    )
+    pc = res.get("parse_cache") or {}
+    lines.append(
+        f"parse_cache: enabled ({pc['entries']} entries) -> {pc['path']}" if pc.get("enabled") else "parse_cache: disabled"
+    )
+    if oversized := res.get("skipped_oversized"):
+        lines.append(f"skipped_oversized ({len(oversized)}): {', '.join(oversized[:10])}")
+    if diags := res.get("diagnostics"):
+        lines.append("diagnostics:")
+        for diag in diags:
+            line_part = f":{diag['line']}" if diag.get("line") else ""
+            loc = f" ({diag['file']}{line_part})" if diag.get("file") else ""
+            lines.append(f"  [{diag['severity']}] {diag['code']}{loc}: {diag['message']}")
+    return "\n".join(lines)
+
+
+def format_trace(res: dict[str, Any]) -> str:
+    """Render --trace call chains or shortest path."""
+    if res.get("error"):
+        return f"trace: {res['error']}"
+    if "path" in res:
+        if not res.get("found"):
+            return f"No path found from {res['start']} to {res['to']}"
+        lines = [f"# trace path: {res['start']} -> {res['to']} ({len(res['path'])} hops)"]
+        for idx, edge in enumerate(res["path"], 1):
+            where = f" ({edge['file']}:{edge['line']})" if edge.get("file") else ""
+            lines.append(f"  {idx}. {edge['from']} --[{edge['kind']}]--> {edge['to']}{where}")
+        return "\n".join(lines)
+
+    lines = [f"# trace: {res['start']} (depth={res['max_depth']})"]
+
+    def _walk_lines(node: dict[str, Any], indent: int) -> None:
+        pad = "  " * indent
+        edge = f" via {node['edge']}" if node.get("edge") else ""
+        where = f" -> {node['file']}:{node['line']}" if node.get("file") else ""
+        lines.append(f"{pad}{node['label']}{edge}{where}")
+        for child in node.get("children", ()):
+            _walk_lines(child, indent + 1)
+
+    for chain in res.get("chains", ()):
+        _walk_lines(chain, 1)
     return "\n".join(lines)
 
 

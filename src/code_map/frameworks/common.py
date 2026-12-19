@@ -53,8 +53,8 @@ class RouteMatcher:
 
     def __init__(self, route_methods: dict[str, set[str]]) -> None:
         self._exact = route_methods
-        self._param_by_len: dict[int, list[tuple[list[str], set[str]]]] = {}
-        self._static_by_len: dict[int, list[tuple[list[str], set[str]]]] = {}
+        self._param_tries: dict[int, dict[Any, Any]] = {}
+        self._static_tries: dict[int, dict[Any, Any]] = {}
         self._catch_alls: list[tuple[list[str], int, set[str]]] = []
         for rn, ms in route_methods.items():
             rs = rn.split("/")
@@ -63,29 +63,62 @@ class RouteMatcher:
                 rs.pop()
                 self._catch_alls.append((rs, minimum, ms))
             elif "{}" in rn:
-                self._param_by_len.setdefault(len(rs), []).append((rs, ms))
+                self._insert_trie(self._param_tries, rs, ms)
             else:
-                self._static_by_len.setdefault(len(rs), []).append((rs, ms))
+                self._insert_trie(self._static_tries, rs, ms)
+
+    @staticmethod
+    def _insert_trie(tries: dict[int, dict[Any, Any]], segs: list[str], ms: set[str]) -> None:
+        node = tries.setdefault(len(segs), {})
+        for seg in segs:
+            node = node.setdefault(seg, {})
+        node[None] = (node[None] | ms) if None in node else ms
+
+    @classmethod
+    def _walk_route_covers_call(
+        cls, node: dict[Any, Any], segs: list[str], idx: int, found: set[str] | None,
+    ) -> set[str] | None:
+        if idx == len(segs):
+            leaf = node.get(None)
+            return ((found or set()) | leaf) if leaf is not None else found
+        seg = segs[idx]
+        if seg in node:
+            found = cls._walk_route_covers_call(node[seg], segs, idx + 1, found)
+        if seg != "{}" and "{}" in node:
+            found = cls._walk_route_covers_call(node["{}"], segs, idx + 1, found)
+        return found
+
+    @classmethod
+    def _walk_call_covers_route(
+        cls, node: dict[Any, Any], segs: list[str], idx: int, found: set[str] | None,
+    ) -> set[str] | None:
+        if idx == len(segs):
+            leaf = node.get(None)
+            return ((found or set()) | leaf) if leaf is not None else found
+        seg = segs[idx]
+        if seg == "{}":
+            for key, child in node.items():
+                if key is not None:
+                    found = cls._walk_call_covers_route(child, segs, idx + 1, found)
+        elif seg in node:
+            found = cls._walk_call_covers_route(node[seg], segs, idx + 1, found)
+        return found
 
     def match(self, norm: str) -> set[str] | None:
         """Look up normalized routes with single-segment parameters and trailing catch-alls."""
         found = self._exact.get(norm)
         exact_found = found is not None
         norm_has_param = "{}" in norm
-        if not self._param_by_len and not self._catch_alls and (exact_found or not norm_has_param):
+        if not self._param_tries and not self._catch_alls and (exact_found or not norm_has_param):
             return found
         segs = norm.split("/")
         n_segs = len(segs)
-        for rs, ms in self._param_by_len.get(n_segs, ()):
-            # One pattern must cover the other. /users/exports/{} cannot establish /users/{}/password.
-            if all(a == b or b == "{}" for a, b in zip(segs, rs)) or (
-                norm_has_param and all(a == b or a == "{}" for a, b in zip(segs, rs))
-            ):
-                found = (found or set()) | ms
-        if norm_has_param and not exact_found:
-            for rs, ms in self._static_by_len.get(n_segs, ()):
-                if all(a == b or a == "{}" for a, b in zip(segs, rs)):
-                    found = (found or set()) | ms
+        if (param_trie := self._param_tries.get(n_segs)) is not None:
+            found = self._walk_route_covers_call(param_trie, segs, 0, found)
+            if norm_has_param:
+                found = self._walk_call_covers_route(param_trie, segs, 0, found)
+        if norm_has_param and not exact_found and (static_trie := self._static_tries.get(n_segs)) is not None:
+            found = self._walk_call_covers_route(static_trie, segs, 0, found)
         for rs, minimum, ms in self._catch_alls:
             if n_segs < minimum:
                 continue

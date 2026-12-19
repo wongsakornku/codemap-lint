@@ -1,6 +1,7 @@
-"""Optional configuration loader supporting .codemap.toml and pyproject.toml [tool.codemap]."""
+"""Optional configuration loader supporting .codemap.toml, pyproject.toml, and layered user config."""
 from __future__ import annotations
 
+import os
 import re
 import tomllib
 from dataclasses import replace
@@ -25,6 +26,30 @@ from code_map.core.models import (
 )
 from code_map.parsers.js_source import is_identifier
 
+_TOP_KEYS = frozenset(
+    {"project", "settings", "services", "duplicate_helpers", "docs", "baseline", "external_api", "output", "wrappers"}
+)
+_PROJECT_KEYS = frozenset({"exclude", "api_prefixes", "max_file_bytes"})
+_SETTINGS_KEYS = frozenset({"sources", "strict_getters"})
+_SERVICE_KEYS = frozenset({"name", "route_files", "web_files"})
+_DUP_HELPERS_KEYS = frozenset({"python", "js"})
+_DOCS_KEYS = frozenset({"files", "ignore_tokens", "history_patterns"})
+
+
+def default_user_config_path() -> Path:
+    """Return ``$XDG_CONFIG_HOME/codemap-lint/config.toml`` or ``~/.config/codemap-lint/config.toml``."""
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return base / "codemap-lint" / "config.toml"
+
+
+def _reject_unknown_keys(section: Any, allowed: frozenset[str], scope: str) -> dict[str, Any]:
+    if not isinstance(section, dict):
+        raise ValueError(f"{scope} must be a table")
+    unknown = sorted(set(section) - allowed)
+    if unknown:
+        raise ValueError(f"unknown key(s) in {scope}: {', '.join(unknown)}")
+    return section
+
 
 def _str_tuple(val: Any, default: tuple[str, ...] = ()) -> tuple[str, ...]:
     if not val:
@@ -34,31 +59,56 @@ def _str_tuple(val: Any, default: tuple[str, ...] = ()) -> tuple[str, ...]:
     return default
 
 
+def _merge_config_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Deep-merge TOML dicts where project values override user defaults."""
+    merged = dict(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_config_dicts(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
 def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
-    proj = raw.get("project") or {}
+    _reject_unknown_keys(raw, _TOP_KEYS, "config root")
+
+    proj = _reject_unknown_keys(raw.get("project") if "project" in raw else {}, _PROJECT_KEYS, "[project]")
     exclude = _str_tuple(proj.get("exclude"))
     api_prefixes = _str_tuple(proj.get("api_prefixes"), default=DEFAULT_API_PREFIXES)
     raw_max_bytes = proj.get("max_file_bytes")
-    max_file_bytes = int(raw_max_bytes) if isinstance(raw_max_bytes, int) and not isinstance(raw_max_bytes, bool) and raw_max_bytes >= 0 else DEFAULT_MAX_FILE_BYTES
+    max_file_bytes = (
+        int(raw_max_bytes)
+        if isinstance(raw_max_bytes, int) and not isinstance(raw_max_bytes, bool) and raw_max_bytes >= 0
+        else DEFAULT_MAX_FILE_BYTES
+    )
 
-    st_raw = raw.get("settings") or {}
+    st_raw = _reject_unknown_keys(raw.get("settings") if "settings" in raw else {}, _SETTINGS_KEYS, "[settings]")
     settings = SettingsConfig(
         sources=_str_tuple(st_raw.get("sources")),
         strict_getters=_str_tuple(st_raw.get("strict_getters")),
     )
 
     services: list[ServiceConfig] = []
-    for svc in raw.get("services") or []:
-        if isinstance(svc, dict) and svc.get("name"):
+    raw_services = raw.get("services") or []
+    if not isinstance(raw_services, list):
+        raise ValueError("services must be an array of tables")
+    for idx, svc in enumerate(raw_services):
+        svc_tbl = _reject_unknown_keys(svc, _SERVICE_KEYS, f"services[{idx}]")
+        if svc_tbl.get("name"):
             services.append(
                 ServiceConfig(
-                    name=str(svc["name"]),
-                    route_files=_str_tuple(svc.get("route_files")),
-                    web_files=_str_tuple(svc.get("web_files")),
+                    name=str(svc_tbl["name"]),
+                    route_files=_str_tuple(svc_tbl.get("route_files")),
+                    web_files=_str_tuple(svc_tbl.get("web_files")),
                 )
             )
 
-    dup_raw = raw.get("duplicate_helpers") or {}
+    dup_raw = _reject_unknown_keys(
+        raw.get("duplicate_helpers") if "duplicate_helpers" in raw else {},
+        _DUP_HELPERS_KEYS,
+        "[duplicate_helpers]",
+    )
     dup_py = {str(k): str(v) for k, v in (dup_raw.get("python") or {}).items()}
     dup_js: dict[str, tuple[str, ...]] = {}
     for k, v in (dup_raw.get("js") or {}).items():
@@ -68,7 +118,7 @@ def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
             dup_js[str(k)] = tuple(str(x) for x in v)
     dup_cfg = DuplicateHelpersConfig(python=dup_py, js=dup_js)
 
-    docs_raw = raw.get("docs") or {}
+    docs_raw = _reject_unknown_keys(raw.get("docs") if "docs" in raw else {}, _DOCS_KEYS, "[docs]")
     default_doc_files = DocsConfig().files
     docs = DocsConfig(
         files=_str_tuple(docs_raw.get("files"), default=default_doc_files),
@@ -82,11 +132,12 @@ def _parse_config_dict(raw: dict[str, Any]) -> ProjectConfig:
             raise ValueError(f"invalid docs.history_patterns regex: {exc}") from exc
 
     baseline_raw = raw.get("baseline") or {}
+    if not isinstance(baseline_raw, dict):
+        raise ValueError("baseline must be a table")
     baseline: dict[str, set[str]] = {}
-    if isinstance(baseline_raw, dict):
-        for k, v in baseline_raw.items():
-            if isinstance(v, list):
-                baseline[str(k)] = {str(x) for x in v}
+    for k, v in baseline_raw.items():
+        if isinstance(v, list):
+            baseline[str(k)] = {str(x) for x in v}
 
     external_api = raw.get("external_api", {})
     if not isinstance(external_api, dict):
@@ -160,25 +211,49 @@ def _pyproject_section(data: dict[str, Any]) -> dict[str, Any] | None:
     return section
 
 
-def load_config(root: Path, config_path: Path | None = None) -> ProjectConfig:
-    """Load configuration from an explicit path, .codemap.toml, or pyproject.toml [tool.codemap]."""
+def _load_toml_file(path: Path) -> dict[str, Any]:
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+def load_config(
+    root: Path,
+    config_path: Path | None = None,
+    *,
+    user_config_path: Path | None = None,
+) -> ProjectConfig:
+    """Load layered configuration: optional user config overridden by .codemap.toml or pyproject.toml."""
+    user_data: dict[str, Any] = {}
+    user_source: Path | None = None
+    u_cand = user_config_path if user_config_path is not None else (default_user_config_path() if config_path is None else None)
+    if u_cand is not None and u_cand.is_file():
+        user_data = _load_toml_file(u_cand)
+        if u_cand.name == PYPROJECT_FILENAME:
+            user_data = _pyproject_section(user_data) or {}
+        user_source = u_cand.resolve()
+
     if config_path is not None:
-        with open(config_path, "rb") as f:
-            data = tomllib.load(f)
+        data = _load_toml_file(config_path)
         if config_path.name == PYPROJECT_FILENAME:
             data = _pyproject_section(data) or {}
-        return replace(_parse_config_dict(data), source=config_path.resolve())
+        merged = _merge_config_dicts(user_data, data) if user_data else data
+        return replace(_parse_config_dict(merged), source=config_path.resolve())
 
     codemap_toml = root / CONFIG_FILENAME
     if codemap_toml.is_file():
-        return load_config(root, config_path=codemap_toml)
+        data = _load_toml_file(codemap_toml)
+        merged = _merge_config_dicts(user_data, data) if user_data else data
+        return replace(_parse_config_dict(merged), source=codemap_toml.resolve())
 
     pyproject = root / PYPROJECT_FILENAME
     if pyproject.is_file():
-        with open(pyproject, "rb") as f:
-            data = tomllib.load(f)
+        data = _load_toml_file(pyproject)
         tool_cfg = _pyproject_section(data)
         if tool_cfg is not None:
-            return replace(_parse_config_dict(tool_cfg), source=pyproject.resolve())
+            merged = _merge_config_dicts(user_data, tool_cfg) if user_data else tool_cfg
+            return replace(_parse_config_dict(merged), source=pyproject.resolve())
+
+    if user_source is not None:
+        return replace(_parse_config_dict(user_data), source=user_source)
 
     return ProjectConfig()

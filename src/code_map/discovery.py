@@ -484,6 +484,8 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
                 fsize = None
             abs_fp = entry.path
             if _is_large_or_minified_bundle(abs_fp, name, max_bytes, size=fsize):
+                if max_bytes > 0 and fsize is not None and fsize > max_bytes:
+                    out.skipped_oversized.append(rel)
                 continue
             out.all_files.append(abs_fp)
 

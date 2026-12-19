@@ -3,13 +3,42 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from code_map.core.constants import (
     DEFAULT_API_PREFIXES,
     DEFAULT_MAX_FILE_BYTES,
     DEFAULT_OUTPUT_LIMIT,
 )
+
+
+Confidence = Literal["high", "medium", "low"]
+
+
+@dataclass(frozen=True)
+class Diagnostic:
+    """Non-fatal parser, IO, plugin, or adapter diagnostic."""
+
+    code: str
+    severity: str  # "warning" | "error" | "info"
+    message: str
+    file: str = ""
+    line: int = 0
+    producer: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "code": self.code,
+            "severity": self.severity,
+            "message": self.message,
+        }
+        if self.file:
+            out["file"] = self.file
+        if self.line > 0:
+            out["line"] = self.line
+        if self.producer:
+            out["producer"] = self.producer
+        return out
 
 
 @dataclass(frozen=True)
@@ -71,6 +100,7 @@ class RouteDef:
     accept: str = ""
     order: int = 0
     handler_line: int = 0
+    confidence: str = "high"
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -92,6 +122,8 @@ class RouteDef:
             out["handler_line"] = self.handler_line
         if self.mount_unresolved:
             out["mount_unresolved"] = True
+        if self.confidence != "high":
+            out["confidence"] = self.confidence
         return out
 
 
@@ -112,6 +144,18 @@ class ApiCall:
     origin_dynamic: bool = False
     wrapper: str = ""
     unresolved_arguments: tuple[str, ...] = ()
+    confidence: str = "high"
+
+    @property
+    def effective_confidence(self) -> str:
+        """Computed confidence grade for static route/wiring resolution."""
+        if self.confidence in ("low", "medium"):
+            return self.confidence
+        if self.origin_dynamic or self.unresolved_arguments:
+            return "low"
+        if self.dynamic or self.via in ("ref", "path_ref") or "{}" in self.norm or "{*" in self.norm:
+            return "medium"
+        return "high"
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -120,6 +164,7 @@ class ApiCall:
             "raw": self.raw,
             "norm": self.norm,
             "via": self.via,
+            "confidence": self.effective_confidence,
         }
         if self.method is not None:
             out["method"] = self.method
@@ -178,6 +223,7 @@ class LayerFacts:
     py_top_defs: dict[str, list[Location]] = field(default_factory=dict)
     js_defs: dict[str, list[Location]] = field(default_factory=dict)
     py_path_refs: list[Location] = field(default_factory=list)
+    diagnostics: list[Diagnostic] = field(default_factory=list)
 
     def merge(self, other: LayerFacts) -> None:
         """Merge facts from another adapter into this instance."""
@@ -189,6 +235,7 @@ class LayerFacts:
         self.api_calls.extend(other.api_calls)
         self.template_includes.extend(other.template_includes)
         self.py_path_refs.extend(other.py_path_refs)
+        self.diagnostics.extend(other.diagnostics)
         self.window_used.update(other.window_used)
         self.config_defs.update(other.config_defs)
         self.config_strict_reads.update(other.config_strict_reads)
@@ -304,6 +351,7 @@ class DiscoveredFiles:
     doc_files: list[str] = field(default_factory=list)
     other_files: list[str] = field(default_factory=list)
     all_files: list[str] = field(default_factory=list)
+    skipped_oversized: list[str] = field(default_factory=list)
 
     @property
     def web_files(self) -> list[str]:
