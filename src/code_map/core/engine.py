@@ -612,7 +612,7 @@ class CodeMapEngine:
         matched_templates: set[str] = set()
         path_query = None
         if query.startswith("/"):
-            from code_map.frameworks.common import match_route_methods, normalize_api_path, route_match_key
+            from code_map.frameworks.common import RouteMatcher, match_route_methods, normalize_api_path, route_match_key
 
             path_query = normalize_api_path(needle)
             path_matches.add(path_query)
@@ -750,7 +750,7 @@ class CodeMapEngine:
             for route in facts.routes:
                 if not route.mount_unresolved:
                     routes_by_key[route_match_key(route.path, route.norm)].append(route)
-        route_keys = {key: {key} for key in routes_by_key}
+        route_key_matcher = RouteMatcher({key: {key} for key in routes_by_key}) if trace_routes else None
         traces: dict[tuple[str, str], dict[str, Any]] = {}
 
         def _route_trace(call: ApiCall) -> dict[str, Any]:
@@ -762,7 +762,8 @@ class CodeMapEngine:
                 return {"status": "unresolved_request"}
             signature = (call.method, call.norm)
             if signature not in traces:
-                keys = match_route_methods(call.norm, route_keys) or ()
+                assert route_key_matcher is not None
+                keys = route_key_matcher.match(call.norm) or ()
                 candidates = [
                     {**route.to_dict(), "match": "normalized" if call.norm == key else "template"}
                     for key in sorted(keys)

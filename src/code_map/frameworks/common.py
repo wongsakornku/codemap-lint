@@ -48,28 +48,57 @@ def route_match_key(path: str, norm: str) -> str:
     return norm.rpartition("/")[0] + ("/{**}" if optional else "/{*}")
 
 
+class RouteMatcher:
+    """Pre-indexed route matcher preserving single-segment parameter and catch-all semantics."""
+
+    def __init__(self, route_methods: dict[str, set[str]]) -> None:
+        self._exact = route_methods
+        self._param_by_len: dict[int, list[tuple[list[str], set[str]]]] = {}
+        self._static_by_len: dict[int, list[tuple[list[str], set[str]]]] = {}
+        self._catch_alls: list[tuple[list[str], int, set[str]]] = []
+        for rn, ms in route_methods.items():
+            rs = rn.split("/")
+            if rs[-1] in ("{*}", "{**}"):
+                minimum = len(rs) - (rs[-1] == "{**}")
+                rs.pop()
+                self._catch_alls.append((rs, minimum, ms))
+            elif "{}" in rn:
+                self._param_by_len.setdefault(len(rs), []).append((rs, ms))
+            else:
+                self._static_by_len.setdefault(len(rs), []).append((rs, ms))
+
+    def match(self, norm: str) -> set[str] | None:
+        """Look up normalized routes with single-segment parameters and trailing catch-alls."""
+        found = self._exact.get(norm)
+        exact_found = found is not None
+        norm_has_param = "{}" in norm
+        if not self._param_by_len and not self._catch_alls and (exact_found or not norm_has_param):
+            return found
+        segs = norm.split("/")
+        n_segs = len(segs)
+        for rs, ms in self._param_by_len.get(n_segs, ()):
+            # One pattern must cover the other. /users/exports/{} cannot establish /users/{}/password.
+            if all(a == b or b == "{}" for a, b in zip(segs, rs)) or (
+                norm_has_param and all(a == b or a == "{}" for a, b in zip(segs, rs))
+            ):
+                found = (found or set()) | ms
+        if norm_has_param and not exact_found:
+            for rs, ms in self._static_by_len.get(n_segs, ()):
+                if all(a == b or a == "{}" for a, b in zip(segs, rs)):
+                    found = (found or set()) | ms
+        for rs, minimum, ms in self._catch_alls:
+            if n_segs < minimum:
+                continue
+            if all(a == b or b == "{}" for a, b in zip(segs, rs, strict=False)) or (
+                norm_has_param and all(a == b or a == "{}" for a, b in zip(segs, rs, strict=False))
+            ):
+                found = (found or set()) | ms
+        return found
+
+
 def match_route_methods(norm: str, route_methods: dict[str, set[str]]) -> set[str] | None:
     """Look up normalized routes with single-segment parameters and trailing catch-alls."""
-    found = route_methods.get(norm)
-    exact_found = found is not None
-    segs = norm.split("/")
-    for rn, ms in route_methods.items():
-        if exact_found and "{}" in norm and "{}" not in rn and "{*}" not in rn and "{**}" not in rn:
-            continue
-        rs = rn.split("/")
-        if rs[-1] in ("{*}", "{**}"):
-            minimum = len(rs) - (rs[-1] == "{**}")
-            if len(segs) < minimum:
-                continue
-            rs.pop()
-        elif len(rs) != len(segs) or ("{}" not in norm and "{}" not in rn):
-            continue
-        # One pattern must cover the other. /users/exports/{} cannot establish /users/{}/password.
-        if all(a == b or b == "{}" for a, b in zip(segs, rs, strict=False)) or all(
-            a == b or a == "{}" for a, b in zip(segs, rs, strict=False)
-        ):
-            found = (found or set()) | ms
-    return found
+    return RouteMatcher(route_methods).match(norm)
 
 
 _TRY_STAR = getattr(ast, "TryStar", None)

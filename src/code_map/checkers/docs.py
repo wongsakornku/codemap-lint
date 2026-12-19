@@ -19,7 +19,7 @@ from code_map.discovery import (
     is_worktree_rel,
     rel_path,
 )
-from code_map.frameworks.common import match_route_methods, normalize_api_path, route_match_key
+from code_map.frameworks.common import RouteMatcher, normalize_api_path, route_match_key
 
 _DOC_TICK_PAT = re.compile(r"`([^`\n]+)`")
 _DOC_EXTRA_SOURCE_EXT = (".dart", ".robot")
@@ -203,6 +203,7 @@ def check_docs(
         if not r.mount_unresolved:
             key = route_match_key(r.path, r.norm)
             route_methods[key].update(m.strip().upper() for m in r.method.split(",") if m.strip())
+    route_matcher = RouteMatcher(route_methods)
     dom_defined = set(facts.dom_defs.keys())
     exact_ignores = {tok for tok in config.docs.ignore_tokens if not any(ch in tok for ch in "*?[")}
     glob_ignores = [tok for tok in config.docs.ignore_tokens if any(ch in tok for ch in "*?[")]
@@ -281,7 +282,7 @@ def check_docs(
                         else _doc_path_exists(val, root, rel_paths, basenames)
                         or _is_non_repo_slash_token(val, root, words, repo_dirs)
                         if kind == "path"
-                        else match_route_methods(normalize_api_path(val), route_methods) is not None
+                        else route_matcher.match(normalize_api_path(val)) is not None
                         if kind == "route"
                         else val in dom_defined
                     )

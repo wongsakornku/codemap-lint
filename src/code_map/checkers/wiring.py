@@ -7,7 +7,7 @@ from ipaddress import ip_address
 from typing import Any
 
 from code_map.core.models import LayerFacts, ProjectConfig
-from code_map.frameworks.common import match_route_methods, route_match_key
+from code_map.frameworks.common import RouteMatcher, route_match_key
 
 
 def _web_service(file_rel: str, config: ProjectConfig) -> str:
@@ -65,6 +65,9 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
     base_cross = config.baseline.get("cross_port_fetches", set())
     base_proxied = config.baseline.get("proxied_fetches", set())
 
+    route_matcher = RouteMatcher(route_methods)
+    service_matcher = RouteMatcher(route_services) if config.services else None
+
     checked = matched = 0
     for f in facts.api_calls:
         if f.unresolved_arguments:
@@ -81,7 +84,7 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
             unresolved_api_origins.append({**f.to_dict(), "reason": "host or base URL could not be determined statically"})
             continue
         checked += 1
-        allowed = match_route_methods(f.norm, route_methods)
+        allowed = route_matcher.match(f.norm)
         if allowed is None:
             signature = f"{f.method} {f.norm}" if f.method else f.norm
             if f.is_relative and (target := config.external_api.get(signature)):
@@ -99,8 +102,8 @@ def check_wiring(facts: LayerFacts, config: ProjectConfig) -> dict[str, Any]:
             sig = f"{f.method} {f.norm}"
             if sig not in base_method and f.norm not in base_method:
                 method_mismatches.append({**f.to_dict(), "allowed": sorted(allowed)})
-        if config.services and f.is_relative:
-            svcs = match_route_methods(f.norm, route_services)
+        if service_matcher is not None and f.is_relative:
+            svcs = service_matcher.match(f.norm)
             if svcs is not None and len(svcs) == 1:
                 target_svc = next(iter(svcs))
                 caller_svc = _web_service(f.file, config)

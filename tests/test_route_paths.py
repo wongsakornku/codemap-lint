@@ -1,6 +1,6 @@
 """Tests for the URL templates shared by framework adapters and client parsers."""
 from code_map.core.engine import CodeMapEngine
-from code_map.frameworks.common import match_route_methods, normalize_api_path
+from code_map.frameworks.common import RouteMatcher, match_route_methods, normalize_api_path
 from tests.helpers import FakeRepoTestCase
 
 
@@ -96,3 +96,28 @@ class RoutePathTests(FakeRepoTestCase):
             """)
         engine = CodeMapEngine(self.root)
         self.assertEqual([f["norm"] for f in engine.check()["unmapped_fetches"]], ["/api/catalog", "/api/portal"])
+
+    def test_route_matcher_matches_overlapping_param_and_catch_all_routes(self) -> None:
+        matcher = RouteMatcher({
+            "/api/items/42": {"POST"},
+            "/api/items/{}": {"GET"},
+            "/api/{**}": {"PUT"},
+            "/api/files/{*}": {"HEAD"},
+            "/users/exports/{}": {"GET"},
+        })
+        self.assertEqual(matcher.match("/api/items/42"), {"POST", "GET", "PUT"})
+        # Parameterized lookup with exact match does not absorb static sibling /api/items/42.
+        self.assertEqual(matcher.match("/api/items/{}"), {"GET", "PUT"})
+        self.assertIsNone(matcher.match("/users/{}/password"))
+        self.assertEqual(matcher.match("/api/files"), {"PUT"})
+        self.assertEqual(matcher.match("/api/files/one/two"), {"PUT", "HEAD"})
+        self.assertEqual(matcher.match("/api"), {"PUT"})
+
+        required_catch_all = RouteMatcher({"/api/files/{*}": {"HEAD"}})
+        self.assertIsNone(required_catch_all.match("/api/files"))
+        self.assertEqual(required_catch_all.match("/api/files/one"), {"HEAD"})
+
+        static_only = RouteMatcher({"/api/items/42": {"POST"}, "/api/items/99": {"DELETE"}})
+        self.assertEqual(static_only.match("/api/items/{}"), {"POST", "DELETE"})
+        self.assertEqual(static_only.match("/api/items/42"), {"POST"})
+        self.assertIsNone(static_only.match("/api/items/77"))
