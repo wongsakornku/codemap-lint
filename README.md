@@ -1,5 +1,6 @@
 # codemap-lint
 
+[![PyPI version](https://img.shields.io/pypi/v/codemap-lint)](https://pypi.org/project/codemap-lint/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)](#why-codemap-lint-how-it-compares)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -65,7 +66,7 @@ codemap-lint --check
 # Refresh the copy installed with pipx (local checkout, or PyPI via `pipx upgrade`)
 codemap-lint update
 
-# Try directly from GitHub before PyPI release
+# Or run the latest main branch from GitHub
 uvx --from git+https://github.com/wongsakornku/codemap-lint codemap-lint --check
 ```
 
