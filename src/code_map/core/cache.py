@@ -8,6 +8,7 @@ import inspect
 import json
 import os
 import sys
+import threading
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -36,7 +37,7 @@ def _pid_alive(pid: int) -> bool:
 
 
 def sweep_stale_tmp_files(directory: Path, *, min_age_seconds: float = 5.0) -> int:
-    """Remove ``*.tmp.<pid>`` files left by crashed writers in ``directory``."""
+    """Remove ``*.tmp.<pid>`` or ``*.tmp.<pid>.<tid>`` files left by crashed writers."""
     if not directory.is_dir():
         return 0
     now = time.time()
@@ -50,7 +51,8 @@ def sweep_stale_tmp_files(directory: Path, *, min_age_seconds: float = 5.0) -> i
         idx = name.rfind(".tmp.")
         if idx < 0:
             continue
-        pid_part = name[idx + len(".tmp.") :]
+        suffix = name[idx + len(".tmp.") :]
+        pid_part = suffix.split(".", 1)[0]
         if not pid_part.isdigit():
             continue
         try:
@@ -69,9 +71,9 @@ def sweep_stale_tmp_files(directory: Path, *, min_age_seconds: float = 5.0) -> i
 
 
 def atomic_write_text(path: Path, data: str, *, mode: int = 0o600) -> None:
-    """Write ``data`` atomically via a ``<name>.tmp.<pid>`` sibling + fsync + replace."""
+    """Write ``data`` atomically via a ``<name>.tmp.<pid>.<tid>`` sibling + fsync + replace."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

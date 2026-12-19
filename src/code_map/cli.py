@@ -250,7 +250,16 @@ def main(argv: list[str] | None = None) -> int:
     has_errors = any(bool(res.get(k)) for k in ERROR_KEYS) or plugin_errors
     has_info = any(bool(res.get(k)) for k in INFO_KEYS)
     hidden = set(INFO_KEYS) | {"coverage", "diagnostics", "hotspots"}
-    out_res = {k: v for k, v in res.items() if k not in hidden} if args.errors_only else res
+    if args.errors_only:
+        out_res = {k: v for k, v in res.items() if k not in hidden}
+        if "plugin_findings" in out_res:
+            err_findings = [item for item in out_res["plugin_findings"] if item.get("severity") == "error"]
+            if err_findings:
+                out_res["plugin_findings"] = err_findings
+            else:
+                out_res.pop("plugin_findings", None)
+    else:
+        out_res = res
     if args.as_json:
         print(format_json(out_res))
     else:

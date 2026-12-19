@@ -6,12 +6,10 @@ import io
 import json
 import os
 import time
-from pathlib import Path
 
 from code_map import cli
-from code_map.core.cache import FileCache, atomic_write_text, sweep_stale_tmp_files
+from code_map.core.cache import atomic_write_text, sweep_stale_tmp_files
 from code_map.core.engine import CodeMapEngine
-from code_map.core.models import ProjectConfig
 from tests.helpers import FakeRepoTestCase
 
 

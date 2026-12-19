@@ -204,3 +204,117 @@ class TraceAndExtensionsTests(FakeRepoTestCase):
         path_res = CodeMapEngine(self.root).trace("submitItem", to="saveItem", max_depth=5)
         self.assertTrue(path_res["found"])
         self.assertEqual([edge["kind"] for edge in path_res["path"]], ["fetches", "handles", "calls"])
+
+    def test_trace_multi_method_route_depth_limit_nested_fn_and_verb_isolation(self) -> None:
+        self.write(
+            "backend/routes.py",
+            """
+            from fastapi import FastAPI
+            app = FastAPI()
+
+            def leaf_step():
+                return 1
+
+            def nested_only():
+                return 2
+
+            def outer_handler(item_id: str):
+                def inner():
+                    return nested_only()
+                return leaf_step()
+
+            @app.get("/api/widgets/{item_id}")
+            def read_widget(item_id: str):
+                return outer_handler(item_id)
+
+            @app.post("/api/widgets/{item_id}")
+            def write_widget(item_id: str):
+                return outer_handler(item_id)
+            """,
+        )
+        self.write(
+            "src/app/api/alpha/route.ts",
+            """
+            const wrap = (fn: unknown) => fn;
+            export const GET = wrap(async () => ({ ok: true }));
+            """,
+        )
+        self.write(
+            "src/app/api/beta/route.ts",
+            """
+            export function helperBeta() {
+                return "beta";
+            }
+            export async function GET() {
+                return helperBeta();
+            }
+            """,
+        )
+
+        engine = CodeMapEngine(self.root)
+        # 1) Parameterized path lookup resolves both GET and POST routes.
+        multi_res = engine.trace("/api/widgets/123", max_depth=2)
+        roots = {c["node"] for c in multi_res["chains"]}
+        self.assertEqual(roots, {"route:GET /api/widgets/{}", "route:POST /api/widgets/{}"})
+
+        # 2) Nested function inside outer_handler does not leak its callees to outer_handler.
+        outer_trace = json.dumps(engine.trace("outer_handler", max_depth=2))
+        self.assertIn("leaf_step", outer_trace)
+        self.assertNotIn("nested_only", outer_trace)
+
+        # 3) max_depth is enforced on total hops (read_widget -> outer_handler -> leaf_step = 2 hops;
+        #    route:GET -> read_widget -> outer_handler -> leaf_step = 3 hops).
+        too_shallow = engine.trace("/api/widgets/123", to="leaf_step", max_depth=2)
+        self.assertFalse(too_shallow["found"])
+        exact_depth = engine.trace("/api/widgets/123", to="leaf_step", max_depth=3)
+        self.assertTrue(exact_depth["found"])
+        self.assertEqual(len(exact_depth["path"]), 3)
+
+        # 4) Next.js GET constant export in alpha must not link to GET() in beta.
+        alpha_trace = json.dumps(engine.trace("/api/alpha", max_depth=4))
+        self.assertNotIn("helperBeta", alpha_trace)
+
+    def test_plugin_error_suppresses_ok_banner_and_respects_errors_only(self) -> None:
+        class _MixedChecker:
+            rule_id = "sample_mixed_rule"
+
+            def check(self, facts, files, root, cache, config) -> list[Finding]:
+                return [
+                    Finding(
+                        rule_id="sample_err_rule",
+                        severity="error",
+                        message="contract broken",
+                        location=Location("app.py", 1),
+                    ),
+                    Finding(
+                        rule_id="sample_info_rule",
+                        severity="info",
+                        message="advisory note",
+                        location=Location("app.py", 1),
+                    ),
+                ]
+
+        eps_checkers = [_FakeEP("mixed_rule", "pkg:MixedChecker", _MixedChecker)]
+
+        def _fake_eps(*, group: str):
+            if group == "codemap_lint.checkers":
+                return importlib.metadata.EntryPoints(eps_checkers)
+            return importlib.metadata.EntryPoints(())
+
+        self.write("app.py", "x = 1\n")
+        with mock.patch("code_map.core.plugins.importlib.metadata.entry_points", side_effect=_fake_eps):
+            out_full, out_err_only = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_full):
+                rc_full = cli.main(["--root", str(self.root), "--check"])
+            with contextlib.redirect_stdout(out_err_only):
+                rc_err = cli.main(["--root", str(self.root), "--check", "--errors-only"])
+
+        self.assertEqual(rc_full, 1)
+        self.assertNotIn("OK (0 wiring issues)", out_full.getvalue())
+        self.assertIn("sample_err_rule", out_full.getvalue())
+        self.assertIn("sample_info_rule", out_full.getvalue())
+
+        self.assertEqual(rc_err, 1)
+        self.assertNotIn("OK (0 wiring issues)", out_err_only.getvalue())
+        self.assertIn("sample_err_rule", out_err_only.getvalue())
+        self.assertNotIn("sample_info_rule", out_err_only.getvalue())

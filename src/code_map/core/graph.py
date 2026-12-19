@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from code_map.core.cache import FileCache
+from code_map.core.constants import HTTP_VERBS
 from code_map.core.models import DiscoveredFiles, LayerFacts, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import RouteMatcher, normalize_api_path, route_match_key
@@ -86,7 +87,10 @@ class CallGraph:
                 n.id: n for n in self.nodes.values() if n.kind == "route" and " " in n.label
             }
             if routes:
-                matcher = RouteMatcher({n.label.split(" ", 1)[1]: {nid} for nid, n in routes.items()})
+                by_path: dict[str, set[str]] = defaultdict(set)
+                for nid, n in routes.items():
+                    by_path[n.label.split(" ", 1)[1]].add(nid)
+                matcher = RouteMatcher(dict(by_path))
                 matched = matcher.match(norm)
                 if matched:
                     return sorted(matched)
@@ -106,14 +110,28 @@ def _aliases_for(node: GraphNode) -> tuple[str, ...]:
 
 def _py_callees(fn_node: ast.AST) -> list[tuple[str, int]]:
     out: list[tuple[str, int]] = []
-    for sub in ast.walk(fn_node):
-        if sub is not fn_node and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        if isinstance(sub, ast.Call):
-            if isinstance(sub.func, ast.Name):
-                out.append((sub.func.id, sub.lineno))
-            elif isinstance(sub.func, ast.Attribute):
-                out.append((sub.func.attr, sub.lineno))
+
+    class _CallFinder(ast.NodeVisitor):
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            if node is fn_node:
+                self.generic_visit(node)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            if node is fn_node:
+                self.generic_visit(node)
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            if node is fn_node:
+                self.generic_visit(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if isinstance(node.func, ast.Name):
+                out.append((node.func.id, node.lineno))
+            elif isinstance(node.func, ast.Attribute):
+                out.append((node.func.attr, node.lineno))
+            self.generic_visit(node)
+
+    _CallFinder().visit(fn_node)
     return out
 
 
@@ -259,7 +277,7 @@ def build_call_graph(
                 same_file = [c for c in candidates if graph.nodes[c].file == r.file]
                 if len(same_file) == 1:
                     handler_id = same_file[0]
-                elif len(candidates) == 1:
+                elif len(candidates) == 1 and not r.handler_line and r.handler not in HTTP_VERBS:
                     handler_id = candidates[0]
             if handler_id is None and r.handler:
                 handler_id = f"sym:{r.file}:{r.handler}"
@@ -377,13 +395,18 @@ def shortest_path(
     fwd_layer = [start_id]
     bwd_layer = [end_id]
 
-    for _ in range(max_depth):
+    steps = 0
+    while steps < max_depth:
         fwd_layer, meet = _expand_bfs(graph, fwd_layer, fwd_parents, bwd_parents, forward=True)
+        steps += 1
         if meet is not None:
             return _stitch_path(graph, meet, fwd_parents, bwd_parents)
         if not fwd_layer:
             return None
+        if steps >= max_depth:
+            break
         bwd_layer, meet = _expand_bfs(graph, bwd_layer, bwd_parents, fwd_parents, forward=False)
+        steps += 1
         if meet is not None:
             return _stitch_path(graph, meet, fwd_parents, bwd_parents)
         if not bwd_layer:
