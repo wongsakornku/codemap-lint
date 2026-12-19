@@ -131,28 +131,48 @@ def rel_path(path: str | Path, root: Path) -> str:
     return os.path.relpath(s, rs).replace("\\", "/")
 
 
+def has_project_marker(path: Path) -> bool:
+    """Return True if path directly contains .codemap.toml, pyproject.toml, or .git."""
+    return (
+        (path / CONFIG_FILENAME).is_file()
+        or (path / PYPROJECT_FILENAME).is_file()
+        or (path / ".git").exists()
+    )
+
+
+def unsafe_auto_root_reason(root: Path) -> str | None:
+    """Return a refusal reason if root is a markerless home, users, or filesystem root."""
+    if has_project_marker(root):
+        return None
+    resolved = root.resolve()
+    if resolved == resolved.parent:
+        return "filesystem root"
+    try:
+        home = Path.home().resolve()
+    except RuntimeError:
+        home = None
+    if home is not None:
+        if resolved == home:
+            return "home directory"
+        if resolved == home.parent:
+            return "users root directory"
+    return None
+
+
 def find_project_root(start: Path) -> Path:
     """Walk upward from start looking for .codemap.toml, pyproject.toml, or .git."""
     cur = start.resolve()
     if cur.is_file():
         cur = cur.parent
     for candidate in (cur, *cur.parents):
-        if (
-            (candidate / CONFIG_FILENAME).is_file()
-            or (candidate / PYPROJECT_FILENAME).is_file()
-            or (candidate / ".git").exists()
-        ):
+        if has_project_marker(candidate):
             return candidate
     return cur
 
 
 def find_nested_git_repos(root: Path) -> list[str]:
     """Return child git repo names when root has no project markers but holds 2+ git repos."""
-    if (
-        (root / ".git").exists()
-        or (root / CONFIG_FILENAME).is_file()
-        or (root / PYPROJECT_FILENAME).is_file()
-    ):
+    if has_project_marker(root):
         return []
     repos: list[str] = []
     try:

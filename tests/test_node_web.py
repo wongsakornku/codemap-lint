@@ -783,3 +783,73 @@ class NodeWebIntegrationTests(FakeRepoTestCase):
                 ("/api/missing", "/api/missing"),
             ],
         )
+
+    def test_raw_node_http_server_routes_outline_check_and_trace(self) -> None:
+        self.write(
+            "src/server.ts",
+            """
+            import http from "node:http";
+
+            function readStatus() {
+              return { ok: true };
+            }
+
+            export const server = http.createServer((req, res) => {
+              const url = new URL(req.url || "/", "http://localhost");
+              if (url.pathname === "/api/status" && req.method === "GET") {
+                return readStatus();
+              }
+              if (url.pathname.startsWith("/api/items/")) {
+                return res.end("item");
+              }
+            });
+            """,
+        )
+        self.write(
+            "src/client.ts",
+            """
+            export function loadAll(id: string) {
+              if (location.pathname === "/api/frontend-only") return;
+              fetch("/api/status");
+              fetch(`/api/items/${id}`);
+            }
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual(check["unmapped_fetches"], [])
+        self.assertEqual(engine.find("/api/frontend-only", exact=True)["routes"], [])
+
+        outline_routes = [it["name"] for it in engine.outline("src/server.ts")["items"] if it["kind"] == "route"]
+        self.assertEqual(outline_routes, ["GET /api/status", "ANY /api/items/*"])
+
+        traced = engine.trace("/api/status", to="readStatus", max_depth=3)
+        self.assertTrue(traced["found"])
+        self.assertEqual(traced["path"][-1]["to"], "readStatus")
+
+    def test_express_routes_in_function_appear_in_outline_and_trace_handler(self) -> None:
+        self.write(
+            "server.ts",
+            """
+            import express from "express";
+
+            export function buildClient() {
+              return { ok: true };
+            }
+
+            export function startServer() {
+              const app = express();
+              app.post("/api/generate", async (req, res) => {
+                const client = buildClient();
+                res.json(client);
+              });
+              app.listen(3000);
+            }
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        outline_items = engine.outline("server.ts")["items"]
+        self.assertIn("POST /api/generate", [it["name"] for it in outline_items if it["kind"] == "route"])
+        traced = engine.trace("/api/generate", to="buildClient", max_depth=3)
+        self.assertTrue(traced["found"])
+        self.assertEqual(traced["path"][-1]["to"], "buildClient")

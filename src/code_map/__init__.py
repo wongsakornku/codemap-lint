@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 __all__ = ["CodeMapEngine", "ERROR_KEYS", "INFO_KEYS", "__version__"]
 

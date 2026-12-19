@@ -10,6 +10,10 @@ from code_map.core.models import LayerFacts, Location, OutlineItem, ProjectConfi
 from code_map.discovery import rel_path
 from code_map.parsers.javascript import (
     _JS_LINE_STR_PAT,
+    _JS_SKIP_PREFIXES,
+    DOM_DEF_PATS,
+    DOM_REF_PATS,
+    JS_CONTROL_KEYWORDS,
     AxiosClients,
     ImportedHttpWrappers,
     _is_class_or_obj_header,
@@ -39,6 +43,23 @@ _TS_CLASS_PAT = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?cl
 _TS_IFACE_PAT = re.compile(r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)\b")
 _TS_TYPE_PAT = re.compile(r"^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*=")
 _TS_CONST_PAT = re.compile(r"^\s*(?:export\s+)?const\s+([A-Z][A-Z0-9_]{1,})\b(?:\s*:\s*[^=]+)?\s*=")
+_TS_METHOD_PAT = re.compile(
+    r"^\s*(?:(?:public|private|protected|static|readonly|override|abstract|async)\s+)*"
+    r"(?:(?:get|set)\s+)?([A-Za-z_$][\w$]*)\s*(?:<[^>{};]*>)?\s*\([^;{}]*\)\s*(?::\s*[^{;=]+)?\s*\{"
+)
+
+
+def ts_method_def(line: str) -> str:
+    """Return a TypeScript class method name on ``line``, or ''."""
+    s = line.lstrip()
+    if not s or not (s[0].isalpha() or s[0] in "_$"):
+        return ""
+    if s.startswith(_JS_SKIP_PREFIXES) or "{" not in s:
+        return ""
+    m = _TS_METHOD_PAT.match(line)
+    if m and m.group(1) not in JS_CONTROL_KEYWORDS:
+        return m.group(1)
+    return ""
 
 
 def ts_def(line: str) -> str:
@@ -50,7 +71,7 @@ def ts_def(line: str) -> str:
         m = pat.match(line)
         if m:
             return m.group(1)
-    return ""
+    return ts_method_def(line)
 
 
 def _paren_expr_end(lines: list[str], start_idx: int, col_after_arrow: int) -> int:
@@ -209,7 +230,7 @@ def outline_ts_react(lines: list[str], route_path: str = "") -> list[OutlineItem
                                 items.append(OutlineItem(kind, name, idx + 1, end_line, extra=extra))
                                 matched_kind = kind
                             elif in_class:
-                                mname = js_def(code_line)
+                                mname = ts_method_def(code_line) or js_def(code_line)
                                 if mname:
                                     items.append(OutlineItem("method", mname, idx + 1, js_block_end(lines, idx)))
                                     matched_kind = "fn"
@@ -250,11 +271,13 @@ def extract_ts_facts(
         imported = axios_imports.get(rel) if axios_imports else None
         wrappers = http_imports.get(rel) if http_imports else None
         has_api = imported or wrappers or has_js_api_signal(src, config.api_prefixes)
+        has_dom_def = "id" in src
+        has_dom_ref = any(k in src for k in ("getElementById", "querySelector", "$(", "jQuery("))
         for key, locs in extract_js_env_reads(
             src, rel, include_hono_c_env=hono_files is not None and rel in hono_files,
         ).items():
             facts.env_reads.setdefault(key, []).extend(locs)
-        if not has_api and not collect_defs:
+        if not has_api and not collect_defs and not has_dom_def and not has_dom_ref:
             continue
         lines = cache.read_lines(fp)
         if has_api:
@@ -272,6 +295,16 @@ def extract_ts_facts(
                     route_literals=route_literals.get(rel) if route_literals else None,
                 )
             )
+        if has_dom_def or has_dom_ref:
+            for lineno, line in enumerate(lines, 1):
+                if "id" in line:
+                    for pat in DOM_DEF_PATS:
+                        for el_id in pat.findall(line):
+                            facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
+                if "getElementById" in line or "querySelector" in line or "$(" in line or "jQuery(" in line:
+                    for pat in DOM_REF_PATS:
+                        for el_id in pat.findall(line):
+                            facts.dom_refs.setdefault(el_id, []).append(Location(rel, lineno))
         if not collect_defs:
             continue
         for lineno, line in enumerate(lines, 1):

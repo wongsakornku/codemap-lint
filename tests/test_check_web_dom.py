@@ -114,3 +114,27 @@ class WebDomCheckTests(FakeRepoTestCase):
         self.assertEqual(result["js"]["definitions"][0]["line"], 3)
         self.assertEqual(result["js"]["calls"], [])
         self.assertEqual(engine.outline("Dashboard.vue")["items"][0]["name"], "loadCredits")
+
+    def test_jquery_selector_and_tsx_dom_ids(self) -> None:
+        self.write("index.html", '<button id="panelToggle">Toggle</button>\n')
+        self.write("app.js", '$("#panelToggle").on("click", () => {});\n')
+        self.write(
+            "App.tsx",
+            """
+            export function App() {
+              const el = document.getElementById("appRoot");
+              return <main id="appRoot">{el ? "ok" : ""}</main>;
+            }
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual(check["missing_dom_ids"], {})
+
+        toggle_hits = engine.find("panelToggle", exact=True)
+        self.assertEqual(len(toggle_hits["dom_ids"]["panelToggle"]), 2)
+        self.assertEqual(toggle_hits["unclassified"], [])
+
+        root_hits = engine.find("appRoot", exact=True)
+        self.assertEqual(len(root_hits["dom_ids"]["appRoot"]), 2)
+        self.assertEqual(root_hits["unclassified"], [])

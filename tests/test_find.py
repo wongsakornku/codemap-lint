@@ -436,3 +436,44 @@ class FindTests(FakeRepoTestCase):
         self.assertEqual(def_files, {"static/app.js"})
         self.assertEqual(res["text"], [])
         self.assertEqual(res["unclassified"], [])
+
+    def test_typescript_class_method_defs_callers_outline_and_trace(self) -> None:
+        self.write(
+            "src/lib/taskService.ts",
+            """
+            export function helperFilter(items: string[]): string[] {
+              return items;
+            }
+            export class TaskService {
+              public async listItemsWithMeta(includeArchived = false): Promise<string[]> {
+                return helperFilter(includeArchived ? ["a"] : []);
+              }
+            }
+            """,
+        )
+        self.write(
+            "src/app/api/items/route.ts",
+            """
+            const taskService = new TaskService();
+            export async function GET() {
+              return taskService.listItemsWithMeta(true);
+            }
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+
+        outline_names = {it["name"]: it["kind"] for it in engine.outline("src/lib/taskService.ts")["items"]}
+        self.assertEqual(outline_names["listItemsWithMeta"], "method")
+
+        defs = engine.find("listItemsWithMeta", exact=True, kinds=("definition",))
+        self.assertEqual([(d["name"], d["line"]) for d in defs["js"]["definitions"]], [("listItemsWithMeta", 5)])
+
+        callers = engine.find("listItemsWithMeta", exact=True, kinds=("caller",))
+        self.assertEqual(
+            [(c["file"], c["line"]) for c in callers["js"]["calls"]],
+            [("src/app/api/items/route.ts", 3)],
+        )
+
+        traced = engine.trace("/api/items", to="helperFilter", max_depth=4)
+        self.assertTrue(traced["found"])
+        self.assertEqual([edge["to"] for edge in traced["path"]], ["GET", "listItemsWithMeta", "helperFilter"])

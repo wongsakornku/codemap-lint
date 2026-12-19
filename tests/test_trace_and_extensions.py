@@ -318,3 +318,39 @@ class TraceAndExtensionsTests(FakeRepoTestCase):
         self.assertNotIn("OK (0 wiring issues)", out_err_only.getvalue())
         self.assertIn("sample_err_rule", out_err_only.getvalue())
         self.assertNotIn("sample_info_rule", out_err_only.getvalue())
+
+    def test_vite_middleware_route_traces_into_handler_callees(self) -> None:
+        self.write(
+            "src/store.js",
+            """
+            export function loadStore() {
+              return { ok: true };
+            }
+            """,
+        )
+        self.write(
+            "vite.config.js",
+            """
+            import { defineConfig } from "vite";
+            import { loadStore } from "./src/store.js";
+
+            export default defineConfig({
+              plugins: [
+                {
+                  name: "local-state",
+                  configureServer(server) {
+                    server.middlewares.use((req, res, next) => {
+                      if (req.url !== "/api/state") return next();
+                      if (req.method === "GET") {
+                        return res.end(JSON.stringify(loadStore()));
+                      }
+                    });
+                  },
+                },
+              ],
+            });
+            """,
+        )
+        traced = CodeMapEngine(self.root).trace("/api/state", to="loadStore", max_depth=3)
+        self.assertTrue(traced["found"])
+        self.assertEqual(traced["path"][-1]["to"], "loadStore")

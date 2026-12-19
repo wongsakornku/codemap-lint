@@ -166,6 +166,8 @@ def _doc_candidates(tok: str, root: Path, api_prefixes: tuple[str, ...]) -> list
     if "/" in t or _doc_file_path(t).endswith(_DOC_PATH_EXT) or t.startswith("."):
         if t in _DOC_PATH_EXT:
             return []  # bare extension mention like `.py` or `.tsx`
+        if t.endswith("/") and t.rstrip("/") in DEFAULT_IGNORED_DIRS:
+            return []
         if re.fullmatch(r"\.[\w-]+", t) and not (root / t).exists() and not t.endswith(_DOC_PATH_EXT):
             return []
         return [("path", t)]

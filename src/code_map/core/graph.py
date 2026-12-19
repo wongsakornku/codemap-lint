@@ -180,12 +180,31 @@ def _index_python(
     return loc_to_node
 
 
+def _resolve_js_callee(
+    callee: str,
+    rel: str,
+    file_defs: dict[str, dict[str, str]],
+    name_to_nodes: dict[str, list[str]],
+) -> str | None:
+    target = file_defs.get(rel, {}).get(callee)
+    if target is None:
+        cands = name_to_nodes.get(callee, ())
+        if len(cands) == 1:
+            target = cands[0]
+    return target
+
+
 def _index_js_ts(
     graph: CallGraph,
     js_ts_files: list[str],
     root: Path,
     cache: FileCache,
-) -> tuple[dict[tuple[str, str], str], dict[str, list[tuple[int, int, str]]]]:
+) -> tuple[
+    dict[tuple[str, str], str],
+    dict[str, list[tuple[int, int, str]]],
+    dict[str, dict[str, str]],
+    dict[str, list[str]],
+]:
     from code_map.parsers.javascript import outline_js
     from code_map.parsers.typescript import outline_ts_react
 
@@ -217,14 +236,10 @@ def _index_js_ts(
                         pending.append((nid, rel, callee, lineno))
 
     for src_id, rel, callee, lineno in pending:
-        target = file_defs.get(rel, {}).get(callee)
-        if target is None:
-            cands = name_to_nodes.get(callee, ())
-            if len(cands) == 1:
-                target = cands[0]
+        target = _resolve_js_callee(callee, rel, file_defs, name_to_nodes)
         if target is not None and target != src_id:
             graph.add_edge(GraphEdge(source=src_id, target=target, kind="calls", file=rel, line=lineno))
-    return by_file_name, file_spans
+    return by_file_name, file_spans, file_defs, name_to_nodes
 
 
 def _enclosing_js_node(file_spans: dict[str, list[tuple[int, int, str]]], rel: str, line: int) -> str | None:
@@ -247,7 +262,7 @@ def build_call_graph(
     graph = CallGraph()
     py_locs = _index_python(graph, discovered.py_files, root, cache)
     js_files = list(dict.fromkeys(discovered.js_non_vendor_files + discovered.ts_files))
-    js_names, js_spans = _index_js_ts(graph, js_files, root, cache)
+    js_names, js_spans, js_file_defs, js_name_nodes = _index_js_ts(graph, js_files, root, cache)
 
     routes_by_key: dict[str, list[RouteDef]] = defaultdict(list)
     for r in facts.routes:
@@ -260,7 +275,7 @@ def build_call_graph(
             route_id = f"route:{method} {r.norm}"
             graph.add_node(GraphNode(id=route_id, kind="route", label=f"{method} {r.norm}", file=r.file, line=r.line))
             handler_id = None
-            if r.handler_line:
+            if r.handler_line and not r.handler_end_line:
                 handler_id = py_locs.get((r.file, r.handler_line))
             if handler_id is None and r.handler:
                 candidates = graph.resolve(r.handler)
@@ -280,6 +295,31 @@ def build_call_graph(
                         line=r.handler_line or r.line,
                     )
                 )
+            elif handler_id is None and r.handler_line > 0 and r.handler_end_line >= r.handler_line:
+                handler_id = f"js:{r.file}:<handler:{method} {r.norm}:{r.line}>"
+                graph.add_node(
+                    GraphNode(
+                        id=handler_id,
+                        kind="js_fn",
+                        label=f"{method} {r.norm} handler",
+                        file=r.file,
+                        line=r.handler_line,
+                    )
+                )
+                src_path = root / r.file
+                if src_path.is_file():
+                    file_lines = cache.read_lines(str(src_path))
+                    end_lineno = min(r.handler_end_line, len(file_lines))
+                    for lineno in range(r.handler_line, end_lineno + 1):
+                        for m in _CALL_NAME_RE.finditer(file_lines[lineno - 1]):
+                            callee = m.group(1)
+                            if callee in _JS_KEYWORDS:
+                                continue
+                            target = _resolve_js_callee(callee, r.file, js_file_defs, js_name_nodes)
+                            if target is not None and target != handler_id:
+                                graph.add_edge(
+                                    GraphEdge(source=handler_id, target=target, kind="calls", file=r.file, line=lineno)
+                                )
             if handler_id is not None:
                 graph.add_edge(GraphEdge(source=route_id, target=handler_id, kind="handles", file=r.file, line=r.line))
 

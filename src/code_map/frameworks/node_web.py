@@ -11,13 +11,17 @@ from typing import Iterator, NamedTuple
 
 from code_map.core.cache import FileCache
 from code_map.core.constants import HTTP_VERBS
-from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
+from code_map.core.models import DiscoveredFiles, LayerFacts, OutlineItem, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import join_url_prefix, normalize_api_path, route_service_for
 from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier, resolve_module
 
 _PACKAGES = ("express", "fastify", "hono")
 _QUOTED_PACKAGES = tuple(f"{q}{p}{q}" for p in _PACKAGES for q in ("'", '"', "`"))
+_RAW_HTTP_MODULES = frozenset({"http", "node:http", "https", "node:https"})
+_STATIC_ASSET_EXTS = (
+    ".html", ".htm", ".css", ".js", ".mjs", ".ico", ".png", ".jpg", ".svg", ".woff", ".woff2", ".map",
+)
 _METHODS = frozenset(v.lower() for v in HTTP_VERBS) | {"all"}
 
 
@@ -52,6 +56,145 @@ class Route(NamedTuple):
     method: str
     path: str
     line: int
+    handler: str = ""
+    handler_line: int = 0
+    handler_end_line: int = 0
+    end_line: int = 0
+
+
+def _maybe_raw_http_server(src: str) -> bool:
+    return "createServer" in src and "http" in src
+
+
+def _has_raw_http_server(js: JSSource) -> bool:
+    if not any(tok.text == "createServer" for tok in js.tokens):
+        return False
+    if any(binding.module in _RAW_HTTP_MODULES for binding in js.bindings()):
+        return True
+    for i, token in enumerate(js.tokens):
+        if token.text == "require" and js.text(i + 1) == "(":
+            args = js.parts(i + 1)
+            if args and (package := js.literal(args[0])) and package.literal() in _RAW_HTTP_MODULES:
+                return True
+    return False
+
+
+def _route_handler_info(js: JSSource, args: list[tuple[int, int]]) -> tuple[str, int, int]:
+    """Return (handler_name, body_start_line, body_end_line) for the final route callback."""
+    if len(args) < 2:
+        return "", 0, 0
+    start, end = args[-1]
+    if end == start + 1 and is_identifier(name := js.text(start)):
+        return name, 0, 0
+    idx = start
+    if js.text(idx) == "async":
+        idx += 1
+    if js.text(idx) == "function":
+        idx += 1
+        if is_identifier(js.text(idx)):
+            idx += 1
+    if js.text(idx) == "(" and idx in js.closes:
+        idx = js.closes[idx] + 1
+    elif is_identifier(js.text(idx)):
+        idx += 1
+    else:
+        return "", 0, 0
+    if js.text(idx) == ":":
+        while idx < end and js.text(idx) not in ("=>", "{", ";"):
+            idx = js.closes.get(idx, idx) + 1
+    if js.text(idx) == "=>":
+        idx += 1
+    if idx < end and js.text(idx) == "{" and idx in js.closes:
+        return "", js.tokens[idx].line, js.tokens[js.closes[idx]].line
+    if idx < end:
+        return "", js.tokens[idx].line, js.tokens[end - 1].line
+    return "", 0, 0
+
+
+def _extract_raw_http_routes(js: JSSource, literals: LiteralPositions) -> list[Route]:
+    """Extract pathname === '/...' and pathname.startsWith('/...') routes in raw Node HTTP servers."""
+    if_blocks: list[tuple[int, int, int, int]] = []
+    for k, tok in enumerate(js.tokens):
+        if tok.text == "if" and js.text(k + 1) == "(" and (k + 1) in js.closes:
+            cond_open = k + 1
+            cond_close = js.closes[cond_open]
+            body_open = cond_close + 1
+            if js.text(body_open) == "{" and body_open in js.closes:
+                if_blocks.append((cond_open, cond_close, body_open, js.closes[body_open]))
+            else:
+                if_blocks.append((cond_open, cond_close, -1, -1))
+
+    def _enclosing_if(pos: int) -> tuple[int, int, int, int] | None:
+        found = None
+        for blk in if_blocks:
+            if blk[0] < pos < blk[1]:
+                found = blk
+        return found
+
+    def _if_methods(cond_open: int, cond_close: int) -> list[str]:
+        verbs: list[str] = []
+        for m in range(cond_open + 1, cond_close):
+            if js.text(m) == "method" and js.text(m - 1) != ".":
+                eq = m + 1
+            elif is_identifier(js.text(m)) and js.words(m + 1, m + 3) == (".", "method"):
+                eq = m + 3
+            else:
+                continue
+            if js.words(eq, eq + 3) == ("=", "=", "="):
+                lit_idx = eq + 3
+            elif js.words(eq, eq + 2) == ("=", "="):
+                lit_idx = eq + 2
+            else:
+                continue
+            if (lit := js.literal((lit_idx, lit_idx + 1))) and (verb := (lit.literal() or "").upper()) in HTTP_VERBS:
+                verbs.append(verb)
+        return list(dict.fromkeys(verbs))
+
+    routes: list[Route] = []
+    for i, tok in enumerate(js.tokens):
+        if tok.text == "pathname" and js.text(i - 1) != ".":
+            lhs_end = i
+        elif is_identifier(tok.text) and js.words(i + 1, i + 3) in ((".", "pathname"), (".", "url")):
+            lhs_end = i + 2
+        else:
+            continue
+
+        matched_path = ""
+        path_tok: Token | None = None
+        eq = lhs_end + 1
+        lit_idx = -1
+        if js.words(eq, eq + 3) == ("=", "=", "="):
+            lit_idx = eq + 3
+        elif js.words(eq, eq + 2) == ("=", "="):
+            lit_idx = eq + 2
+        if lit_idx >= 0 and (cand := js.literal((lit_idx, lit_idx + 1))):
+            raw = cand.literal() or ""
+            if raw.startswith("/") and raw != "/" and not raw.endswith(_STATIC_ASSET_EXTS):
+                matched_path, path_tok = raw, cand
+        elif js.words(lhs_end + 1, lhs_end + 4) == (".", "startsWith", "(") and (lhs_end + 3) in js.closes:
+            args = js.parts(lhs_end + 3)
+            if args and (cand := js.literal(args[0])):
+                raw = cand.literal() or ""
+                if raw.startswith("/") and raw != "/" and not raw.endswith(_STATIC_ASSET_EXTS):
+                    matched_path, path_tok = raw.rstrip("/") + "/*", cand
+
+        if not matched_path or path_tok is None:
+            continue
+        literals.setdefault(path_tok.line, set()).add(path_tok.column)
+        enc = _enclosing_if(i)
+        if enc:
+            cond_open, cond_close, body_open, body_close = enc
+            verbs = _if_methods(cond_open, cond_close) or ["ANY"]
+            h_start = js.tokens[body_open].line if body_open >= 0 else 0
+            h_end = js.tokens[body_close].line if body_close >= 0 else 0
+            end_line = h_end or path_tok.line
+        else:
+            verbs = ["ANY"]
+            h_start = h_end = 0
+            end_line = path_tok.line
+        for verb in verbs:
+            routes.append(Route(verb, matched_path, path_tok.line, "", h_start, h_end, end_line))
+    return routes
 
 
 def _manifest_detected(src: str) -> bool:
@@ -337,18 +480,33 @@ class NodeModule:
                 continue
             path = js.literal(args[0])
             methods: list[str] = []
+            handler_name = ""
+            handler_line = 0
+            handler_end_line = 0
+            call_end_line = js.tokens[js.closes[opening]].line
+            chain_routes: list[tuple[str, int, int, str, int, int]] = []
             if verb in _METHODS:
                 methods = [verb]
+                handler_name, handler_line, handler_end_line = _route_handler_info(js, args)
             elif package == "express" and verb == "route":
                 tail = js.closes[opening] + 1
                 while js.text(tail) == "." and js.text(tail + 2) == "(" and tail + 2 in js.closes:
-                    if js.text(tail + 1) in _METHODS:
-                        methods.append(js.text(tail + 1))
+                    chain_verb = js.text(tail + 1)
+                    if chain_verb in _METHODS:
+                        chain_open = tail + 2
+                        chain_args = js.parts(chain_open)
+                        c_name, c_start, c_end = _route_handler_info(js, chain_args)
+                        c_line = js.tokens[tail + 1].line
+                        c_end_line = js.tokens[js.closes[chain_open]].line
+                        chain_routes.append((chain_verb, c_line, c_end_line, c_name, c_start, c_end))
+                        methods.append(chain_verb)
                     tail = js.closes[tail + 2] + 1
             elif package == "fastify" and verb == "route":
                 fields = js.properties(args[0][0])
                 path = js.literal(fields.get("url", fields.get("path", (0, 0))))
                 methods = self._methods(fields.get("method", (0, 0)))
+                if "handler" in fields:
+                    handler_name, handler_line, handler_end_line = _route_handler_info(js, [args[0], fields["handler"]])
             elif package == "hono" and verb == "on" and len(args) >= 2:
                 path = js.literal(args[1])
                 methods = self._methods(args[0])
@@ -380,15 +538,60 @@ class NodeModule:
                 if handlers.intersection(js.words(args[0][1], js.closes[opening])):
                     continue
             if methods and raw_path and raw_path.startswith(("/", "*")):
-                line = js.tokens[opening - 1 if js.text(i) == "." else i].line
-                routes[owner].extend(
-                    Route("ANY" if method in ("all", "ALL", "*") else method.upper(), raw_path, line)
-                    for method in methods if method
-                )
+                if chain_routes:
+                    routes[owner].extend(
+                        Route(
+                            "ANY" if method in ("all", "ALL", "*") else method.upper(),
+                            raw_path,
+                            c_line,
+                            c_name,
+                            c_start,
+                            c_end,
+                            c_end_line,
+                        )
+                        for method, c_line, c_end_line, c_name, c_start, c_end in chain_routes
+                        if method
+                    )
+                else:
+                    line = js.tokens[opening - 1 if js.text(i) == "." else i].line
+                    routes[owner].extend(
+                        Route(
+                            "ANY" if method in ("all", "ALL", "*") else method.upper(),
+                            raw_path,
+                            line,
+                            handler_name,
+                            handler_line,
+                            handler_end_line,
+                            call_end_line,
+                        )
+                        for method in methods if method
+                    )
 
     def _methods(self, span: tuple[int, int]) -> list[str]:
         spans = self.js.parts(span[0]) if span[0] < span[1] and self.js.text(span[0]) == "[" else [span]
         return [token.literal() or "" for part in spans if (token := self.js.literal(part))]
+
+
+def outline_node_routes(rel: str, src: str, js: JSSource) -> list[OutlineItem]:
+    """Extract Express/Fastify/Hono and raw Node HTTP route entries for --outline."""
+    items: list[OutlineItem] = []
+    if _maybe_imports_framework(src) and _has_framework_import(js):
+        module = NodeModule(rel, js, {rel: rel})
+        routes: dict[Owner, list[Route]] = defaultdict(list)
+        mounts: list[Mount] = []
+        literals: LiteralPositions = {}
+        module.collect_routes(routes, mounts, literals, set())
+        for (_, name), owner_routes in routes.items():
+            base = module.base_paths.get(name)
+            prefix = base.literal() or "" if base else ""
+            for route in owner_routes:
+                local_path = route.path if route.path.startswith("/") else "/" + route.path
+                path = join_url_prefix(prefix, local_path) if prefix else local_path
+                items.append(OutlineItem("route", f"{route.method} {path}", route.line, route.end_line or route.line))
+    if _maybe_raw_http_server(src) and _has_raw_http_server(js):
+        for route in _extract_raw_http_routes(js, {}):
+            items.append(OutlineItem("route", f"{route.method} {route.path}", route.line, route.end_line or route.line))
+    return items
 
 
 class NodeWebAdapter:
@@ -399,7 +602,10 @@ class NodeWebAdapter:
             if Path(fp).name == "package.json" and _manifest_detected(cache.read_text(fp)):
                 return True
         for fp in files.js_non_vendor_files + files.ts_files:
-            if _maybe_imports_framework(cache.read_text(fp)) and _has_framework_import(cache.read_js(fp)):
+            src = cache.read_text(fp)
+            if _maybe_imports_framework(src) and _has_framework_import(cache.read_js(fp)):
+                return True
+            if _maybe_raw_http_server(src) and _has_raw_http_server(cache.read_js(fp)):
                 return True
         return False
 
@@ -424,6 +630,24 @@ class NodeWebAdapter:
                 manifest = rel_path(fp, root)
                 package_dirs.add(posixpath.dirname(manifest))
                 entries.update(_fastify_entries(manifest, cache.read_text(fp), file_paths))
+        positions = route_literals if route_literals is not None else {}
+        for rel, fp in file_paths.items():
+            src = cache.read_text(fp)
+            if _maybe_raw_http_server(src) and _has_raw_http_server(js := cache.read_js(fp)):
+                service = route_service_for(rel, config)
+                lits = positions.setdefault(rel, {}) if route_literals is not None else {}
+                for route in _extract_raw_http_routes(js, lits):
+                    facts.routes.append(RouteDef(
+                        route.method,
+                        route.path,
+                        normalize_api_path(route.path),
+                        rel,
+                        route.line,
+                        service,
+                        handler=route.handler,
+                        handler_line=route.handler_line,
+                        handler_end_line=route.handler_end_line,
+                    ))
         # Relative imports may lead to plugin modules which have no framework import of their own.
         if not entries and not any(
             _has_framework_import(cache.read_js(fp))
@@ -457,7 +681,6 @@ class NodeWebAdapter:
         pending = list(modules)
         scanned: dict[str, frozenset[str]] = {}
         collected_mounts: dict[str, list[Mount]] = {}
-        positions = route_literals if route_literals is not None else {}
         while pending:
             rel = pending.pop()
             active = frozenset(active_plugins[rel])
@@ -511,7 +734,16 @@ class NodeWebAdapter:
                     local_path = route.path if route.path.startswith("/") else "/" + route.path
                     path = (prefix.rstrip("/") + local_path) if prefix else local_path
                     facts.routes.append(RouteDef(
-                        route.method, path, normalize_api_path(path), rel, route.line, service, mount_unresolved,
+                        route.method,
+                        path,
+                        normalize_api_path(path),
+                        rel,
+                        route.line,
+                        service,
+                        mount_unresolved,
+                        handler=route.handler,
+                        handler_line=route.handler_line,
+                        handler_end_line=route.handler_end_line,
                     ))
                 stack.extend(
                     (child, join_url_prefix(prefix, part), ancestors | {owner})

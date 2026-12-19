@@ -168,3 +168,13 @@ class CheckDocsTests(FakeRepoTestCase):
         res = CodeMapEngine(self.root).check_docs()
         got = {(m["kind"], m["missing"]) for m in res["missing"]}
         self.assertEqual(got, {("path", "excluded_state.json"), ("path", "missing_state.json")})
+
+    def test_ignores_default_ignored_build_dir_tokens_but_flags_missing_paths(self) -> None:
+        self.write("src/app.py", "def ok_fn():\n    return 1\n")
+        self.write(
+            "AGENTS.md",
+            "Output goes to `dist/` and `build/`, never `src/missing.py`.\n",
+        )
+
+        res = CodeMapEngine(self.root).check_docs()
+        self.assertEqual([(m["kind"], m["missing"]) for m in res["missing"]], [("path", "src/missing.py")])

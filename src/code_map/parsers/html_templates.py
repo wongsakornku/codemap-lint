@@ -290,7 +290,7 @@ def extract_html_facts(
                     for fn in HTML_EVENT_PAT.findall(line):
                         if fn not in _EVENT_KEYWORDS:
                             facts.event_refs.setdefault(fn, []).append(Location(rel, lineno))
-                if "getElementById" in line or "querySelector" in line:
+                if "getElementById" in line or "querySelector" in line or "$(" in line or "jQuery(" in line:
                     for pat in DOM_REF_PATS:
                         for el_id in pat.findall(line):
                             facts.dom_refs.setdefault(el_id, []).append(Location(rel, lineno))

@@ -91,7 +91,7 @@ def _path_guard(js: JSSource, req: str, next_name: str, start: int, end: int) ->
 
 def _stack_routes(
     module: NodeModule, stack: tuple[str, ...], start: int, end: int,
-) -> Iterator[tuple[Token, str, bool]]:
+) -> Iterator[tuple[Token, str, bool, int, int]]:
     js = module.js
     use = (*stack, ".", "use", "(")
     for i in range(start + 1, end):
@@ -103,7 +103,7 @@ def _stack_routes(
             path = mount.literal() or ""
             if path.startswith("/") and len(path.strip("/")) > 0:
                 # shortcut: a Connect mount gives a prefix and no HTTP method; inspect its handler for more detail when needed.
-                yield mount, "ANY", True
+                yield mount, "ANY", True, 0, 0
             continue
         first = opening + 1
         if js.text(first) != "(":
@@ -125,8 +125,10 @@ def _stack_routes(
             if responder and responder[1:] != (start, end):
                 param, first, last = responder
                 methods.update(_method_guards(js, param, first + 1, last))
+        body_start_line = js.tokens[body].line
+        body_end_line = js.tokens[body_end].line
         for method in sorted(methods):
-            yield path, method, False
+            yield path, method, False, body_start_line, body_end_line
 
 
 def _normalize_proxy_prefix(raw_key: str) -> str:
@@ -212,7 +214,7 @@ class ViteAdapter:
         sources = {rel_path(fp, root): fp for fp in files.js_non_vendor_files + files.ts_files}
         modules: dict[str, NodeModule] = {}
         targets = set()
-        routes: list[tuple[str, Token, str, bool]] = []
+        routes: list[tuple[str, Token, str, bool, int, int]] = []
         for rel, fp in sources.items():
             if Path(fp).name not in _CONFIG_NAMES:
                 continue
@@ -250,13 +252,15 @@ class ViteAdapter:
             if helper := module.functions.get(module.exports.get(exported, "")):
                 receiver, first, last = helper
                 routes.extend((rel, *r) for r in _stack_routes(module, (receiver,), first, last))
-        for rel, token, method, is_mount in routes:
+        for rel, token, method, is_mount, handler_start, handler_end in routes:
             path = token.literal() or ""
             if is_mount:
                 path = path.rstrip("/") + "/*"
             facts.routes.append(RouteDef(
                 method, path, normalize_api_path(path), rel, token.line,
                 service=route_service_for(rel, config),
+                handler_line=handler_start,
+                handler_end_line=handler_end,
             ))
             if route_literals is not None:
                 route_literals.setdefault(rel, {}).setdefault(token.line, set()).add(token.column)

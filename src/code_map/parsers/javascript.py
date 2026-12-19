@@ -83,6 +83,7 @@ DOM_DEF_PATS = (
 DOM_REF_PATS = (
     re.compile(r"""getElementById\(\s*["']([a-zA-Z][a-zA-Z0-9_-]*)["']\s*\)"""),
     re.compile(r"""querySelector(?:All)?\(\s*["']#([a-zA-Z][a-zA-Z0-9_-]*)(?:["']\s*\)|[\s>+~.:,\[])"""),
+    re.compile(r"""(?<![\w$])(?:\$|jQuery)\(\s*["']#([a-zA-Z][a-zA-Z0-9_-]*)(?:["']\s*\)|[\s>+~.:,\[])"""),
 )
 
 _PATH_COMPARISON_PAT = re.compile(r"(?:===?|!==?)\s*$")
@@ -1182,7 +1183,9 @@ def extract_js_facts(
                 for pat in DOM_DEF_PATS:
                     for el_id in pat.findall(line):
                         facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
-            if need_find_or_check and ("getElementById" in line or "querySelector" in line):
+            if need_find_or_check and (
+                "getElementById" in line or "querySelector" in line or "$(" in line or "jQuery(" in line
+            ):
                 for pat in DOM_REF_PATS:
                     for el_id in pat.findall(line):
                         facts.dom_refs.setdefault(el_id, []).append(Location(rel, lineno))

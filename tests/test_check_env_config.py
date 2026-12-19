@@ -127,3 +127,31 @@ class EnvConfigCheckTests(FakeRepoTestCase):
             set(res["duplicate_helpers"].keys()),
             {"save_json", "fmtUsd"},
         )
+
+    def test_python_one_hop_env_wrapper_detected_in_find_and_check(self) -> None:
+        self.write(
+            "common/env.py",
+            """
+            import os
+
+            def get_env(name: str, default: str = "") -> str:
+                return os.getenv(name, default)
+            """,
+        )
+        self.write(
+            "app/service.py",
+            """
+            from common.env import get_env
+
+            MODE = get_env("SERVICE_MODE", "dev")
+            """,
+        )
+        self.write(".env.example", "SERVICE_MODE=dev\n")
+
+        engine = CodeMapEngine(self.root)
+        check = engine.check()
+        self.assertEqual(check["unused_env_example"], [])
+        self.assertEqual(check["undeclared_env_reads"], [])
+
+        found = engine.find("SERVICE_MODE", exact=True)
+        self.assertEqual(found["env"]["SERVICE_MODE"]["reads"], [{"file": "app/service.py", "line": 3}])

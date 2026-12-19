@@ -4,10 +4,17 @@ from __future__ import annotations
 import json
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 from code_map.config import load_config
 from code_map.core.engine import CodeMapEngine
-from code_map.discovery import discover_files, find_nested_git_repos, find_project_root, rel_path
+from code_map.discovery import (
+    discover_files,
+    find_nested_git_repos,
+    find_project_root,
+    rel_path,
+    unsafe_auto_root_reason,
+)
 from code_map.formatters.json_fmt import format_json
 from code_map.formatters.text import format_check
 from tests.helpers import FakeRepoTestCase
@@ -297,3 +304,21 @@ class DiscoveryTests(FakeRepoTestCase):
             ".view.py.swp",
         ):
             self.assertNotIn(skipped, all_rels)
+
+    def test_unsafe_auto_root_reason(self) -> None:
+        users_root = self.root / "users"
+        fake_home = users_root / "alice"
+        normal_dir = fake_home / "work"
+        normal_dir.mkdir(parents=True)
+
+        with patch.object(Path, "home", return_value=fake_home):
+            self.assertEqual(unsafe_auto_root_reason(Path(self.root.anchor)), "filesystem root")
+            self.assertEqual(unsafe_auto_root_reason(fake_home), "home directory")
+            self.assertEqual(unsafe_auto_root_reason(users_root), "users root directory")
+            self.assertIsNone(unsafe_auto_root_reason(normal_dir))
+
+            (fake_home / ".codemap.toml").write_text("", encoding="utf-8")
+            self.assertIsNone(unsafe_auto_root_reason(fake_home))
+            (fake_home / ".codemap.toml").unlink()
+            (fake_home / ".git").mkdir()
+            self.assertIsNone(unsafe_auto_root_reason(fake_home))

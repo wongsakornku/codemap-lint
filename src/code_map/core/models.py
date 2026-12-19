@@ -99,6 +99,7 @@ class RouteDef:
     accept: str = ""
     order: int = 0
     handler_line: int = 0
+    handler_end_line: int = 0
     confidence: str = "high"
 
     def to_dict(self) -> dict[str, Any]:

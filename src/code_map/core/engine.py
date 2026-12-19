@@ -373,7 +373,16 @@ class CodeMapEngine:
             if py_files or self.config.settings.sources:
                 from code_map.parsers.python_ast import extract_python_facts
 
-                _merge_guarded("python", extract_python_facts, py_files, self.root, self.cache, self.config, mode=mode)
+                _merge_guarded(
+                    "python",
+                    extract_python_facts,
+                    py_files,
+                    self.root,
+                    self.cache,
+                    self.config,
+                    mode=mode,
+                    all_py_files=discovered.py_files if mode == "find" else None,
+                )
             if js_files or (mode == "check" and html_targets):
                 from code_map.parsers.javascript import extract_js_facts
 
@@ -491,10 +500,20 @@ class CodeMapEngine:
             items = outline_html(lines, templ=rel.endswith(".templ"))
         elif rel.endswith(TS_EXTS):
             from code_map.frameworks.nextjs import nextjs_route_path
+            from code_map.frameworks.node_web import (
+                _maybe_imports_framework,
+                _maybe_raw_http_server,
+                outline_node_routes,
+            )
             from code_map.parsers.typescript import outline_ts_react
 
             rpath = nextjs_route_path(rel, self.config.api_prefixes) or ""
             items = outline_ts_react(lines, route_path=rpath)
+            if not rpath:
+                src = self.cache.read_text(str(abs_path))
+                if _maybe_imports_framework(src) or _maybe_raw_http_server(src):
+                    items.extend(outline_node_routes(rel, src, self.cache.read_js(str(abs_path))))
+                    items.sort(key=lambda item: item.start_line)
         elif rel.endswith(JVM_EXTS):
             from code_map.parsers.java_spring import (
                 index_kotlin_string_constants,
@@ -516,6 +535,11 @@ class CodeMapEngine:
             items = outline_go(lines)
         else:
             from code_map.frameworks.nextjs import nextjs_route_path
+            from code_map.frameworks.node_web import (
+                _maybe_imports_framework,
+                _maybe_raw_http_server,
+                outline_node_routes,
+            )
 
             rpath = nextjs_route_path(rel, self.config.api_prefixes) or ""
             if rpath:
@@ -526,6 +550,10 @@ class CodeMapEngine:
                 from code_map.parsers.javascript import outline_js
 
                 items = outline_js(lines)
+                src = self.cache.read_text(str(abs_path))
+                if _maybe_imports_framework(src) or _maybe_raw_http_server(src):
+                    items.extend(outline_node_routes(rel, src, self.cache.read_js(str(abs_path))))
+                    items.sort(key=lambda item: item.start_line)
             parser_fallback = not rpath and not rel.endswith(JS_EXTS)
         return {
             "file": rel,

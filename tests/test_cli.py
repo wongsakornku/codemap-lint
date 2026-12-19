@@ -616,3 +616,34 @@ class CLITests(FakeRepoTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         loaded = json.loads(proc.stdout)
         self.assertEqual(loaded, {"cli_self_update": False, "cli_java": False, "outline_java": False})
+
+    def test_cli_refuses_markerless_home_auto_root_until_root_or_marker_given(self) -> None:
+        self.write("app.py", "def ping():\n    return 1\n")
+        env = {**os.environ, "PYTHONPATH": _SRC_DIR, "HOME": str(self.root)}
+
+        def run_home(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-m", "code_map", *args],
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+        refused = run_home()
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("refusing to scan home directory", refused.stderr)
+
+        refused_json = run_home("--json")
+        self.assertEqual(refused_json.returncode, 2)
+        self.assertIn("refusing to scan home directory", json.loads(refused_json.stdout)["error"])
+
+        explain = run_home("--explain-config")
+        self.assertEqual(explain.returncode, 0, explain.stderr)
+
+        explicit_root = run_home("--root", str(self.root))
+        self.assertEqual(explicit_root.returncode, 0, explicit_root.stderr)
+
+        self.write(".codemap.toml", "")
+        marked = run_home()
+        self.assertEqual(marked.returncode, 0, marked.stderr)

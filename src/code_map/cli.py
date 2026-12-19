@@ -9,7 +9,7 @@ from typing import Any, NoReturn
 
 from code_map import __version__
 from code_map.config import load_config
-from code_map.discovery import find_project_root
+from code_map.discovery import find_project_root, unsafe_auto_root_reason
 from code_map.formatters.json_fmt import format_json
 
 
@@ -148,6 +148,14 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(args.root).resolve() if args.root else find_project_root(Path.cwd())
     if not root.is_dir():
         return _input_error(f"project root is not a directory: {root}", args.as_json)
+    if not args.root and not args.explain_config and not args.outline:
+        unsafe_reason = unsafe_auto_root_reason(root)
+        if unsafe_reason is not None:
+            return _input_error(
+                f"refusing to scan {unsafe_reason} ({root}) without a project marker "
+                "(.git, .codemap.toml, pyproject.toml); cd into a project or pass --root <dir>",
+                args.as_json,
+            )
     cfg_cand = None
     if args.config:
         cfg_cand = Path(args.config)
@@ -273,7 +281,11 @@ def main(argv: list[str] | None = None) -> int:
 
 def run() -> NoReturn:
     """Run the CLI and propagate its status from launchers such as zipapp."""
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("codemap-lint: interrupted", file=sys.stderr)
+        raise SystemExit(130) from None
 
 
 if __name__ == "__main__":

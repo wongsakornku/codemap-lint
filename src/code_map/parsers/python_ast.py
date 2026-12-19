@@ -465,6 +465,58 @@ def _collect_func_strings(tree: ast.Module) -> list[str]:
     return out
 
 
+def _is_environ_ref(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Name) and node.id == "environ") or (
+        isinstance(node, ast.Attribute)
+        and node.attr == "environ"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "os"
+    )
+
+
+def _fn_reads_env_param(fn: ast.FunctionDef | ast.AsyncFunctionDef, param: str) -> bool:
+    stack = list(ast.iter_child_nodes(fn))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id == param:
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "getenv":
+                return True
+            if isinstance(func, ast.Attribute):
+                if func.attr == "getenv" and isinstance(func.value, ast.Name) and func.value.id == "os":
+                    return True
+                if func.attr in ("get", "setdefault") and _is_environ_ref(func.value):
+                    return True
+        elif isinstance(node, ast.Subscript) and _is_environ_ref(node.value):
+            if isinstance(node.slice, ast.Name) and node.slice.id == param:
+                return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _find_py_env_wrappers(files: list[str], cache: FileCache) -> set[str]:
+    """Find top-level Python functions that forward their first parameter to os.getenv/os.environ."""
+    wrappers: set[str] = set()
+    for fp in files:
+        src = cache.read_text(fp)
+        if "environ" not in src and "getenv" not in src:
+            continue
+        tree = cache.parse_ast(fp)
+        if not isinstance(tree, ast.Module):
+            continue
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if len(node.name) < 3 or node.name in {"get", "pop", "read", "load"}:
+                continue
+            pos_args = getattr(node.args, "posonlyargs", []) + node.args.args
+            if pos_args and _fn_reads_env_param(node, pos_args[0].arg):
+                wrappers.add(node.name)
+    return wrappers
+
+
 def extract_python_facts(
     files: list[str],
     root: Path,
@@ -472,6 +524,7 @@ def extract_python_facts(
     config: ProjectConfig,
     *,
     mode: str = "check",
+    all_py_files: list[str] | None = None,
 ) -> LayerFacts:
     """Extract env reads, top-level defs, and (if configured) static settings reads/uses."""
     facts = LayerFacts()
@@ -485,6 +538,14 @@ def extract_python_facts(
         strict_pat = re.compile(rf"""(?:{escaped})\(\s*(?:[^,)]+,\s*)?["']([a-zA-Z0-9_]+)["']""")
 
     collect_top_defs = need_full and bool(config.duplicate_helpers.python)
+    wrappers = _find_py_env_wrappers(all_py_files if all_py_files is not None else files, cache)
+    wrapper_pat = (
+        re.compile(
+            rf"""(?<![\w.])(?:{'|'.join(re.escape(w) for w in sorted(wrappers))})\(\s*["']([A-Z][A-Z0-9_]*)["']"""
+        )
+        if wrappers
+        else None
+    )
     prefix_texts: list[str] = []
     non_source_texts: list[str] = []
 
@@ -495,15 +556,23 @@ def extract_python_facts(
             prefix_texts.append(src)
 
         has_env_hint = "environ" in src or "getenv" in src or "ENV_VARS" in src or "_env_" in src
-        need_lines = has_env_hint or collect_top_defs or bool(known_keys or strict_pat)
+        has_wrapper_hint = bool(wrapper_pat is not None and any(w in src for w in wrappers))
+        need_lines = has_env_hint or has_wrapper_hint or collect_top_defs or bool(known_keys or strict_pat)
         lines = cache.read_lines(fp) if need_lines else ()
 
-        if has_env_hint:
+        if has_env_hint or has_wrapper_hint:
             for lineno, line in enumerate(lines, 1):
+                found_keys: set[str] = set()
+                code_line = ""
                 if "environ" in line or "getenv" in line or "ENV_VARS" in line or "_env_" in line:
                     code_line = _strip_py_comment(line)
-                    for k in set(_ENV_READ_PAT.findall(code_line)):
-                        facts.env_reads.setdefault(k, []).append(Location(rel, lineno))
+                    found_keys.update(_ENV_READ_PAT.findall(code_line))
+                if has_wrapper_hint and wrapper_pat is not None and any(w in line for w in wrappers):
+                    if not code_line:
+                        code_line = _strip_py_comment(line)
+                    found_keys.update(wrapper_pat.findall(code_line))
+                for k in found_keys:
+                    facts.env_reads.setdefault(k, []).append(Location(rel, lineno))
 
         if collect_top_defs:
             for lineno, line in enumerate(lines, 1):
