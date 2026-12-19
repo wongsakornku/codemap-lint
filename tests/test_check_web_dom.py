@@ -138,3 +138,28 @@ class WebDomCheckTests(FakeRepoTestCase):
         root_hits = engine.find("appRoot", exact=True)
         self.assertEqual(len(root_hits["dom_ids"]["appRoot"]), 2)
         self.assertEqual(root_hits["unclassified"], [])
+
+    def test_dom_fallback_chain_only_flags_when_all_ids_missing(self) -> None:
+        self.write(
+            "index.html",
+            """
+            <div id="new-id"></div>
+            <script>
+            const h = document.getElementById('new-id') || document.getElementById('inline-legacy-ok');
+            </script>
+            """,
+        )
+        self.write(
+            "app.js",
+            """
+            const a = document.getElementById('new-id') || document.getElementById('legacy-ok');
+            const b = document.getElementById('missing-a') ?? document.getElementById('missing-b');
+            const c = document.getElementById('legacy-standalone');
+            const d = document.getElementById('new-id') || document.getElementById('legacy-standalone');
+            """,
+        )
+        res = CodeMapEngine(self.root).check()
+        self.assertNotIn("legacy-ok", res["missing_dom_ids"])
+        self.assertNotIn("inline-legacy-ok", res["missing_dom_ids"])
+        self.assertEqual(set(res["missing_dom_ids"].keys()), {"missing-a", "missing-b", "legacy-standalone"})
+        self.assertEqual([loc["line"] for loc in res["missing_dom_ids"]["legacy-standalone"]], [3])

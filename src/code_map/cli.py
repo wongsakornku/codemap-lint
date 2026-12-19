@@ -259,7 +259,8 @@ def main(argv: list[str] | None = None) -> int:
     has_info = any(bool(res.get(k)) for k in INFO_KEYS)
     hidden = set(INFO_KEYS) | {"coverage", "diagnostics", "hotspots"}
     if args.errors_only:
-        out_res = {k: v for k, v in res.items() if k not in hidden}
+        effective_hidden = hidden - {"nested_git_repos"} if res.get("skipped") else hidden
+        out_res = {k: v for k, v in res.items() if k not in effective_hidden}
         if "plugin_findings" in out_res:
             err_findings = [item for item in out_res["plugin_findings"] if item.get("severity") == "error"]
             if err_findings:
@@ -274,6 +275,8 @@ def main(argv: list[str] | None = None) -> int:
         from code_map.formatters.text import format_check
 
         print(format_check(out_res, info_limit=limit))
+    if res.get("skipped"):
+        return 2
     if has_errors or (args.strict and has_info):
         return 1
     return 0

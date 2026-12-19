@@ -476,22 +476,23 @@ def _is_environ_ref(node: ast.AST) -> bool:
 
 
 def _fn_reads_env_param(fn: ast.FunctionDef | ast.AsyncFunctionDef, param: str) -> bool:
-    stack = list(ast.iter_child_nodes(fn))
+    stack: list[ast.AST] = list(fn.body)
     while stack:
         node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        t = type(node)
+        if t is ast.FunctionDef or t is ast.AsyncFunctionDef or t is ast.ClassDef or t in _LEAF_AST_NODES:
             continue
-        if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id == param:
+        if t is ast.Call and node.args and type(node.args[0]) is ast.Name and node.args[0].id == param:
             func = node.func
-            if isinstance(func, ast.Name) and func.id == "getenv":
+            if type(func) is ast.Name and func.id == "getenv":
                 return True
-            if isinstance(func, ast.Attribute):
-                if func.attr == "getenv" and isinstance(func.value, ast.Name) and func.value.id == "os":
+            if type(func) is ast.Attribute:
+                if func.attr == "getenv" and type(func.value) is ast.Name and func.value.id == "os":
                     return True
                 if func.attr in ("get", "setdefault") and _is_environ_ref(func.value):
                     return True
-        elif isinstance(node, ast.Subscript) and _is_environ_ref(node.value):
-            if isinstance(node.slice, ast.Name) and node.slice.id == param:
+        elif t is ast.Subscript and _is_environ_ref(node.value):
+            if type(node.slice) is ast.Name and node.slice.id == param:
                 return True
         stack.extend(ast.iter_child_nodes(node))
     return False
@@ -507,19 +508,28 @@ def _find_py_env_wrappers(files: list[str], cache: FileCache) -> set[str]:
         tree = cache.parse_ast(fp)
         if not isinstance(tree, ast.Module):
             continue
+        lines = cache.read_lines(fp)
         for node in tree.body:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             if len(node.name) < 3 or node.name in {"get", "pop", "read", "load"}:
                 continue
             pos_args = getattr(node.args, "posonlyargs", []) + node.args.args
-            if pos_args and _fn_reads_env_param(node, pos_args[0].arg):
+            if not pos_args:
+                continue
+            end_line = getattr(node, "end_lineno", None)
+            if end_line is not None:
+                fn_text = "\n".join(lines[node.lineno - 1 : end_line])
+                if "environ" not in fn_text and "getenv" not in fn_text:
+                    continue
+            if _fn_reads_env_param(node, pos_args[0].arg):
                 wrappers.add(node.name)
     return wrappers
 
 
 _PY_HTTP_MODULES = frozenset({"urllib.request", "urllib", "requests", "httpx", "aiohttp"})
 _PY_HTTP_FUNCS = frozenset({"Request", "urlopen", "request"})
+_PY_HTTP_SRC_TOKENS = ("urllib", "requests", "httpx", "aiohttp", "urlopen", "Request(", "request(")
 _PY_HTTP_VERBS = frozenset(v.lower() for v in HTTP_VERBS)
 _PY_THREAD_FUNCS = frozenset({"to_thread", "run_in_executor"})
 _PY_PATH_PARAM_NAMES = frozenset({"path", "url", "endpoint", "route", "api_path"})
@@ -561,21 +571,6 @@ def _call_attr(node: ast.Call) -> str:
     return ""
 
 
-def _module_http_names(tree: ast.AST) -> set[str]:
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name in _PY_HTTP_MODULES or alias.name.startswith("urllib"):
-                    names.add(alias.asname or alias.name.split(".")[0])
-                    names.add(alias.asname or alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            if node.module in _PY_HTTP_MODULES or node.module.startswith("urllib"):
-                for alias in node.names:
-                    names.add(alias.asname or alias.name)
-    return names
-
-
 def _is_http_library_call(node: ast.Call, http_names: set[str]) -> bool:
     attr = _call_attr(node)
     if attr in _PY_HTTP_FUNCS or attr.lower() in _PY_HTTP_VERBS:
@@ -606,13 +601,13 @@ def _fn_param_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
 def _http_wrapper_signature(
     node: ast.FunctionDef | ast.AsyncFunctionDef, http_names: set[str],
 ) -> tuple[int | None, int] | None:
-    if not _fn_uses_http(node, http_names):
-        return None
     params = _fn_param_names(node)
     if not params:
         return None
     path_idx = next((i for i, name in enumerate(params) if name in _PY_PATH_PARAM_NAMES), None)
     if path_idx is None:
+        return None
+    if not _fn_uses_http(node, http_names):
         return None
     method_idx = next((i for i, name in enumerate(params) if name == "method"), None)
     return method_idx, path_idx
@@ -627,23 +622,88 @@ def _find_py_http_wrappers(files: list[str], cache: FileCache) -> dict[str, tupl
         tree = cache.parse_ast(fp)
         if not isinstance(tree, ast.Module):
             continue
-        http_names = _module_http_names(tree)
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if sig := _http_wrapper_signature(node, http_names):
-                    wrappers[node.name] = sig
+        http_names: set[str] = set()
+        funcs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+        stack: list[ast.AST] = list(reversed(tree.body))
+        while stack:
+            node = stack.pop()
+            t = type(node)
+            if t is ast.Import:
+                for alias in node.names:
+                    if alias.name in _PY_HTTP_MODULES or alias.name.startswith("urllib"):
+                        http_names.add(alias.asname or alias.name.split(".")[0])
+                        http_names.add(alias.asname or alias.name)
+                continue
+            if t is ast.ImportFrom:
+                if node.module and (node.module in _PY_HTTP_MODULES or node.module.startswith("urllib")):
+                    for alias in node.names:
+                        http_names.add(alias.asname or alias.name)
+                continue
+            if t is ast.FunctionDef or t is ast.AsyncFunctionDef:
+                funcs.append(node)
+                stack.extend(reversed(node.body))
+                continue
+            if t is ast.ClassDef:
+                stack.extend(reversed(node.body))
+                continue
+            # Imports and defs only live in statement suites, never inside expressions.
+            for attr in ("body", "orelse", "finalbody"):
+                suite = getattr(node, attr, None)
+                if suite:
+                    stack.extend(reversed(suite))
+            handlers = getattr(node, "handlers", None)
+            if handlers:
+                for handler in reversed(handlers):
+                    stack.extend(reversed(handler.body))
+            cases = getattr(node, "cases", None)
+            if cases:
+                for case in reversed(cases):
+                    stack.extend(reversed(case.body))
+        for fn in funcs:
+            if sig := _http_wrapper_signature(fn, http_names):
+                wrappers[fn.name] = sig
     return wrappers
 
 
-def _decorator_call_ids(tree: ast.AST) -> set[int]:
-    ids: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            for dec in node.decorator_list:
-                for child in ast.walk(dec):
-                    if isinstance(child, ast.Call):
-                        ids.add(id(child))
-    return ids
+def _collect_http_names_and_calls(tree: ast.Module) -> tuple[set[str], list[ast.Call]]:
+    """Single-pass AST walk collecting imported HTTP names and non-decorator Call nodes."""
+    http_names: set[str] = set()
+    calls: list[ast.Call] = []
+    stack: list[ast.AST] = list(reversed(tree.body))
+    while stack:
+        node = stack.pop()
+        t = type(node)
+        if t is ast.Import:
+            for alias in node.names:
+                if alias.name in _PY_HTTP_MODULES or alias.name.startswith("urllib"):
+                    http_names.add(alias.asname or alias.name.split(".")[0])
+                    http_names.add(alias.asname or alias.name)
+            continue
+        if t is ast.ImportFrom:
+            if node.module and (node.module in _PY_HTTP_MODULES or node.module.startswith("urllib")):
+                for alias in node.names:
+                    http_names.add(alias.asname or alias.name)
+            continue
+        if t is ast.Call:
+            calls.append(node)
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
+            continue
+        if t is ast.FunctionDef or t is ast.AsyncFunctionDef:
+            # Skip decorator_list so decorator calls are excluded without a second walk.
+            stack.extend(reversed(node.body))
+            if node.returns is not None:
+                stack.append(node.returns)
+            stack.append(node.args)
+            continue
+        if t is ast.ClassDef:
+            stack.extend(reversed(node.body))
+            stack.extend(reversed(node.keywords))
+            stack.extend(reversed(node.bases))
+            continue
+        if t in _LEAF_AST_NODES:
+            continue
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+    return http_names, calls
 
 
 def _wrapper_call_args(node: ast.Call, wrappers: dict[str, tuple[int | None, int]]) -> tuple[str, list[ast.AST]] | None:
@@ -676,17 +736,14 @@ def extract_python_api_calls(
     seen: set[tuple[str, int, str, str | None]] = set()
     for fp in files:
         src = cache.read_text(fp)
-        if not any(token in src for token in ("urllib", "requests", "httpx", "aiohttp", "urlopen", "/")):
+        if not any(token in src for token in _PY_HTTP_SRC_TOKENS) and not any(w in src for w in wrappers):
             continue
         tree = cache.parse_ast(fp)
         if not isinstance(tree, ast.Module):
             continue
-        http_names = _module_http_names(tree)
-        skip = _decorator_call_ids(tree)
+        http_names, call_nodes = _collect_http_names_and_calls(tree)
         rel = rel_path(fp, root)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or id(node) in skip:
-                continue
+        for node in call_nodes:
             method: str | None = None
             path: str | None = None
             wrapper = ""

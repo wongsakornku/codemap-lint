@@ -372,11 +372,14 @@ def format_check(res: dict[str, Any], info_limit: int = 40) -> str:
         for el_id, locs in res["missing_dom_ids"].items():
             lines.append(f"  #{el_id}: {format_locs(locs)}")
 
+    skipped = res.get("skipped")
     has_plugin_errors = any(item.get("severity") == "error" for item in res.get("plugin_findings") or ())
-    if not lines and not has_plugin_errors:
+    if skipped and not lines and not has_plugin_errors:
+        lines.append("SKIPPED (multi-repo parent root; rerun with --root <repo>)")
+    elif not lines and not has_plugin_errors:
         lines.append("OK (0 wiring issues)")
 
-    if coverage := res.get("coverage"):
+    if not skipped and (coverage := res.get("coverage")):
         if any(coverage.values()):
             count = coverage.get("unresolved_wrapper_calls", 0)
             wrapper_info = f", {count} wrapper calls with unresolved arguments" if count else ""

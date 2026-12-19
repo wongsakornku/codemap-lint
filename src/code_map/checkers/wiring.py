@@ -168,11 +168,18 @@ def check_wiring(
     }
 
     base_dom = config.baseline.get("missing_dom_ids", set())
-    missing_dom_ids = {
-        el_id: [loc.to_dict() for loc in locs]
-        for el_id, locs in sorted(facts.dom_refs.items())
-        if el_id not in facts.dom_defs and el_id not in base_dom
-    }
+    known_dom = set(facts.dom_defs.keys()) | set(base_dom)
+    missing_dom_ids: dict[str, list[dict[str, Any]]] = {}
+    for el_id, locs in sorted(facts.dom_refs.items()):
+        if el_id in known_dom:
+            continue
+        unresolved = [
+            loc.to_dict()
+            for loc in locs
+            if not any(alt in known_dom for alt in facts.dom_fallback_groups.get((loc.file, loc.line), ()))
+        ]
+        if unresolved:
+            missing_dom_ids[el_id] = unresolved
 
     unused_window_handlers = {
         fn: [loc.to_dict() for loc in locs]

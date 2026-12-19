@@ -302,9 +302,13 @@ def extract_ts_facts(
                         for el_id in pat.findall(line):
                             facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
                 if "getElementById" in line or "querySelector" in line or "$(" in line or "jQuery(" in line:
+                    line_dom_ids: list[str] = []
                     for pat in DOM_REF_PATS:
                         for el_id in pat.findall(line):
                             facts.dom_refs.setdefault(el_id, []).append(Location(rel, lineno))
+                            line_dom_ids.append(el_id)
+                    if len(set(line_dom_ids)) >= 2 and ("||" in line or "??" in line):
+                        facts.dom_fallback_groups[(rel, lineno)] = tuple(dict.fromkeys(line_dom_ids))
         if not collect_defs:
             continue
         for lineno, line in enumerate(lines, 1):

@@ -206,6 +206,7 @@ class LayerFacts:
     api_calls: list[ApiCall] = field(default_factory=list)
     dom_defs: dict[str, list[Location]] = field(default_factory=dict)
     dom_refs: dict[str, list[Location]] = field(default_factory=dict)
+    dom_fallback_groups: dict[tuple[str, int], tuple[str, ...]] = field(default_factory=dict)
     event_refs: dict[str, list[Location]] = field(default_factory=dict)
     handler_defs: dict[str, list[Location]] = field(default_factory=dict)
     window_defs: dict[str, list[Location]] = field(default_factory=dict)
@@ -240,6 +241,7 @@ class LayerFacts:
         self.config_defs.update(other.config_defs)
         self.config_strict_reads.update(other.config_strict_reads)
         self.config_used_keys.update(other.config_used_keys)
+        self.dom_fallback_groups.update(other.dom_fallback_groups)
         for attr in (
             "dom_defs",
             "dom_refs",

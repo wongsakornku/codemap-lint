@@ -569,6 +569,37 @@ class CodeMapEngine:
         from code_map.core.plugins import discover_contract_checkers
 
         self.cache.clear()
+        nested_repos = find_nested_git_repos(self.root)
+        if nested_repos:
+            return {
+                "coverage": {
+                    "route_paths": 0,
+                    "checked_requests": 0,
+                    "matched_paths": 0,
+                    "unresolved_origins": 0,
+                },
+                "unresolved_routes": [],
+                "duplicate_routes": [],
+                "unmapped_fetches": [],
+                "method_mismatches": [],
+                "cross_port_fetches": [],
+                "unresolved_api_origins": [],
+                "unresolved_api_wrappers": [],
+                "proxied_fetches": [],
+                "external_api_requests": [],
+                "missing_onclick_handlers": {},
+                "missing_dom_ids": {},
+                "unused_window_handlers": {},
+                "unknown_setting_reads": [],
+                "unused_settings": [],
+                "unused_env_example": [],
+                "undeclared_env_reads": [],
+                "suspected_setting_typos": {},
+                "duplicate_helpers": {},
+                "nested_git_repos": nested_repos,
+                "skipped": "nested_git_repos",
+                "diagnostics": [],
+            }
         discovered = self._discover()
         facts = self._collect_facts(discovered, mode="check")
         wiring = check_wiring(facts, self.config, min_confidence=min_confidence)
@@ -604,7 +635,7 @@ class CodeMapEngine:
         out: dict[str, Any] = {
             **wiring,
             **cfg_env,
-            "nested_git_repos": find_nested_git_repos(self.root),
+            "nested_git_repos": nested_repos,
             "diagnostics": [d.to_dict() for d in facts.diagnostics],
         }
         if plugin_findings:

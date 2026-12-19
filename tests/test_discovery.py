@@ -186,14 +186,34 @@ class DiscoveryTests(FakeRepoTestCase):
         (self.root / "repo_a" / ".git").mkdir(parents=True)
         (self.root / "repo_b" / ".git").mkdir(parents=True)
         self.write("repo_a/app.py", "def a(): return 1\n")
-        self.write("repo_b/app.py", "def b(): return 2\n")
+        self.write("repo_b/app.js", "fetch('/api/from-b');\n")
 
         self.assertEqual(find_nested_git_repos(self.root), ["repo_a", "repo_b"])
         check = CodeMapEngine(self.root).check()
         self.assertEqual(check["nested_git_repos"], ["repo_a", "repo_b"])
+        self.assertEqual(check["skipped"], "nested_git_repos")
+        self.assertEqual(check["duplicate_routes"], [])
+        self.assertEqual(check["suspected_setting_typos"], {})
+        self.assertEqual(check["unmapped_fetches"], [])
+        self.assertEqual(check["coverage"]["route_paths"], 0)
+        self.assertEqual(check["coverage"]["checked_requests"], 0)
         text = format_check(check)
+        self.assertIn("SKIPPED", text)
+        self.assertNotIn("OK (0 wiring issues)", text)
         self.assertIn("info nested_git_repos:", text)
         self.assertIn("repo_a, repo_b", text)
+
+        import io
+        from contextlib import redirect_stdout
+        from code_map import cli
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["--root", str(self.root), "--check", "-q"])
+        self.assertEqual(rc, 2)
+        self.assertIn("SKIPPED", buf.getvalue())
+        self.assertIn("info nested_git_repos:", buf.getvalue())
+        self.assertNotIn("OK (0 wiring issues)", buf.getvalue())
 
         # Single child git repo or marked root suppresses hint and prunes from compact JSON
         (self.root / "repo_b" / ".git").rmdir()
