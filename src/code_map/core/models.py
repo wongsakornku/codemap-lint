@@ -11,7 +11,6 @@ from code_map.core.constants import (
     DEFAULT_OUTPUT_LIMIT,
 )
 
-
 Confidence = Literal["high", "medium", "low"]
 
 

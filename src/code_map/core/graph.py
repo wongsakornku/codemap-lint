@@ -136,38 +136,38 @@ def _index_python(
     file_defs: dict[str, dict[str, str]] = defaultdict(dict)
     pending_calls: list[tuple[str, str, str, int]] = []
 
+    class _Walker(ast.NodeVisitor):
+        def __init__(self, rel: str) -> None:
+            self.rel = rel
+            self.cls_stack: list[str] = []
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            self.cls_stack.append(node.name)
+            self.generic_visit(node)
+            self.cls_stack.pop()
+
+        def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            rel = self.rel
+            qual = f"{self.cls_stack[-1]}.{node.name}" if self.cls_stack else node.name
+            nid = f"py:{rel}:{qual}"
+            graph.add_node(GraphNode(id=nid, kind="py_fn", label=qual, file=rel, line=node.lineno))
+            loc_to_node[(rel, node.lineno)] = nid
+            name_to_nodes[node.name].append(nid)
+            if qual != node.name:
+                name_to_nodes[qual].append(nid)
+            file_defs[rel][node.name] = nid
+            file_defs[rel][qual] = nid
+            for callee_name, lineno in _py_callees(node):
+                pending_calls.append((nid, rel, callee_name, lineno))
+
+        visit_FunctionDef = _visit_fn
+        visit_AsyncFunctionDef = _visit_fn
+
     for fp in py_files:
         tree = cache.parse_ast(fp)
         if tree is None:
             continue
-        rel = rel_path(fp, root)
-
-        class _Walker(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.cls_stack: list[str] = []
-
-            def visit_ClassDef(self, node: ast.ClassDef) -> None:
-                self.cls_stack.append(node.name)
-                self.generic_visit(node)
-                self.cls_stack.pop()
-
-            def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-                qual = f"{self.cls_stack[-1]}.{node.name}" if self.cls_stack else node.name
-                nid = f"py:{rel}:{qual}"
-                graph.add_node(GraphNode(id=nid, kind="py_fn", label=qual, file=rel, line=node.lineno))
-                loc_to_node[(rel, node.lineno)] = nid
-                name_to_nodes[node.name].append(nid)
-                if qual != node.name:
-                    name_to_nodes[qual].append(nid)
-                file_defs[rel][node.name] = nid
-                file_defs[rel][qual] = nid
-                for callee_name, lineno in _py_callees(node):
-                    pending_calls.append((nid, rel, callee_name, lineno))
-
-            visit_FunctionDef = _visit_fn
-            visit_AsyncFunctionDef = _visit_fn
-
-        _Walker().visit(tree)
+        _Walker(rel_path(fp, root)).visit(tree)
 
     for src_id, rel, callee_name, lineno in pending_calls:
         target = file_defs.get(rel, {}).get(callee_name)

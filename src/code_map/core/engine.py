@@ -912,7 +912,12 @@ class CodeMapEngine:
         matched_templates: set[str] = set()
         path_query = None
         if query.startswith("/"):
-            from code_map.frameworks.common import RouteMatcher, match_route_methods, normalize_api_path, route_match_key
+            from code_map.frameworks.common import (
+                RouteMatcher,
+                match_route_methods,
+                normalize_api_path,
+                route_match_key,
+            )
 
             path_query = normalize_api_path(needle)
             path_matches.add(path_query)
