@@ -16,3 +16,24 @@ Copy this snippet into your project's `AGENTS.md`, `CLAUDE.md`, or `.cursorrules
 - **After renaming or removing files, symbols, or routes:**
   `codemap-lint --check-docs` — keep `AGENTS.md`, `CLAUDE.md`, and `docs/*.md` free of stale references.
 ```
+
+## Quick Workflow by Project Type
+
+Choose a starting point based on what the project contains.
+
+| Project | How to follow the code |
+| --- | --- |
+| Backend only | Find the route, then search each handler or callee by name. In Java and Kotlin, keep the default output to see typed receiver calls under `[java_contexts]` where available. |
+| UI only | Find the full name of a JS/TS handler or service method to see its definition, callers, and requests extracted from its body. Inspect the client configuration if the origin is unresolved. |
+| Full stack | For a known endpoint, use `--trace <path> --direction both --depth 2` to locate client callers and server handlers. Use `--find <path>` when you need HTTP method and route match candidates. |
+| SQL inventory | Use `--sql [filter] --limit 10` to locate statements, then read the source around dynamic fragments to see how they are assembled. |
+
+```sh
+codemap-lint --find loadOrders --exact --kind definition --kind caller --limit 8
+codemap-lint --trace '/api/orders' --direction both --depth 2
+codemap-lint --sql orders --limit 10
+```
+
+Open the relevant spans with `--outline` and read the source to confirm each connection. If a result is empty or a connection is missing, search the specific source directory with `rg -n -F`. Broaden a truncated result with `--all` only when you need the remaining locations.
+
+Run `--check` after wiring edits and read the coverage summary before drawing conclusions. With zero route paths or zero checked requests, verify the relevant source or tests separately. Use `-q` for brief error output after checking scope, and `--check-docs` after renaming documented symbols, paths, or routes.
