@@ -133,7 +133,11 @@ class FlaskAdapter:
             if not isinstance(tree, ast.Module):
                 continue
             bps = file_bps.get(rel, {})
-            fastapi_owners = constructor_receivers(tree, ("FastAPI", "APIRouter"))
+            fastapi_owners = (
+                constructor_receivers(tree, ("FastAPI", "APIRouter"))
+                if ("FastAPI" in txt or "APIRouter" in txt)
+                else set()
+            )
             for node in iter_func_defs(tree.body):
                 for dec in node.decorator_list:
                     if not (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)):

@@ -81,30 +81,74 @@ def _strip_py_comment(line: str) -> str:
     return line
 
 
+def _cap_text(text: str, limit: int = 140) -> str:
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _python_fn_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    prefix = "async " if isinstance(node, ast.AsyncFunctionDef) else ""
+    try:
+        args_str = ast.unparse(node.args)
+    except Exception:
+        args_str = ""
+    sig = f"{prefix}({args_str})"
+    if node.returns is not None:
+        try:
+            sig += f" -> {ast.unparse(node.returns)}"
+        except Exception:
+            pass
+    return _cap_text(sig)
+
+
+def _first_doc_line(doc: str | None) -> str:
+    if not doc:
+        return ""
+    for line in doc.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return _cap_text(stripped)
+    return ""
+
+
 def outline_python(
     abs_path: Path,
     cache: FileCache,
     route_label_fn: Callable[[ast.AST], str] | None = None,
+    *,
+    detail: str = "structure",
 ) -> list[OutlineItem]:
     """Extract top-level functions, classes, methods, and UPPER_CASE constants with line ranges."""
     tree = cache.parse_ast(str(abs_path))
     if tree is None or not isinstance(tree, ast.Module):
         return []
+    want_sig = detail in ("signatures", "docs")
+    want_doc = detail == "docs"
+    want_const = detail != "signatures"
     items: list[OutlineItem] = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             end = getattr(node, "end_lineno", node.lineno) or node.lineno
             route = route_label_fn(node) if route_label_fn else ""
-            items.append(OutlineItem("fn", node.name, node.lineno, end, extra=route))
+            sig = _python_fn_signature(node) if want_sig else ""
+            doc = _first_doc_line(ast.get_docstring(node)) if want_doc else ""
+            items.append(OutlineItem("fn", node.name, node.lineno, end, extra=route, signature=sig, doc=doc))
         elif isinstance(node, ast.ClassDef):
             end = getattr(node, "end_lineno", node.lineno) or node.lineno
-            items.append(OutlineItem("class", node.name, node.lineno, end))
+            cls_doc = _first_doc_line(ast.get_docstring(node)) if want_doc else ""
+            items.append(OutlineItem("class", node.name, node.lineno, end, doc=cls_doc))
             for sub in node.body:
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     sub_end = getattr(sub, "end_lineno", sub.lineno) or sub.lineno
                     sub_route = route_label_fn(sub) if route_label_fn else ""
-                    items.append(OutlineItem("method", f"{node.name}.{sub.name}", sub.lineno, sub_end, extra=sub_route))
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    sub_sig = _python_fn_signature(sub) if want_sig else ""
+                    sub_doc = _first_doc_line(ast.get_docstring(sub)) if want_doc else ""
+                    items.append(
+                        OutlineItem(
+                            "method", f"{node.name}.{sub.name}", sub.lineno, sub_end,
+                            extra=sub_route, signature=sub_sig, doc=sub_doc,
+                        )
+                    )
+        elif want_const and isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             end = getattr(node, "end_lineno", node.lineno) or node.lineno
             for t in targets:

@@ -20,7 +20,7 @@ _JS_KEYWORDS = frozenset(
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GraphNode:
     """Vertex in the lightweight multi-hop call graph."""
 
@@ -31,7 +31,7 @@ class GraphNode:
     line: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GraphEdge:
     """Directed relationship between two GraphNodes."""
 
@@ -42,7 +42,7 @@ class GraphEdge:
     line: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class CallGraph:
     """In-memory adjacency lists and name indexes for BFS trace queries."""
 
@@ -51,15 +51,22 @@ class CallGraph:
     incoming: dict[str, list[GraphEdge]] = field(default_factory=lambda: defaultdict(list))
     by_name: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
     _seen_edges: set[tuple[str, str, str, str, int]] = field(default_factory=set)
+    _by_name_sets: dict[str, set[str]] = field(
+        default_factory=lambda: defaultdict(set), init=False, repr=False, compare=False,
+    )
+    _route_matcher: RouteMatcher | None = field(default=None, init=False, repr=False, compare=False)
 
     def add_node(self, node: GraphNode) -> None:
         existing = self.nodes.get(node.id)
         if existing is None or (not existing.file and node.file):
             self.nodes[node.id] = node
+        if node.kind == "route":
+            self._route_matcher = None
         for alias in _aliases_for(node):
-            bucket = self.by_name[alias]
-            if node.id not in bucket:
-                bucket.append(node.id)
+            seen = self._by_name_sets[alias]
+            if node.id not in seen:
+                seen.add(node.id)
+                self.by_name[alias].append(node.id)
 
     def add_edge(self, edge: GraphEdge) -> None:
         sig = (edge.source, edge.target, edge.kind, edge.file, edge.line)
@@ -83,15 +90,14 @@ class CallGraph:
             exact = [nid for nid, n in self.nodes.items() if n.kind == "route" and n.label.endswith(f" {norm}")]
             if exact:
                 return sorted(exact)
-            routes = {
-                n.id: n for n in self.nodes.values() if n.kind == "route" and " " in n.label
-            }
-            if routes:
+            if self._route_matcher is None:
                 by_path: dict[str, set[str]] = defaultdict(set)
-                for nid, n in routes.items():
-                    by_path[n.label.split(" ", 1)[1]].add(nid)
-                matcher = RouteMatcher(dict(by_path))
-                matched = matcher.match(norm)
+                for nid, n in self.nodes.items():
+                    if n.kind == "route" and " " in n.label:
+                        by_path[n.label.split(" ", 1)[1]].add(nid)
+                self._route_matcher = RouteMatcher(dict(by_path)) if by_path else None
+            if self._route_matcher is not None:
+                matched = self._route_matcher.match(norm)
                 if matched:
                     return sorted(matched)
         q_lower = q.lower()

@@ -69,6 +69,10 @@ _ESCAPES = dict(zip('nrtbf"\\', '\n\r\t\b\f"\\', strict=True))
 _KOTLIN_INTERPOLATION = re.compile(r"(?<!\\)\$(?:\{|[A-Za-z_])")
 _FOLLOWING_PLUS = re.compile(r"\s*\+")
 _BLOCK_END_QUALIFIER = re.compile(r"\s+(?:IF|LOOP|REPEAT|WHILE)\b", re.I)
+_SQL_SIGNAL_RE = re.compile(
+    r"select|insert|replace|update|delete|create|alter|drop|truncate|explain|analyze|kill|start|\\[xuU]",
+    re.I,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,13 +185,14 @@ def _file_sql(rel: str, text: str) -> Iterator[SqlSnippet]:
 
 def _inline_tokens(rel: str, lang: str, source: GoSource | JSSource) -> Iterator[SqlSnippet]:
     for index, token in enumerate(source.tokens):
-        if lang == "go":
-            literal = token.string()
-            dynamic = bool(literal and any(match[0] != "%%" for match in _GO_FORMAT.finditer(literal)))
-        else:
-            literal = token.literal(template=True)
-            dynamic = token.text.startswith("`") and "${" in token.text
+        if not token.text or token.text[0] not in ("'", '"', "`"):
+            continue
+        literal = token.string() if lang == "go" else token.literal(template=True)
         if literal and (kind := _classify(literal)):
+            if lang == "go":
+                dynamic = any(match[0] != "%%" for match in _GO_FORMAT.finditer(literal))
+            else:
+                dynamic = token.text.startswith("`") and "${" in token.text
             dynamic |= "+" in (source.text(index - 1), source.text(index + 1))
             yield SqlSnippet(
                 rel, token.line, token.line + token.text.count("\n"), kind, lang, "inline", dynamic, literal.strip()
@@ -261,12 +266,16 @@ def iter_sql(discovered: DiscoveredFiles, root: Path, cache: FileCache) -> Itera
         if path.endswith(".sql"):
             yield from _file_sql(rel_path(path, root), cache.read_text(path))
     for path in discovered.go_files:
-        yield from _inline_tokens(rel_path(path, root), "go", cache.read_go(path))
+        if _SQL_SIGNAL_RE.search(cache.read_text(path)):
+            yield from _inline_tokens(rel_path(path, root), "go", cache.read_go(path))
     for lang, paths in (("js", discovered.js_non_vendor_files), ("ts", discovered.ts_files)):
         for path in paths:
-            yield from _inline_tokens(rel_path(path, root), lang, cache.read_js(path))
+            if _SQL_SIGNAL_RE.search(cache.read_text(path)):
+                yield from _inline_tokens(rel_path(path, root), lang, cache.read_js(path))
     for path in discovered.py_files:
-        if (tree := cache.parse_ast(path)) is not None:
+        if _SQL_SIGNAL_RE.search(cache.read_text(path)) and (tree := cache.parse_ast(path)) is not None:
             yield from _python_sql(rel_path(path, root), tree)
     for path in discovered.java_files:
-        yield from _jvm_sql(rel_path(path, root), cache.read_text(path))
+        text = cache.read_text(path)
+        if _SQL_SIGNAL_RE.search(text):
+            yield from _jvm_sql(rel_path(path, root), text)

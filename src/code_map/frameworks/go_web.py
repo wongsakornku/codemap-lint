@@ -347,10 +347,7 @@ class GoWebFile:
             value, _ = self._value(index + 1)
             self._bind(name, value, assign=go.text(index) == "=")
 
-    def _registration(self, index: int) -> None:
-        if not (callee := self._callee(index)):
-            return
-        function, opening = callee
+    def _registration(self, function: GoFunction, opening: int) -> None:
         for argument, (start, end) in enumerate(self.go.parts(opening)):
             if isinstance(self._lookup(self.go.text(start)), Router):
                 router, stop = self._value(start)
@@ -365,6 +362,9 @@ class GoWebFile:
         self._trace = fields is not None
         self._fields = fields if fields is not None else {}
         go = self.go
+        # The empty sentinel covers both neighbors at the file boundaries.
+        words = [token.text for token in go.tokens]
+        words.append("")
         for i, token in enumerate(go.tokens):
             word = token.text
             while len(self._scopes) > 1 and i >= self._scopes[-1][0]:
@@ -392,17 +392,19 @@ class GoWebFile:
                 value, _ = self._value(i + 1)
                 if isinstance(value, Router):
                     self.factories[function].add(value.owner)
-            elif go.text(i - 1) not in (".", "func") and (next_word := go.text(i + 1)) in (".", "(") and is_go_identifier(word):
+            elif (next_word := words[i + 1]) in (".", "(") and words[i - 1] not in (".", "func") and is_go_identifier(word):
+                # A registration needs a router binding created in this file.
+                callee = self._callee(i) if self._trace or self.routers else None
                 if self._trace and self._functions and (caller := self._functions[-1][1]):
-                    if (callee := self._callee(i)) and caller != callee[0]:
+                    if callee and caller != callee[0]:
                         self.calls.append(GoCall(caller.node_id(), callee[0].node_id(), Location(self.rel, token.line)))
                 router = self._lookup(word)
                 if not router and self.imports.get(word) == "http" and go.text(i + 2) in ("Handle", "HandleFunc"):
                     router = self._new_router(i, "http")
                 if isinstance(router, Router) and next_word == ".":
                     self._call(router, i + 2, token.line)
-                else:
-                    self._registration(i)
+                elif self.routers and callee:
+                    self._registration(*callee)
 
     def _method(self, span: tuple[int, int]) -> str:
         start, end = span
@@ -531,7 +533,14 @@ class GoWebAdapter:
                     node = GoFunction(module.package, decl.name).node_id()
                     loc = Location(module.rel, module.go.tokens[decl.start].line)
                     facts.go_definitions.setdefault(node, []).append(loc)
+        # A file without framework imports can still obtain a router from
+        # a factory in another file or package, including a receiver method.
+        factory_names = {fn.name.rsplit(".", 1)[-1] for fn, kind in returns.items() if isinstance(kind, str)}
         for module in modules:
+            if not trace and not module.imports and not (
+                factory_names and any(t.text in factory_names for t in module.go.tokens)
+            ):
+                continue
             module.collect(returns, fields)
             facts.go_calls.extend(module.calls)
             owners.update(module.routers)

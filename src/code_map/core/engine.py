@@ -1,6 +1,8 @@
 """Core orchestration engine for outline, cross-layer find, contract check, and docs check."""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import sys
 from collections import Counter, defaultdict
@@ -20,7 +22,15 @@ from code_map.core.constants import (
     JVM_EXTS,
     TS_EXTS,
 )
-from code_map.core.models import ApiCall, Diagnostic, DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
+from code_map.core.models import (
+    ApiCall,
+    Diagnostic,
+    DiscoveredFiles,
+    LayerFacts,
+    OutlineItem,
+    ProjectConfig,
+    RouteDef,
+)
 from code_map.discovery import discover_files, find_nested_git_repos, rel_path
 
 if TYPE_CHECKING:
@@ -56,6 +66,262 @@ INFO_KEYS: tuple[str, ...] = (
 _DOTTED_PAT = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.([A-Za-z_]\w*)")
 _FILE_EXTS = frozenset({"py", "js", "mjs", "ts", "tsx", "html", "htm", "css", "md", "json", "sh", "sql", "txt", "toml", "db", "env", "go", "gohtml", "tmpl", "templ", "vue"})
 _IDENT_QUERY_PAT = re.compile(r"[A-Za-z0-9_./:#$-]+")
+
+OUTLINE_DETAILS: tuple[str, ...] = ("structure", "signatures", "docs")
+_SIGNATURE_OUTLINE_KINDS: frozenset[str] = frozenset(
+    {
+        "class", "interface", "struct", "type", "enum",
+        "fn", "method", "route", "component", "table", "view",
+        "function", "protocol", "trait",
+    }
+)
+_CALLABLE_OUTLINE_KINDS: frozenset[str] = frozenset({"fn", "method", "function"})
+_DIRECTIVE_DOC_PAT = re.compile(r"^(?:eslint-disable|@param\b|@returns?\b|@throws?\b|@type\b|@deprecated\b|nolint\b|TODO\b|FIXME\b|XXX\b|type:\s|noqa\b)", re.I)
+
+
+def _cap_outline_text(text: str, limit: int = 140) -> str:
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _find_balanced_paren_end(snippet: str, open_pos: int) -> int:
+    depth = 0
+    in_quote: str | None = None
+    i = open_pos
+    while i < len(snippet):
+        ch = snippet[i]
+        if in_quote is not None:
+            if ch == "\\" and i + 1 < len(snippet):
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ("'", '"', "`"):
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+def _extract_decl_signature(lines: list[str], start_line: int) -> str:
+    """Extract a balanced parameter list (and optional return type) from 1-3 declaration lines."""
+    idx = max(0, start_line - 1)
+    if idx >= len(lines):
+        return ""
+    snippet = " ".join(line.strip() for line in lines[idx : idx + 3])
+    search_from = 0
+    if snippet.startswith("func"):
+        rest = snippet[4:]
+        stripped_rest = rest.lstrip()
+        if stripped_rest.startswith("("):
+            recv_open = len(snippet) - len(stripped_rest)
+            recv_close = _find_balanced_paren_end(snippet, recv_open)
+            if recv_close >= 0:
+                search_from = recv_close + 1
+    open_pos = snippet.find("(", search_from)
+    if open_pos < 0:
+        return ""
+    # Do not scan past a body opener that precedes any parameter list.
+    brace_before = snippet.find("{", search_from)
+    if 0 <= brace_before < open_pos:
+        return ""
+    close_pos = _find_balanced_paren_end(snippet, open_pos)
+    if close_pos < 0:
+        return ""
+    sig = snippet[open_pos : close_pos + 1]
+    tail = snippet[close_pos + 1 :]
+    for sep in ("{", "=>", ";"):
+        pos = tail.find(sep)
+        if pos >= 0:
+            tail = tail[:pos]
+    tail = tail.strip()
+    if tail and not tail.startswith("="):
+        # Avoid capturing full expression bodies on single-line functions.
+        ret = " ".join(tail.split())
+        if len(ret) <= 60:
+            sig = f"{sig} {ret}"
+    return _cap_outline_text(" ".join(sig.split()))
+
+
+def _clean_doc_line(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("/**"):
+        text = text[3:].strip()
+    elif text.startswith("/*"):
+        text = text[2:].strip()
+    if text.endswith("*/"):
+        text = text[:-2].strip()
+    text = text.lstrip("*/ ").strip()
+    if not text or _DIRECTIVE_DOC_PAT.match(text):
+        return ""
+    return text
+
+
+def _extract_cstyle_doc(lines: list[str], start_line: int) -> str:
+    """Extract the first summary line from an immediately preceding JSDoc or // comment block."""
+    idx = start_line - 2
+    while idx >= 0:
+        stripped = lines[idx].strip()
+        if not stripped:
+            return ""
+        if stripped.startswith("@"):
+            idx -= 1
+            continue
+        break
+    if idx < 0:
+        return ""
+    stripped = lines[idx].strip()
+    if stripped.endswith("*/"):
+        block: list[str] = []
+        j = idx
+        while j >= 0:
+            line = lines[j].strip()
+            block.append(line)
+            if "/*" in line:
+                break
+            j -= 1
+        block.reverse()
+        if block and block[0].startswith(("/**", "/*")):
+            for raw in block:
+                cleaned = _clean_doc_line(raw)
+                if cleaned:
+                    return _cap_outline_text(cleaned)
+        return ""
+    if stripped.startswith("//"):
+        comment_lines: list[str] = []
+        j = idx
+        while j >= 0 and lines[j].strip().startswith("//"):
+            comment_lines.append(lines[j].strip())
+            j -= 1
+        comment_lines.reverse()
+        for raw in comment_lines:
+            cleaned = _clean_doc_line(raw)
+            if cleaned:
+                return _cap_outline_text(cleaned)
+    return ""
+
+
+def _apply_outline_detail(
+    items: list[OutlineItem],
+    lines: list[str],
+    detail: str,
+    *,
+    is_python: bool = False,
+) -> list[OutlineItem]:
+    if detail == "structure":
+        return items
+    out: list[OutlineItem] = []
+    for it in items:
+        if detail == "signatures" and it.kind not in _SIGNATURE_OUTLINE_KINDS:
+            continue
+        if not is_python:
+            sig = it.signature
+            doc = it.doc
+            if not sig and it.kind in _CALLABLE_OUTLINE_KINDS:
+                sig = _extract_decl_signature(lines, it.start_line)
+            if detail == "docs" and not doc:
+                doc = _extract_cstyle_doc(lines, it.start_line)
+            if sig != it.signature or doc != it.doc:
+                it = replace(it, signature=sig, doc=doc)
+        out.append(it)
+    return out
+
+
+def build_scan_coverage(
+    files_scanned: int,
+    skipped_oversized: int,
+    diagnostics_count: int,
+    *,
+    unresolved_routes: int = 0,
+    unresolved_origins: int = 0,
+    unresolved_wrappers: int = 0,
+    dynamic_sql: int = 0,
+    unavailable_reason: str = "",
+) -> dict[str, Any]:
+    """Build structured coverage/honesty metadata describing scan completeness."""
+    if unavailable_reason:
+        return {"status": "unavailable", "reason": unavailable_reason}
+    gaps: list[dict[str, Any]] = []
+    if skipped_oversized > 0:
+        gaps.append({
+            "code": "skipped_oversized",
+            "count": skipped_oversized,
+            "detail": f"{skipped_oversized} file(s) exceeded max_file_bytes",
+        })
+    if diagnostics_count > 0:
+        gaps.append({
+            "code": "diagnostics",
+            "count": diagnostics_count,
+            "detail": f"{diagnostics_count} parse/adapter diagnostic(s)",
+        })
+    if unresolved_routes > 0:
+        gaps.append({
+            "code": "unresolved_routes",
+            "count": unresolved_routes,
+            "detail": f"{unresolved_routes} route mount/path unresolved",
+        })
+    if unresolved_origins > 0:
+        gaps.append({
+            "code": "unresolved_origins",
+            "count": unresolved_origins,
+            "detail": f"{unresolved_origins} request origin unresolved",
+        })
+    if unresolved_wrappers > 0:
+        gaps.append({
+            "code": "unresolved_wrappers",
+            "count": unresolved_wrappers,
+            "detail": f"{unresolved_wrappers} wrapper call(s) have unresolved arguments",
+        })
+    if dynamic_sql > 0:
+        gaps.append({
+            "code": "dynamic_sql",
+            "count": dynamic_sql,
+            "detail": f"{dynamic_sql} dynamic SQL statement(s)",
+        })
+    if gaps:
+        return {"status": "partial", "files_scanned": files_scanned, "gaps": gaps}
+    return {"status": "complete", "files_scanned": files_scanned}
+
+
+def _route_methods_set(method: str) -> set[str]:
+    return {m.strip().upper() for m in method.split(",") if m.strip()}
+
+
+def _filter_discovered_for_sql(discovered: DiscoveredFiles, changed_rels: set[str], root: Path) -> DiscoveredFiles:
+    def _keep(paths: list[str]) -> list[str]:
+        return [fp for fp in paths if rel_path(fp, root) in changed_rels and Path(fp).is_file()]
+
+    return DiscoveredFiles(
+        other_files=_keep(discovered.other_files),
+        go_files=_keep(discovered.go_files),
+        js_non_vendor_files=_keep(discovered.js_non_vendor_files),
+        ts_files=_keep(discovered.ts_files),
+        py_files=_keep(discovered.py_files),
+        java_files=_keep(discovered.java_files),
+    )
+
+
+def _config_cache_digest(config: ProjectConfig) -> str:
+    """Deterministic SHA-256 digest of all ProjectConfig fields for cache keying."""
+
+    def _normalize(obj: Any) -> Any:
+        if isinstance(obj, Path):
+            return str(obj)
+        if isinstance(obj, set):
+            return sorted(_normalize(v) for v in obj)
+        if isinstance(obj, dict):
+            return {str(k): _normalize(v) for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))}
+        if isinstance(obj, (list, tuple)):
+            return [_normalize(v) for v in obj]
+        return obj
+
+    payload = json.dumps(_normalize(asdict(config)), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
 def _combined_route_label(node: Any) -> str:
@@ -164,7 +430,14 @@ class CodeMapEngine:
         return tuple(adapters)
 
     def _discover(self) -> DiscoveredFiles:
-        return discover_files(self.root, self.config)
+        config = self.config
+        cache_path = getattr(self.cache, "_parse_cache", None)
+        if cache_path is not None:
+            cache_dir = cache_path.resolve()
+            if cache_dir != self.root and cache_dir.is_relative_to(self.root):
+                rel_cache = cache_dir.relative_to(self.root).as_posix()
+                config = replace(config, exclude=(*config.exclude, rel_cache))
+        return discover_files(self.root, config)
 
     def _query_needles(self, queries: list[str]) -> tuple[set[str], bool]:
         """Return (lowercase_needles, has_slash_query) for prefiltering find() fact extraction."""
@@ -194,6 +467,39 @@ class CodeMapEngine:
     ) -> LayerFacts:
         from code_map.core.plugins import discover_framework_adapters
 
+        ext_adapters, plugin_diags = discover_framework_adapters()
+        can_cache = (
+            self.cache._parse_cache is not None
+            and needles is None
+            and self._framework_adapters is None
+            and not ext_adapters
+            and not plugin_diags
+        )
+        manifest_files: list[tuple[str, str]] = []
+        cfg_digest = ""
+        if can_cache:
+            assert self.cache._parse_cache is not None
+            cache_dir_resolved = self.cache._parse_cache.resolve()
+            seen_abs: set[str] = set()
+            candidates: list[str] = list(discovered.all_files)
+            for src_entry in self.config.settings.sources:
+                p = Path(src_entry)
+                resolved = p if p.is_absolute() else (self.root / src_entry)
+                if resolved.is_file():
+                    candidates.append(str(resolved))
+            for fp in candidates:
+                if fp in seen_abs:
+                    continue
+                if Path(fp).resolve().is_relative_to(cache_dir_resolved):
+                    continue
+                seen_abs.add(fp)
+                manifest_files.append((rel_path(fp, self.root), fp))
+            manifest_files.sort()
+            cfg_digest = _config_cache_digest(self.config)
+            cached = self.cache.load_facts(self.root, mode, cfg_digest, manifest_files)
+            if cached is not None:
+                return cached
+
         facts = LayerFacts()
         route_literals: dict[str, LiteralPositions] = {}
         hono_files: set[str] = set()
@@ -213,7 +519,7 @@ class CodeMapEngine:
 
         for adapter in self._adapters_for(discovered):
             adapter_name = getattr(adapter, "name", type(adapter).__name__)
-            if mode in ("check", "find", "trace") and adapter_name == "node_web":
+            if mode in ("check", "diff", "find", "trace") and adapter_name == "node_web":
                 _merge_guarded(
                     adapter_name,
                     adapter.extract_facts,
@@ -224,7 +530,7 @@ class CodeMapEngine:
                     route_literals=route_literals,
                     hono_files=hono_files,
                 )
-            elif mode in ("check", "find", "trace") and adapter_name in ("vite", "tanstack", "nextjs"):
+            elif mode in ("check", "diff", "find", "trace") and adapter_name in ("vite", "tanstack", "nextjs"):
                 _merge_guarded(
                     adapter_name,
                     adapter.extract_facts,
@@ -234,14 +540,13 @@ class CodeMapEngine:
                     self.config,
                     route_literals=route_literals,
                 )
-            elif mode == "trace" and adapter_name == "go_web":
+            elif mode in ("trace", "diff") and adapter_name == "go_web":
                 _merge_guarded(
                     adapter_name, adapter.extract_facts, discovered, self.root, self.cache, self.config, trace=True,
                 )
             else:
                 _merge_guarded(adapter_name, adapter.extract_facts, discovered, self.root, self.cache, self.config)
 
-        ext_adapters, plugin_diags = discover_framework_adapters()
         facts.diagnostics.extend(plugin_diags)
         for ext_adapter in ext_adapters:
             ext_name = getattr(ext_adapter, "name", type(ext_adapter).__name__)
@@ -355,7 +660,7 @@ class CodeMapEngine:
                 http_imports = {}
             if mode == "find" and needles:
                 def _has_needle(fp: str) -> bool:
-                    txt = self.cache.read_text(fp).lower()
+                    txt = self.cache.lowercase_text(fp)
                     return any(n in txt for n in needles)
 
                 py_files = [fp for fp in py_files if _has_needle(fp)]
@@ -382,6 +687,7 @@ class CodeMapEngine:
                 shell_files = [fp for fp in shell_files if _has_needle(fp)]
                 html_targets = [fp for fp in html_targets if _has_needle(fp)]
 
+            parser_mode = "check" if mode == "diff" else mode
             if py_files or self.config.settings.sources:
                 from code_map.parsers.python_ast import extract_python_facts
 
@@ -392,10 +698,10 @@ class CodeMapEngine:
                     self.root,
                     self.cache,
                     self.config,
-                    mode=mode,
-                    all_py_files=discovered.py_files if mode == "find" else None,
+                    mode=parser_mode,
+                    all_py_files=discovered.py_files if parser_mode == "find" else None,
                 )
-            if js_files or (mode == "check" and html_targets):
+            if js_files or (parser_mode == "check" and html_targets):
                 from code_map.parsers.javascript import extract_js_facts
 
                 _merge_guarded(
@@ -407,7 +713,7 @@ class CodeMapEngine:
                     self.root,
                     self.cache,
                     self.config,
-                    mode=mode,
+                    mode=parser_mode,
                     include_enclosing_fn=include_enclosing,
                     route_literals=route_literals,
                     hono_files=hono_files,
@@ -458,7 +764,7 @@ class CodeMapEngine:
             if html_targets:
                 from code_map.parsers.html_templates import extract_html_facts
 
-                _merge_guarded("html", extract_html_facts, html_targets, self.root, self.cache, self.config, mode=mode)
+                _merge_guarded("html", extract_html_facts, html_targets, self.root, self.cache, self.config, mode=parser_mode)
             if env_files or shell_files:
                 from code_map.parsers.env_shell import extract_env_shell_facts
 
@@ -485,6 +791,8 @@ class CodeMapEngine:
                 if rel_diag not in seen_diag:
                     seen_diag.add(rel_diag)
                     facts.diagnostics.append(rel_diag)
+        if can_cache:
+            self.cache.save_facts(self.root, mode, cfg_digest, manifest_files, facts)
         return facts
 
     def extract_sql(
@@ -494,7 +802,8 @@ class CodeMapEngine:
         from code_map.parsers.sql import iter_sql
 
         self.cache.clear()
-        snippets = iter_sql(self._discover(), self.root, self.cache)
+        discovered = self._discover()
+        snippets = iter_sql(discovered, self.root, self.cache)
         if query:
             needle = query if case_sensitive else query.casefold()
             snippets = (
@@ -514,22 +823,32 @@ class CodeMapEngine:
             result["filter"] = query
         if len(shown) < len(items):
             result["truncated"] = len(items) - len(shown)
+        scan_cov = build_scan_coverage(
+            len(discovered.all_files),
+            len(discovered.skipped_oversized),
+            len(self.cache.diagnostics),
+            dynamic_sql=sum(1 for item in items if item.dynamic),
+        )
+        if scan_cov["status"] != "complete":
+            result["scan_coverage"] = scan_cov
         return result
 
-    def outline(self, filepath: str) -> dict[str, Any]:
-        """Return compact structural outline (symbols + line ranges) for a file."""
-        self.cache.clear()
-        p = Path(filepath)
-        abs_path = p if p.is_absolute() else self.root / filepath
-        if not abs_path.is_file():
-            return {"file": filepath, "error": "not found", "items": []}
+    def _outline_file(
+        self,
+        abs_path: Path,
+        *,
+        detail: str = "structure",
+        discovered: DiscoveredFiles | None = None,
+    ) -> dict[str, Any]:
         rel = rel_path(abs_path, self.root)
         lines = self.cache.read_lines(str(abs_path))
         parser_fallback = False
+        is_python = False
         if rel.endswith(".py"):
             from code_map.parsers.python_ast import outline_python
 
-            items = outline_python(abs_path, self.cache, route_label_fn=_combined_route_label)
+            is_python = True
+            items = outline_python(abs_path, self.cache, route_label_fn=_combined_route_label, detail=detail)
         elif rel.endswith(".vue"):
             from code_map.parsers.typescript import outline_ts_react
             from code_map.parsers.vue_sfc import vue_script_lines
@@ -567,7 +886,8 @@ class CodeMapEngine:
                 rel.endswith(".kt") and any("Mapping" in line for line in lines)
                 and any(line.lstrip().startswith("import ") for line in lines)
             ):
-                constants = index_kotlin_string_constants(self._discover().java_files, self.cache)
+                disc = discovered if discovered is not None else self._discover()
+                constants = index_kotlin_string_constants(disc.java_files, self.cache)
                 imports = kotlin_mapping_imports(lines, constants)
             items = outline_java(lines, mapping_imports=imports)
         elif rel.endswith(".go"):
@@ -600,12 +920,76 @@ class CodeMapEngine:
                     items.extend(outline_node_routes(rel, src, self.cache.read_js(str(abs_path))))
                     items.sort(key=lambda item: item.start_line)
             parser_fallback = not rpath and not rel.endswith(JS_EXTS)
+        items = _apply_outline_detail(items, lines, detail, is_python=is_python)
         return {
             "file": rel,
             "total_lines": len(lines),
             "items": [it.to_dict() for it in items],
             **({"parser_fallback": "javascript"} if parser_fallback else {}),
         }
+
+    def outline(
+        self,
+        filepath: str,
+        *,
+        detail: str = "structure",
+        limit: int = DEFAULT_OUTPUT_LIMIT,
+    ) -> dict[str, Any]:
+        """Return compact structural outline (symbols + line ranges) for a file or directory."""
+        if detail not in OUTLINE_DETAILS:
+            raise ValueError(f"unsupported outline detail: {detail!r}")
+        self.cache.clear()
+        p = Path(filepath)
+        abs_path = p if p.is_absolute() else self.root / filepath
+        if abs_path.is_file():
+            return self._outline_file(abs_path, detail=detail)
+        if abs_path.is_dir():
+            abs_dir = abs_path.resolve()
+            discovered = self._discover()
+            app_pool = (
+                discovered.py_files
+                + discovered.js_non_vendor_files
+                + discovered.ts_files
+                + discovered.go_files
+                + discovered.java_files
+                + discovered.html_files
+                + discovered.jsp_files
+                + [fp for fp in discovered.other_files if fp.endswith(".sql")]
+            )
+            seen: set[str] = set()
+            candidates: list[str] = []
+            for fp in app_pool:
+                if fp in seen:
+                    continue
+                if Path(fp).resolve().is_relative_to(abs_dir):
+                    seen.add(fp)
+                    candidates.append(fp)
+            if not candidates:
+                for fp in discovered.all_test_files:
+                    if fp in seen:
+                        continue
+                    if Path(fp).resolve().is_relative_to(abs_dir):
+                        seen.add(fp)
+                        candidates.append(fp)
+            candidates.sort(key=lambda fp: rel_path(fp, self.root))
+            outlined: list[dict[str, Any]] = []
+            for fp in candidates:
+                entry = self._outline_file(Path(fp), detail=detail, discovered=discovered)
+                if entry["items"]:
+                    outlined.append(entry)
+            shown = outlined[:limit] if limit else outlined
+            rel_dir = "." if abs_dir == self.root else rel_path(abs_dir, self.root)
+            result: dict[str, Any] = {
+                "directory": rel_dir,
+                "detail": detail,
+                "files_scanned": len(candidates),
+                "total_files": len(outlined),
+                "files": shown,
+            }
+            if len(shown) < len(outlined):
+                result["truncated"] = len(outlined) - len(shown)
+            return result
+        return {"file": filepath, "error": "not found", "items": []}
 
     def check(self, *, min_confidence: str = "low", hotspots: bool = False) -> dict[str, Any]:
         """Run all cross-layer contract checks."""
@@ -644,6 +1028,7 @@ class CodeMapEngine:
                 "nested_git_repos": nested_repos,
                 "skipped": "nested_git_repos",
                 "diagnostics": [],
+                "scan_coverage": build_scan_coverage(0, 0, 0, unavailable_reason="nested_git_repos"),
             }
         discovered = self._discover()
         facts = self._collect_facts(discovered, mode="check")
@@ -693,7 +1078,306 @@ class CodeMapEngine:
                 {"file": path, "commits": count}
                 for path, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
             ]
+        scan_cov = build_scan_coverage(
+            len(discovered.all_files),
+            len(discovered.skipped_oversized),
+            len(facts.diagnostics),
+            unresolved_routes=len(wiring.get("unresolved_routes") or ()),
+            unresolved_origins=len(wiring.get("unresolved_api_origins") or ()),
+            unresolved_wrappers=len(wiring.get("unresolved_api_wrappers") or ()),
+        )
+        if scan_cov["status"] != "complete":
+            out["scan_coverage"] = scan_cov
         return out
+
+    def diff(
+        self,
+        ref: str = "",
+        *,
+        min_confidence: str = "low",
+        limit: int = DEFAULT_OUTPUT_LIMIT,
+    ) -> dict[str, Any]:
+        """Compute cross-layer blast radius for git changes (vs HEAD or REF)."""
+        from collections import deque
+
+        from code_map.checkers.wiring import check_wiring
+        from code_map.core.graph import build_call_graph
+        from code_map.core.hotspots import git_diff_files
+        from code_map.frameworks.common import RouteMatcher, route_match_key
+        from code_map.parsers.sql import iter_sql
+
+        diff_info = git_diff_files(self.root, ref)
+        if diff_info.get("error"):
+            return {
+                "ref": diff_info["ref"],
+                "error": diff_info["error"],
+                "scan_coverage": build_scan_coverage(
+                    0, 0, 0, unavailable_reason=diff_info.get("reason", "git_unavailable"),
+                ),
+            }
+
+        changed_files: list[dict[str, str]] = diff_info["files"]
+        target_ref: str = diff_info["ref"]
+        changed_set: set[str] = set()
+        for entry in changed_files:
+            changed_set.add(entry["file"])
+            if old_file := entry.get("old_file"):
+                changed_set.add(old_file)
+
+        self.cache.clear()
+        discovered = self._discover()
+        facts = self._collect_facts(discovered, mode="diff")
+        wiring = check_wiring(facts, self.config, min_confidence=min_confidence)
+        graph = build_call_graph(facts, discovered, self.root, self.cache)
+
+        # 1. Routes defined in changed files
+        routes_in_changed_defs: list[RouteDef] = sorted(
+            (r for r in facts.routes if r.file in changed_set),
+            key=lambda r: (r.file, r.line, r.method, r.path),
+        )
+        routes_in_changed: list[dict[str, Any]] = []
+        changed_routes_by_key: dict[str, list[RouteDef]] = defaultdict(list)
+        for r in routes_in_changed_defs:
+            item: dict[str, Any] = {
+                "method": r.method,
+                "path": r.path,
+                "file": r.file,
+                "line": r.line,
+            }
+            if r.handler:
+                item["handler"] = r.handler
+            routes_in_changed.append(item)
+            if not r.mount_unresolved:
+                key = route_match_key(r.path, r.norm)
+                changed_routes_by_key[key].append(r)
+
+        # 2. Callers impacted by changed routes
+        changed_route_key_matcher = (
+            RouteMatcher({k: {k} for k in changed_routes_by_key}) if changed_routes_by_key else None
+        )
+        impacted_callers_all: list[dict[str, Any]] = []
+        api_dependents_by_changed_file: dict[str, set[str]] = defaultdict(set)
+        if changed_route_key_matcher is not None:
+            for call in facts.api_calls:
+                if not call.norm or call.via == "path_ref":
+                    continue
+                matched_keys = changed_route_key_matcher.match(call.norm)
+                if not matched_keys:
+                    continue
+                call_method = (call.method or "").upper()
+                matching_routes = [
+                    r
+                    for key in matched_keys
+                    for r in changed_routes_by_key[key]
+                    if (
+                        not call_method
+                        or "ANY" in (r_methods := _route_methods_set(r.method))
+                        or call_method in r_methods
+                    )
+                ]
+                if not matching_routes:
+                    continue
+                in_changed = call.file in changed_set
+                entry_c: dict[str, Any] = {
+                    "method": call.method or "",
+                    "path": call.norm,
+                    "raw": call.raw,
+                    "file": call.file,
+                    "line": call.line,
+                    "in_changed_file": in_changed,
+                }
+                if call.enclosing_fn:
+                    entry_c["fn"] = call.enclosing_fn
+                impacted_callers_all.append(entry_c)
+                if not in_changed:
+                    for r in matching_routes:
+                        api_dependents_by_changed_file[r.file].add(call.file)
+        impacted_callers_all.sort(
+            key=lambda c: (1 if c["in_changed_file"] else 0, c["file"], c["line"], c["path"])
+        )
+
+        # 3. API calls made inside changed files
+        all_routes_by_key: dict[str, list[RouteDef]] = defaultdict(list)
+        all_route_keys: dict[str, set[str]] = {}
+        for r in facts.routes:
+            if not r.mount_unresolved:
+                key = route_match_key(r.path, r.norm)
+                all_routes_by_key[key].append(r)
+                all_route_keys[key] = {key}
+        all_route_matcher = RouteMatcher(all_route_keys) if all_route_keys else None
+
+        calls_in_changed_all: list[dict[str, Any]] = []
+        for call in sorted(facts.api_calls, key=lambda c: (c.file, c.line, c.norm, c.wrapper)):
+            if call.file not in changed_set or call.via == "path_ref" or (not call.norm and not call.unresolved_arguments):
+                continue
+            targets: list[dict[str, Any]] = []
+            if call.unresolved_arguments:
+                status = "unresolved_wrapper"
+            elif call.origin_dynamic:
+                status = "unresolved_origin"
+            elif all_route_matcher is not None:
+                matched_keys = sorted(all_route_matcher.match(call.norm) or ())
+                call_method = (call.method or "").upper()
+                for key in matched_keys:
+                    for r in all_routes_by_key[key]:
+                        r_methods = _route_methods_set(r.method)
+                        if not call_method or "ANY" in r_methods or call_method in r_methods:
+                            t_entry: dict[str, Any] = {
+                                "method": r.method,
+                                "path": r.path,
+                                "file": r.file,
+                                "line": r.line,
+                            }
+                            if r.handler:
+                                t_entry["handler"] = r.handler
+                            targets.append(t_entry)
+                            if len(targets) >= 5:
+                                break
+                    if len(targets) >= 5:
+                        break
+                status = "matched" if targets else "unmapped"
+            else:
+                status = "unmapped"
+            call_entry: dict[str, Any] = {
+                "method": call.method or "",
+                "path": call.norm,
+                "raw": call.raw,
+                "file": call.file,
+                "line": call.line,
+                "status": status,
+                "targets": targets,
+            }
+            if call.wrapper:
+                call_entry["wrapper"] = call.wrapper
+            if call.unresolved_arguments:
+                call_entry["unresolved_arguments"] = list(call.unresolved_arguments)
+            calls_in_changed_all.append(call_entry)
+
+        # 4. Call-graph upstream impact (depth 2) per changed file
+        nodes_by_file: dict[str, list[str]] = defaultdict(list)
+        for nid, node in graph.nodes.items():
+            if node.file in changed_set:
+                nodes_by_file[node.file].append(nid)
+
+        call_graph_impact: list[dict[str, Any]] = []
+        for rel in sorted(changed_set):
+            ext_deps: set[str] = set(api_dependents_by_changed_file.get(rel, ()))
+            callers: list[dict[str, Any]] = []
+            seen_callers: set[tuple[str, str, int, str, int]] = set()
+            seed_ids = nodes_by_file.get(rel, [])
+            visited: set[str] = set(seed_ids)
+            queue: deque[tuple[str, int]] = deque((nid, 0) for nid in seed_ids)
+            while queue:
+                cur_id, depth = queue.popleft()
+                if depth >= 2:
+                    continue
+                cur_node = graph.nodes.get(cur_id)
+                target_label = cur_node.label if cur_node is not None else cur_id
+                for edge in graph.incoming.get(cur_id, ()):
+                    src_node = graph.nodes.get(edge.source)
+                    if src_node is None:
+                        continue
+                    next_depth = depth + 1
+                    if src_node.file and src_node.file not in changed_set:
+                        ext_deps.add(src_node.file)
+                        sig = (src_node.label, src_node.file, edge.line or src_node.line, edge.kind, next_depth)
+                        if sig not in seen_callers:
+                            seen_callers.add(sig)
+                            callers.append({
+                                "caller": src_node.label,
+                                "file": src_node.file,
+                                "line": edge.line or src_node.line,
+                                "edge": edge.kind,
+                                "target": target_label,
+                                "depth": next_depth,
+                            })
+                    if edge.source not in visited:
+                        visited.add(edge.source)
+                        queue.append((edge.source, next_depth))
+            if ext_deps or callers:
+                callers.sort(key=lambda c: (c["depth"], c["file"], c["line"], c["caller"]))
+                ext_list = sorted(ext_deps)
+                call_graph_impact.append({
+                    "file": rel,
+                    "external_dependents": ext_list,
+                    "hub": len(ext_list) >= 3,
+                    "callers": callers,
+                })
+        call_graph_impact.sort(key=lambda item: (-len(item["external_dependents"]), item["file"]))
+
+        # 5. SQL snippets in changed files that still exist on disk
+        sql_discovered = _filter_discovered_for_sql(discovered, changed_set, self.root)
+        sql_items_all = sorted(
+            iter_sql(sql_discovered, self.root, self.cache),
+            key=lambda item: (item.file, item.line, item.end_line),
+        )
+        dynamic_sql_count = sum(1 for item in sql_items_all if item.dynamic)
+
+        # 6. Scoped wiring errors
+        wiring_errors: dict[str, Any] = {}
+        error_count = 0
+        if wiring.get("unmapped_fetches"):
+            wiring_errors["unmapped_fetches"] = wiring["unmapped_fetches"]
+            error_count += len(wiring["unmapped_fetches"])
+        if wiring.get("method_mismatches"):
+            wiring_errors["method_mismatches"] = wiring["method_mismatches"]
+            error_count += len(wiring["method_mismatches"])
+        cross_port = [f for f in wiring.get("cross_port_fetches", ()) if f.get("file") in changed_set]
+        if cross_port:
+            wiring_errors["cross_port_fetches"] = cross_port
+            error_count += len(cross_port)
+        for key in ("missing_onclick_handlers", "missing_dom_ids"):
+            filtered = {
+                name: locs
+                for name, locs in (wiring.get(key) or {}).items()
+                if any(loc.get("file") in changed_set for loc in locs)
+            }
+            if filtered:
+                wiring_errors[key] = filtered
+                error_count += len(filtered)
+
+        # 7. Apply output limits
+        truncated: dict[str, int] = {}
+        impacted_callers = impacted_callers_all
+        calls_in_changed = calls_in_changed_all
+        sql_shown = sql_items_all
+        if limit > 0:
+            if len(impacted_callers) > limit:
+                truncated["impacted_callers"] = len(impacted_callers) - limit
+                impacted_callers = impacted_callers[:limit]
+            if len(calls_in_changed) > limit:
+                truncated["calls_in_changed"] = len(calls_in_changed) - limit
+                calls_in_changed = calls_in_changed[:limit]
+            if len(sql_shown) > limit:
+                truncated["sql_in_changed"] = len(sql_shown) - limit
+                sql_shown = sql_shown[:limit]
+
+        # 8. Coverage metadata (always included in --diff)
+        scan_cov = build_scan_coverage(
+            len(discovered.all_files),
+            len(discovered.skipped_oversized),
+            len(facts.diagnostics),
+            unresolved_routes=len(wiring.get("unresolved_routes") or ()),
+            unresolved_origins=len(wiring.get("unresolved_api_origins") or ()),
+            unresolved_wrappers=len(wiring.get("unresolved_api_wrappers") or ()),
+            dynamic_sql=dynamic_sql_count,
+        )
+
+        result: dict[str, Any] = {
+            "ref": target_ref,
+            "changed_files": changed_files,
+            "routes_in_changed": routes_in_changed,
+            "impacted_callers": impacted_callers,
+            "calls_in_changed": calls_in_changed,
+            "call_graph_impact": call_graph_impact,
+            "sql_in_changed": [asdict(item) for item in sql_shown],
+            "wiring_errors": wiring_errors,
+            "wiring_error_count": error_count,
+            "scan_coverage": scan_cov,
+        }
+        if truncated:
+            result["truncated"] = truncated
+        return result
 
     def trace(
         self,
@@ -712,23 +1396,37 @@ class CodeMapEngine:
         graph = build_call_graph(facts, discovered, self.root, self.cache)
 
         starts = graph.resolve(start)
+        scan_cov = build_scan_coverage(
+            len(discovered.all_files),
+            len(discovered.skipped_oversized),
+            len(facts.diagnostics),
+            unresolved_routes=len(facts.unresolved_routes),
+        )
         if not starts:
             out: dict[str, Any] = {"start": start, "error": f"target not found in call graph: {start}"}
             if to:
                 out["to"] = to
+            if scan_cov["status"] != "complete":
+                out["scan_coverage"] = scan_cov
             return out
 
         if to:
             ends = graph.resolve(to)
             if not ends:
-                return {"start": start, "to": to, "error": f"target not found in call graph: {to}"}
+                err_out: dict[str, Any] = {"start": start, "to": to, "error": f"target not found in call graph: {to}"}
+                if scan_cov["status"] != "complete":
+                    err_out["scan_coverage"] = scan_cov
+                return err_out
             best: list[dict[str, Any]] | None = None
             for s in starts:
                 for e in ends:
                     cand = shortest_path(graph, s, e, max_depth=max(max_depth, 1))
                     if cand is not None and (best is None or len(cand) < len(best)):
                         best = cand
-            return {"start": start, "to": to, "found": best is not None, "path": best or []}
+            path_out: dict[str, Any] = {"start": start, "to": to, "found": best is not None, "path": best or []}
+            if scan_cov["status"] != "complete":
+                path_out["scan_coverage"] = scan_cov
+            return path_out
 
         primary = "upstream" if direction == "upstream" else "downstream"
         result = {
@@ -741,6 +1439,8 @@ class CodeMapEngine:
             result["upstream_chains"] = [
                 walk_chain(graph, nid, max_depth=max_depth, direction="upstream") for nid in starts
             ]
+        if scan_cov["status"] != "complete":
+            result["scan_coverage"] = scan_cov
         return result
 
     def doctor(self) -> dict[str, Any]:
@@ -798,7 +1498,7 @@ class CodeMapEngine:
         cache_path = getattr(self.cache, "_parse_cache", None)
         cache_entries = 0
         if cache_path is not None and cache_path.is_dir():
-            cache_entries = sum(1 for p in cache_path.iterdir() if p.name.startswith("js-") and p.suffix == ".json")
+            cache_entries = sum(1 for p in cache_path.iterdir() if p.name.startswith(("js-", "go-", "facts-")) and p.suffix == ".json")
 
         return {
             "version": __version__,
@@ -837,6 +1537,11 @@ class CodeMapEngine:
                 "entries": cache_entries,
             },
             "diagnostics": [d.to_dict() for d in diagnostics],
+            "scan_coverage": build_scan_coverage(
+                len(discovered.all_files),
+                len(discovered.skipped_oversized),
+                len(diagnostics),
+            ),
         }
 
     def check_docs(self, doc_files: list[str] | None = None) -> dict[str, Any]:
@@ -858,8 +1563,8 @@ class CodeMapEngine:
     ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for fp in files:
-            text = self.cache.read_text(fp)
-            if not (needle in text if case_sensitive else needle in text.lower()):
+            text = self.cache.read_text(fp) if case_sensitive else self.cache.lowercase_text(fp)
+            if needle not in text:
                 continue
             rel = rel_path(fp, self.root)
             for lineno, line in enumerate(self.cache.read_lines(fp), 1):
@@ -884,8 +1589,8 @@ class CodeMapEngine:
     ) -> tuple[list[dict[str, Any]], int]:
         out: list[dict[str, Any]] = []
         for fp in test_files:
-            text = self.cache.read_text(fp)
-            if not (needle in text if case_sensitive else needle in text.lower()):
+            text = self.cache.read_text(fp) if case_sensitive else self.cache.lowercase_text(fp)
+            if needle not in text:
                 continue
             rel = rel_path(fp, self.root)
             first, hits = 0, 0
@@ -946,6 +1651,16 @@ class CodeMapEngine:
                 static_settings = set()
 
         out: list[dict[str, Any]] = []
+        scan_cov: dict[str, Any] | None = None
+        if discovered is not None and facts is not None:
+            cov = build_scan_coverage(
+                len(discovered.all_files),
+                len(discovered.skipped_oversized),
+                len(facts.diagnostics),
+                unresolved_routes=len(facts.unresolved_routes),
+            )
+            if cov["status"] != "complete":
+                scan_cov = cov
         for q in queries:
             if len(q.strip()) < MIN_QUERY_LEN:
                 out.append(
@@ -955,18 +1670,19 @@ class CodeMapEngine:
                     }
                 )
             else:
-                out.append(
-                    self._find_inner(
-                        q,
-                        limit=limit,
-                        exact=exact,
-                        case_sensitive=case_sensitive,
-                        kinds=kinds,
-                        discovered=discovered,
-                        facts=facts,
-                        static_settings=static_settings,
-                    )
+                item = self._find_inner(
+                    q,
+                    limit=limit,
+                    exact=exact,
+                    case_sensitive=case_sensitive,
+                    kinds=kinds,
+                    discovered=discovered,
+                    facts=facts,
+                    static_settings=static_settings,
                 )
+                if scan_cov is not None and "error" not in item:
+                    item["scan_coverage"] = scan_cov
+                out.append(item)
         return out
 
     def _find_inner(
@@ -1061,7 +1777,7 @@ class CodeMapEngine:
         py_files = [
             fp
             for fp in discovered.py_files
-            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
+            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.lowercase_text(fp))
         ]
         searchable_web_files = (
             discovered.html_files
@@ -1072,7 +1788,7 @@ class CodeMapEngine:
         web_files = [
             fp
             for fp in searchable_web_files
-            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
+            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.lowercase_text(fp))
         ]
         if dotted and (discovered.java_files or discovered.java_test_files):
             from code_map.parsers.java_spring import jvm_dotted_call_pattern
@@ -1087,11 +1803,11 @@ class CodeMapEngine:
         java_files = []
         for fp in discovered.java_files:
             source = self.cache.read_text(fp)
-            if _jvm_candidate(source, source if case_sensitive else source.lower()):
+            if _jvm_candidate(source, source if case_sensitive else self.cache.lowercase_text(fp)):
                 java_files.append(fp)
         for fp in discovered.java_test_files:
             source = self.cache.read_text(fp)
-            searchable = source if case_sensitive else source.lower()
+            searchable = source if case_sensitive else self.cache.lowercase_text(fp)
             if not _jvm_candidate(source, searchable):
                 continue
             # A short query such as "get" matches dozens of *Test stems. Index symbols
@@ -1104,7 +1820,7 @@ class CodeMapEngine:
         go_files = [
             fp
             for fp in discovered.go_files
-            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.read_text(fp).lower())
+            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.lowercase_text(fp))
         ]
 
         # Settings (if configured via [settings].sources or Spring application.{properties,yml})

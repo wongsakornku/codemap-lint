@@ -21,10 +21,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--version", action="version", version=f"codemap-lint {__version__}")
     ap.add_argument("--root", default="", help="Project root directory (auto-detected if omitted)")
     ap.add_argument("--config", default="", metavar="FILE", help="Path to a .codemap.toml (or pyproject.toml) config file")
-    ap.add_argument("--parse-cache", type=Path, metavar="DIR", help="Reuse JS/TS tokenization across commands in DIR")
+    ap.add_argument("--parse-cache", type=Path, metavar="DIR", help="Reuse JS/TS and Go tokenization across commands in DIR")
     ap.add_argument("--explain-config", action="store_true", help="Show the selected config and effective output limit")
     ap.add_argument("--doctor", action="store_true", help="Inspect discovered files, adapters, plugins, cache, and diagnostics")
-    ap.add_argument("--outline", default="", metavar="FILE", help="Print compact symbol/line-range outline for a file")
+    ap.add_argument("--outline", default="", metavar="PATH", help="Print compact symbol/line-range outline for a file or directory")
+    ap.add_argument(
+        "--detail",
+        choices=("structure", "signatures", "docs"),
+        default=None,
+        help="Detail level for --outline (structure, signatures, or docs)",
+    )
     ap.add_argument(
         "--sql", nargs="?", const="", default=None, metavar="FILTER",
         help="List SQL statements in project files and source literals, optionally filtered by substring",
@@ -41,6 +47,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--direction", choices=("downstream", "upstream", "both"),
                     help="Direction for --trace without --to (default: downstream)")
     ap.add_argument("--check", action="store_true", help="Check cross-layer wiring contracts (default mode)")
+    ap.add_argument(
+        "--diff",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="REF",
+        help="Show cross-layer blast radius for git changes (working tree vs HEAD, or vs REF)",
+    )
     ap.add_argument(
         "--min-confidence",
         choices=("low", "medium", "high"),
@@ -82,6 +96,7 @@ def _update_mixed(args: argparse.Namespace) -> bool:
         args.explain_config,
         args.doctor,
         args.outline,
+        args.detail is not None,
         args.sql is not None,
         args.find,
         args.trace,
@@ -89,6 +104,7 @@ def _update_mixed(args: argparse.Namespace) -> bool:
         args.depth != 4,
         args.direction is not None,
         args.check,
+        args.diff is not None,
         args.min_confidence != "low",
         args.hotspots,
         args.check_docs is not None,
@@ -112,7 +128,7 @@ def _input_error(message: str, as_json: bool) -> int:
 
 
 def _select_kinds(result: dict[str, Any], kinds: list[str]) -> dict[str, Any]:
-    keys = {"query", "error", "note"}
+    keys = {"query", "error", "note", "scan_coverage"}
     if "route" in kinds:
         keys.add("routes")
     if "caller" in kinds:
@@ -143,6 +159,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.kind and not args.find:
         return _input_error("--kind requires --find", args.as_json)
+    if args.detail and not args.outline:
+        return _input_error("--detail requires --outline", args.as_json)
     if args.limit is not None and args.limit < 0:
         return _input_error("--limit must be a non-negative integer", args.as_json)
     if args.depth < 0:
@@ -152,14 +170,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.direction and (not args.trace or args.to):
         return _input_error("--direction requires --trace without --to", args.as_json)
     if args.explain_config and (
-        args.check or args.find or args.outline or args.sql is not None
+        args.check or args.diff is not None or args.find or args.outline or args.sql is not None
         or args.check_docs is not None or args.doctor or args.trace
     ):
         return _input_error("--explain-config cannot be combined with a search or check", args.as_json)
     root = Path(args.root).resolve() if args.root else find_project_root(Path.cwd())
     if not root.is_dir():
         return _input_error(f"project root is not a directory: {root}", args.as_json)
-    if not args.root and not args.explain_config and not args.outline:
+    outline_is_dir = False
+    if args.outline:
+        op = Path(args.outline)
+        outline_target = op if op.is_absolute() else (root / op)
+        outline_is_dir = outline_target.is_dir()
+    if not args.root and not args.explain_config and (not args.outline or outline_is_dir):
         unsafe_reason = unsafe_auto_root_reason(root)
         if unsafe_reason is not None:
             return _input_error(
@@ -211,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if res.get("missing") else 0
 
     if args.outline:
-        res = engine.outline(args.outline)
+        res = engine.outline(args.outline, detail=args.detail or "structure", limit=limit)
         if args.as_json:
             print(format_json(res))
         else:
@@ -228,6 +251,20 @@ def main(argv: list[str] | None = None) -> int:
             from code_map.formatters.text import format_doctor
 
             print(format_doctor(res))
+        return 0
+
+    if args.diff is not None:
+        res = engine.diff(args.diff, min_confidence=args.min_confidence, limit=limit)
+        if args.as_json:
+            print(format_json(res))
+        else:
+            from code_map.formatters.text import format_diff
+
+            print(format_diff(res))
+        if res.get("error"):
+            return 1
+        if args.strict and res.get("wiring_error_count", 0) > 0:
+            return 1
         return 0
 
     if args.sql is not None:
@@ -247,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             from code_map.formatters.text import format_trace
 
-            print(format_trace(res))
+            print(format_trace(res, max_depth=args.depth))
         if res.get("error"):
             return 1
         if args.to and not res.get("found"):
@@ -278,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     plugin_errors = any(item.get("severity") == "error" for item in res.get("plugin_findings", ()))
     has_errors = any(bool(res.get(k)) for k in ERROR_KEYS) or plugin_errors
     has_info = any(bool(res.get(k)) for k in INFO_KEYS)
-    hidden = set(INFO_KEYS) | {"coverage", "diagnostics", "hotspots"}
+    hidden = set(INFO_KEYS) | {"coverage", "scan_coverage", "diagnostics", "hotspots"}
     if args.errors_only:
         effective_hidden = hidden - {"nested_git_repos"} if res.get("skipped") else hidden
         out_res = {k: v for k, v in res.items() if k not in effective_hidden}

@@ -34,20 +34,55 @@ def _context_lines(operators: list[dict[str, Any]], calls: list[dict[str, Any]])
     return [f"    {', '.join(by_line[line])}" for line in sorted(by_line)]
 
 
+def _format_outline_item(it: dict[str, Any]) -> list[str]:
+    suffix = f"\t{it['route']}" if it.get("route") else ""
+    modifier = "suspend " if it.get("suspend") else ""
+    sig = it.get("signature", "")
+    name = f"{it['name']} {sig}" if sig.startswith("async ") else f"{it['name']}{sig}"
+    doc = f"\t# {it['doc']}" if it.get("doc") else ""
+    out = [f"{it['lines']}\t{modifier}{it['kind']}\t{name}{suffix}{doc}"]
+    out.extend(_context_lines(it.get("operators", []), []))
+    return out
+
+
 def format_outline(res: dict[str, Any]) -> str:
     if res.get("error"):
         return f"{res.get('file')}: {res['error']}"
+    if "directory" in res:
+        lines = [f"# outline: {res['directory']} ({res['total_files']} file(s), detail={res['detail']})"]
+        files = res.get("files", [])
+        if not files:
+            lines.append("  (no symbols found)")
+            return "\n".join(lines)
+        for entry in files:
+            lines.append(f"## {entry['file']} ({entry['total_lines']} lines)")
+            for it in entry.get("items", []):
+                lines.extend(_format_outline_item(it))
+        if truncated := res.get("truncated"):
+            lines.append(f"... +{truncated} more file(s) (use --all to show all)")
+        return "\n".join(lines)
     lines = [f"# {res['file']} ({res['total_lines']} lines)"]
     for it in res.get("items", []):
-        suffix = f"\t{it['route']}" if it.get("route") else ""
-        modifier = "suspend " if it.get("suspend") else ""
-        lines.append(f"{it['lines']}\t{modifier}{it['kind']}\t{it['name']}{suffix}")
-        lines.extend(_context_lines(it.get("operators", []), []))
+        lines.extend(_format_outline_item(it))
     if res.get("parser_fallback"):
         lines.append("(used JavaScript fallback parser)")
     if not res.get("items"):
         lines.append("(no symbols found)")
     return "\n".join(lines)
+
+
+def _format_coverage_line(scan_coverage: dict[str, Any] | None) -> str:
+    """Format a Coverage: status line per Output Standard."""
+    if not scan_coverage:
+        return "Coverage: complete"
+    status = scan_coverage.get("status", "complete")
+    if status == "unavailable":
+        return f"Coverage: unavailable ({scan_coverage.get('reason', 'unknown')})"
+    if status == "partial":
+        details = [g.get("detail") or g.get("code", "") for g in scan_coverage.get("gaps") or ()]
+        joined = "; ".join(d for d in details if d)
+        return f"Coverage: partial ({joined})" if joined else "Coverage: partial"
+    return "Coverage: complete"
 
 
 def format_sql(res: dict[str, Any]) -> str:
@@ -56,8 +91,11 @@ def format_sql(res: dict[str, Any]) -> str:
         header += f" [filter: {query}]"
     if res["by_lang"]:
         header += " (" + ", ".join(f"{lang}={count}" for lang, count in res["by_lang"].items()) + ")"
+    filter_arg = f" {query}" if query else ""
+    has_dynamic = any(item.get("dynamic") for item in res.get("items", ()))
     if not res["total"]:
-        return header + "\n  (no SQL statements found)"
+        lines = [header, "  (no SQL statements found)", _format_coverage_line(res.get("scan_coverage")), "Next: codemap-lint --check"]
+        return "\n".join(lines)
 
     lines = [header]
     for item in res["items"]:
@@ -72,6 +110,13 @@ def format_sql(res: dict[str, Any]) -> str:
             lines.append(f"    ... (+{len(sql_lines) - 6} more lines)")
     if truncated := res.get("truncated"):
         lines.append(f"... +{truncated} more (use --all to show all)")
+    lines.append(_format_coverage_line(res.get("scan_coverage")))
+    if res.get("truncated"):
+        lines.append(f"Next: codemap-lint --sql{filter_arg} --all")
+    elif has_dynamic:
+        lines.append(f"Next: codemap-lint --sql{filter_arg} --all --json")
+    else:
+        lines.append("Next: codemap-lint --check · codemap-lint --find <table_or_symbol>")
     return "\n".join(lines)
 
 
@@ -352,8 +397,18 @@ def format_find(res: dict[str, Any], limit: int = DEFAULT_OUTPUT_LIMIT) -> str:
             if len(items_f) > 2:
                 lines.append(f"  {f}: (+{len(items_f) - 2} more hits)")
 
-    if len(lines) == header_lines:
+    no_matches = len(lines) == header_lines
+    if no_matches:
         lines.append("(no matches in scanned files)")
+    if scan_cov := res.get("scan_coverage"):
+        lines.append(_format_coverage_line(scan_cov))
+    if trunc:
+        lines.append(f"Next: codemap-lint --find {res['query']} --all")
+    elif res.get("routes"):
+        first_path = res["routes"][0]["path"]
+        lines.append(f"Next: codemap-lint --trace {first_path} --direction both --depth 2")
+    elif no_matches:
+        lines.append("Next: codemap-lint --doctor · codemap-lint --outline .")
     return "\n".join(lines)
 
 
@@ -491,6 +546,116 @@ def format_check(res: dict[str, Any], info_limit: int = 40) -> str:
             lines.append(f"  {item['commits']:>4}  {item['file']}")
     if omitted:
         lines.append("# info omitted: " + ", ".join(omitted) + " (rerun with --all for details)")
+    has_cov_meta = "coverage" in res or "scan_coverage" in res
+    if has_cov_meta:
+        scan_cov = res.get("scan_coverage")
+        if scan_cov:
+            lines.append(_format_coverage_line(scan_cov))
+        elif skipped:
+            lines.append("Coverage: unavailable (nested_git_repos)")
+        else:
+            lines.append("Coverage: complete")
+        if skipped:
+            lines.append("Next: codemap-lint --root <repo> --check")
+        elif res.get("unmapped_fetches") or res.get("method_mismatches"):
+            first_item = (res.get("unmapped_fetches") or res.get("method_mismatches"))[0]
+            target_p = first_item.get("norm") or first_item.get("raw") or ""
+            lines.append(
+                f"Next: codemap-lint --find {target_p} · codemap-lint --trace {target_p} --direction both --depth 2"
+            )
+        elif omitted:
+            lines.append("Next: codemap-lint --check --all · codemap-lint --diff")
+        elif scan_cov and scan_cov.get("status") == "partial":
+            lines.append("Next: codemap-lint --doctor · codemap-lint --diff")
+        else:
+            lines.append("Next: codemap-lint --diff · codemap-lint --find <symbol>")
+    return "\n".join(lines)
+
+
+def format_diff(res: dict[str, Any]) -> str:
+    """Render --diff cross-layer blast radius output."""
+    if res.get("error"):
+        cov = res.get("scan_coverage") or {"status": "unavailable", "reason": "error"}
+        return f"# diff: {res['error']}\n{_format_coverage_line(cov)}"
+    changed_files = res.get("changed_files") or []
+    lines = [f"# diff: {len(changed_files)} changed file(s) (vs {res.get('ref', 'HEAD')})"]
+    if changed_files:
+        lines.append("[changed_files]")
+        for entry in changed_files:
+            if old := entry.get("old_file"):
+                lines.append(f"  {entry['status']} {old} -> {entry['file']}")
+            else:
+                lines.append(f"  {entry['status']} {entry['file']}")
+    if routes := res.get("routes_in_changed"):
+        lines.append("[routes_in_changed]")
+        for r in routes:
+            handler = f" ({r['handler']})" if r.get("handler") else ""
+            lines.append(f"  {r['method']} {r['path']} -> {r['file']}:{r['line']}{handler}")
+    if callers := res.get("impacted_callers"):
+        lines.append("[impacted_callers]")
+        for c in callers:
+            scope = "changed" if c.get("in_changed_file") else "external"
+            method = f"{c['method']} " if c.get("method") else ""
+            lines.append(f"  {method}{c['path']} -> {c['file']}:{c['line']} ({scope})")
+    if own_calls := res.get("calls_in_changed"):
+        lines.append("[calls_in_changed]")
+        for c in own_calls:
+            method = f"{c['method']} " if c.get("method") else ""
+            targets = c.get("targets") or []
+            if c["status"] == "matched" and targets:
+                t0 = targets[0]
+                badge = f"matched -> {t0['file']}:{t0['line']}"
+            else:
+                badge = c["status"]
+            dest = c["path"] or c.get("raw") or (f"{c['wrapper']}()" if c.get("wrapper") else "<unresolved>")
+            lines.append(f"  {method}{dest} -> {c['file']}:{c['line']} [{badge}]")
+    if cg := res.get("call_graph_impact"):
+        lines.append("[call_graph_impact]")
+        for item in cg:
+            deps = item.get("external_dependents") or []
+            hub_tag = " [HUB: threshold 3+]" if item.get("hub") else ""
+            dep_preview = ", ".join(deps[:5]) + (f", ... (+{len(deps) - 5} more)" if len(deps) > 5 else "")
+            lines.append(
+                f"  {item['file']}: {len(deps)} external dependent(s){hub_tag}"
+                + (f" -> {dep_preview}" if dep_preview else "")
+            )
+            for caller in (item.get("callers") or ())[:5]:
+                lines.append(
+                    f"    d={caller['depth']} {caller['caller']} ({caller['file']}:{caller['line']}) --[{caller['edge']}]--> {caller['target']}"
+                )
+    if sql_items := res.get("sql_in_changed"):
+        lines.append("[sql_in_changed]")
+        for item in sql_items:
+            loc = f"{item['file']}:{item['line']}"
+            if item["end_line"] > item["line"]:
+                loc += f"-{item['end_line']}"
+            dynamic = " [dynamic]" if item.get("dynamic") else ""
+            lines.append(f"  [{item['kind']}|{item['lang']}] {loc}{dynamic}")
+    if wiring_errs := res.get("wiring_errors"):
+        lines.append("[wiring_errors]")
+        for f in wiring_errs.get("unmapped_fetches") or ():
+            lines.append(f"  unmapped_fetch: {f['raw']} -> {f['file']}:{f['line']}")
+        for f in wiring_errs.get("method_mismatches") or ():
+            allowed = ",".join(f.get("allowed") or ())
+            lines.append(f"  method_mismatch: {f['method']} {f['raw']} (allowed: {allowed}) -> {f['file']}:{f['line']}")
+        for f in wiring_errs.get("cross_port_fetches") or ():
+            lines.append(f"  cross_port_fetch: {f['raw']} (served only on {f['target_server']}) -> {f['file']}:{f['line']}")
+        for fn, locs in (wiring_errs.get("missing_onclick_handlers") or {}).items():
+            lines.append(f"  missing_onclick_handler: {fn}: {format_locs(locs)}")
+        for el_id, locs in (wiring_errs.get("missing_dom_ids") or {}).items():
+            lines.append(f"  missing_dom_id: #{el_id}: {format_locs(locs)}")
+    if trunc := res.get("truncated"):
+        lines.append("# truncated: " + ", ".join(f"{k} +{v}" for k, v in sorted(trunc.items())) + " (rerun with --all)")
+    lines.append(_format_coverage_line(res.get("scan_coverage")))
+    if res.get("routes_in_changed"):
+        first_path = res["routes_in_changed"][0]["path"]
+        lines.append(f"Next: codemap-lint --trace {first_path} --direction both --depth 2 · codemap-lint --check")
+    else:
+        non_deleted = [e["file"] for e in changed_files if e.get("status") != "D"]
+        if non_deleted:
+            lines.append(f"Next: codemap-lint --outline {non_deleted[0]} · codemap-lint --check")
+        else:
+            lines.append("Next: codemap-lint --check · codemap-lint --diff HEAD~1")
     return "\n".join(lines)
 
 
@@ -523,20 +688,32 @@ def format_doctor(res: dict[str, Any]) -> str:
             line_part = f":{diag['line']}" if diag.get("line") else ""
             loc = f" ({diag['file']}{line_part})" if diag.get("file") else ""
             lines.append(f"  [{diag['severity']}] {diag['code']}{loc}: {diag['message']}")
+    lines.append(_format_coverage_line(res.get("scan_coverage")))
     return "\n".join(lines)
 
 
-def format_trace(res: dict[str, Any]) -> str:
+def format_trace(res: dict[str, Any], *, max_depth: int | None = None) -> str:
     """Render --trace call chains or shortest path."""
     if res.get("error"):
         return f"trace: {res['error']}"
     if "path" in res:
         if not res.get("found"):
-            return f"No path found from {res['start']} to {res['to']}"
+            lines = [f"No path found from {res['start']} to {res['to']}"]
+            if scan_cov := res.get("scan_coverage"):
+                lines.append(_format_coverage_line(scan_cov))
+            base_depth = res.get("max_depth")
+            if base_depth is None:
+                base_depth = max_depth if max_depth is not None else 4
+            next_depth = base_depth + 2
+            lines.append(f"Next: codemap-lint --trace {res['start']} --direction both --depth {next_depth}")
+            return "\n".join(lines)
         lines = [f"# trace path: {res['start']} -> {res['to']} ({len(res['path'])} hops)"]
         for idx, edge in enumerate(res["path"], 1):
             where = f" ({edge['file']}:{edge['line']})" if edge.get("file") else ""
             lines.append(f"  {idx}. {edge['from']} --[{edge['kind']}]--> {edge['to']}{where}")
+        if scan_cov := res.get("scan_coverage"):
+            lines.append(_format_coverage_line(scan_cov))
+        lines.append(f"Next: codemap-lint --find {res['start']}")
         return "\n".join(lines)
 
     lines = [f"# trace: {res['start']} (depth={res['max_depth']})"]
@@ -560,6 +737,12 @@ def format_trace(res: dict[str, Any]) -> str:
         lines.append("Upstream")
         for chain in res.get("upstream_chains", ()):
             _walk_lines(chain, 1)
+    if scan_cov := res.get("scan_coverage"):
+        lines.append(_format_coverage_line(scan_cov))
+    if direction == "downstream":
+        lines.append(f"Next: codemap-lint --trace {res['start']} --direction both --depth {res['max_depth']}")
+    else:
+        lines.append(f"Next: codemap-lint --find {res['start']}")
     return "\n".join(lines)
 
 
@@ -578,4 +761,6 @@ def format_check_docs(res: dict[str, Any]) -> str:
         lines.append(f"  {kind} `{token}`{extra} -> {format_locs(list(locs.values()))}")
     if checked and not (findings or res.get("missing_docs")):
         lines.append("OK (every backticked name/path/route/#id exists)")
+    elif findings:
+        lines.append("Next: codemap-lint --find <symbol> · codemap-lint --check")
     return "\n".join(lines)

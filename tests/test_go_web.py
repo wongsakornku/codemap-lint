@@ -11,6 +11,36 @@ from tests.helpers import FakeRepoTestCase
 
 
 class GoIntegrationTests(FakeRepoTestCase):
+    def test_cached_router_factory_without_direct_framework_import(self) -> None:
+        cache = self.root / ".cache"
+        self.write("router.go", """
+            package main
+            import "github.com/gin-gonic/gin"
+            func NewRouter() *gin.Engine { return gin.New() }
+        """)
+        main = self.write("main.go", """
+            package main
+            func main() {
+                r := NewRouter()
+                r.GET("/api/one", handler)
+            }
+        """)
+        engine = CodeMapEngine(self.root, parse_cache=cache)
+        expected = CodeMapEngine(self.root).find("/api/one", kinds=["route"])
+        self.assertEqual(len(expected["routes"]), 1)
+        self.assertEqual(engine.find("/api/one", kinds=["route"]), expected)
+        entries = list(cache.glob("go-*.json"))
+        self.assertEqual(len(entries), 2)
+        before = [p.stat().st_mtime_ns for p in entries]
+        self.assertEqual(engine.find("/api/one", kinds=["route"]), expected)
+        self.assertEqual([p.stat().st_mtime_ns for p in entries], before)
+        for entry in entries:
+            entry.write_text("incomplete")
+        self.assertEqual(engine.find("/api/one", kinds=["route"]), expected)
+        main.write_text(main.read_text().replace("/api/one", "/api/two"))
+        self.assertFalse(engine.find("/api/one", kinds=["route"])["routes"])
+        self.assertEqual(len(engine.find("/api/two", kinds=["route"])["routes"]), 1)
+
     def test_unused_go_registration_does_not_satisfy_a_request(self) -> None:
         self.write("main.go", """
             package main

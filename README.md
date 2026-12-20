@@ -84,14 +84,17 @@ uvx --from git+https://github.com/wongsakornku/codemap-lint codemap-lint --check
 
 ## Core Modes
 
-### 1. `--outline <file>` — Save tokens before reading large files
+### 1. `--outline <path>` — Save tokens before reading large files or directories
 
 Returns symbols and exact line ranges for Python (FastAPI/Flask route badges + constants), Next.js TS/React (`component`, `hook`, `fn`, `interface`, `type`, `route.ts` verb badges), Vue (`.vue` `<script>` blocks), Java/Kotlin/Spring Boot (`class`, `interface`, `object`, `method`, `fn`, `@RestController`, `@RequestMapping`/`@GetMapping` badges), Go (types, structs, interfaces, functions, and receiver methods), HTML and templates (script blocks, template references, and landmark IDs), and JavaScript.
+
+Pass a directory (e.g. `--outline src` or `--outline .`) for a project-wide outline (test files are skipped when app files exist, and `--limit` / `--all` control how many files are shown). Add `--detail structure` (default), `--detail signatures` (omits constants, adds callable signatures), or `--detail docs` (adds signatures plus the first docstring/comment summary line).
 
 For `.sql` files, the outline shows tables, indexes, views, triggers, and `ALTER TABLE` statements.
 
 ```bash
 codemap-lint --outline app/routes.py
+codemap-lint --outline src --detail docs --limit 20
 ```
 
 ```text
@@ -109,7 +112,7 @@ When no symbols are extracted, text output says `(no symbols found)`. For file e
 Traces a symbol, API route, DOM ID, config key, env var, or free-text string across backend code, JS/TS, HTML and Go templates, `.env.example`, shell scripts, tests, and docs. The `[unclassified]` section can surface text that the parsers did not classify.
 
 - Filter results with `--kind definition`, `--kind caller`, `--kind route`, or `--kind text`. Repeat the flag to combine sections, e.g. `codemap-lint --find '/api/users/[id]' --kind route --kind caller`. When every query is an API path and only `--kind route` is selected, the search skips caller and symbol analysis.
-- For repeated scans of a large JS/TS project, pass `--parse-cache .cache/codemap-lint` to reuse tokens from unchanged files. Each run still discovers current files and resolves routes and imports using the current config. The optional cache contains source tokens. Keep it local and remove its directory to reclaim space.
+- For repeated scans of a project, pass `--parse-cache .cache/codemap-lint` to reuse Go and JS/TS tokens plus cached `LayerFacts` from unchanged files. Entries use a safe `(mtime_ns, size)` fast-path outside the racy-edit window (verifying SHA-256 for recently modified files) and are written atomically without per-file fsync overhead. The first run can take longer; edited files, config changes, and corrupt entries fall back cleanly. Each run still discovers current files and validates against the current config and parser code. The optional cache contains extracted source facts and tokens. Keep it local and remove its directory to reclaim space.
 - Use `--exact` for whole-word matching and `-s` / `--case-sensitive` for short or uppercase identifiers (e.g. `PORT`).
 - Search for the full name of a JavaScript or TypeScript function or service method to see the API requests extracted inside it. Use `--kind definition --kind caller` to focus on connections, then search for the API path to see matching routes.
 - Use `--root <subdir>` to scope searches to a single subproject inside a monorepo.
@@ -170,6 +173,7 @@ For requests owned by another repo, declare exact signatures in `[external_api]`
   Spring config checks skip commented-out `@Value` reads and include discovered `.properties` files under `src/main/resources` referenced by literal `@PropertySource("classpath:...")` paths.
 - **Proxy awareness (`proxied_fetches`).** Vite `server.proxy` and `preview.proxy` and Next.js `rewrites()` downgrade matching relative fetches to info findings when the proxy prefix has no local backend routes. Local backend routes still enforce `unmapped_fetches` and `method_mismatches`.
 - **Multi-repo root hint (`nested_git_repos`).** Warns when run on a parent directory containing multiple git repositories without `.git`, `.codemap.toml`, or `pyproject.toml`, advising `--root <repo>`.
+- **Scan coverage honesty (`scan_coverage` / `Coverage:`).** Text output ends with `Coverage: complete | partial (...) | unavailable (...)` and a deterministic `Next:` command hint (omitted with `-q`). In JSON, `--diff` and `--doctor` always include `scan_coverage`, while `--check`, `--sql`, `--find`, and `--trace` include `scan_coverage` whenever the scan is `partial` or `unavailable` (oversized files skipped, parse/adapter diagnostics, unresolved routes/origins/wrappers, or dynamic SQL).
 - **Opt-in contracts (`.codemap.toml`):** multi-service cross-port checks, static AST settings validation + Levenshtein-1 typo detection, and canonical helper duplicate checks
 
 ```bash
@@ -199,7 +203,7 @@ codemap-lint --check-docs
 
 ### 5. `--sql [filter]` — Find SQL in source and migrations
 
-Lists SQL statements in `.sql` files and SQL-shaped strings in Go, JavaScript, TypeScript, Python, Java, and Kotlin. The scan runs offline and reports file and line ranges, statement kind, and a `dynamic` hint for interpolation or concatenation. MySQL `START TRANSACTION` statements appear as `transaction`. Review dynamic snippets in source because the scan does not resolve runtime values or validate SQL.
+Lists SQL statements in `.sql` files and SQL-shaped strings in Go, JavaScript, TypeScript, Python, Java, and Kotlin. The scan runs offline and reports file and line ranges, statement kind, and a `dynamic` hint for interpolation or concatenation. Source files without SQL signal keywords are pre-filtered before lexing or AST parsing, keeping scans fast on large polyglot repos. MySQL `START TRANSACTION` statements appear as `transaction`. Review dynamic snippets in source because the scan does not resolve runtime values or validate SQL.
 
 ```bash
 codemap-lint --sql
@@ -210,6 +214,19 @@ codemap-lint --root path/to/project --sql --all --json
 The optional filter matches SQL text, file paths, kinds, or languages. Use `-s` for case-sensitive filtering, `--limit N` for a capped list, and `--all` for the full inventory. JSON follows the `codemap-rs --sql` inventory shape with `total`, `by_kind`, `by_lang`, and `items`, plus `truncated` when the output limit is reached. Counts describe all matches before the limit is applied.
 
 Run `--sql`, `--find`, and `--check` in separate invocations. If combined, `--sql` takes precedence over `--find`, `--check`, and `--trace`.
+
+### 6. `--diff [REF]` — Cross-layer blast radius for git changes
+
+Maps git changes (working tree + untracked vs `HEAD`, or vs an explicit `REF` such as `HEAD~1` or `main`) onto routes, impacted API callers, outbound calls made in changed files, 2-hop upstream call-graph dependents (flagging hubs with `3+` external dependent files), SQL snippets in changed files, and scoped wiring errors.
+
+```bash
+codemap-lint --diff
+codemap-lint --diff HEAD~1
+codemap-lint --diff main --json
+codemap-lint --diff --strict   # exits 1 when wiring_error_count > 0
+```
+
+`--diff` always reports `scan_coverage` in JSON (`complete`, `partial`, or `unavailable` for non-git repos / invalid refs) and ends text output with `Coverage:` and `Next:` lines.
 
 ---
 
@@ -286,6 +303,20 @@ codemap-lint --check-docs
 ```
 
 The project API prefixes control generic JavaScript URL extraction. Root-relative HTMX requests are checked across all path prefixes. See [the configuration reference](docs/configuration.md).
+
+---
+
+## Performance & Benchmarking
+
+`codemap-lint` stays pure Python 3.11+ with zero external or native dependencies. It keeps scans fast using slotted dataclasses, memoized route normalization and matching, fast-path JS/TS/Go lexers, and SQL keyword pre-filtering.
+
+Run the built-in synthetic benchmark (300 files, 1,500 routes and fetch calls):
+
+```bash
+PYTHONPATH=src python3 scripts/benchmark.py --runs 5 --json
+```
+
+Typical results are ~77–88 ms warm `--check` and ~116–126 ms cold `--check`.
 
 ---
 

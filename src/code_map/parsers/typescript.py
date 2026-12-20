@@ -11,7 +11,6 @@ from code_map.discovery import rel_path
 from code_map.parsers.javascript import (
     _JS_LINE_STR_PAT,
     _JS_SKIP_PREFIXES,
-    DOM_DEF_PATS,
     DOM_REF_PATS,
     JS_CONTROL_KEYWORDS,
     AxiosClients,
@@ -20,6 +19,7 @@ from code_map.parsers.javascript import (
     extract_api_calls_from_lines,
     extract_js_env_reads,
     has_js_api_signal,
+    iter_dom_defs,
     js_block_end,
     js_def,
     strip_js_comments,
@@ -271,7 +271,7 @@ def extract_ts_facts(
         imported = axios_imports.get(rel) if axios_imports else None
         wrappers = http_imports.get(rel) if http_imports else None
         has_api = imported or wrappers or has_js_api_signal(src, config.api_prefixes)
-        has_dom_def = "id" in src
+        has_dom_def = "id" in src and ('"' in src or "'" in src) and ("=" in src or ":" in src)
         has_dom_ref = any(k in src for k in ("getElementById", "querySelector", "$(", "jQuery("))
         for key, locs in extract_js_env_reads(
             src, rel, include_hono_c_env=hono_files is not None and rel in hono_files,
@@ -298,9 +298,8 @@ def extract_ts_facts(
         if has_dom_def or has_dom_ref:
             for lineno, line in enumerate(lines, 1):
                 if "id" in line:
-                    for pat in DOM_DEF_PATS:
-                        for el_id in pat.findall(line):
-                            facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
+                    for el_id in iter_dom_defs(line):
+                        facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
                 if "getElementById" in line or "querySelector" in line or "$(" in line or "jQuery(" in line:
                     line_dom_ids: list[str] = []
                     for pat in DOM_REF_PATS:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -80,6 +81,17 @@ DOM_DEF_PATS = (
     re.compile(r"""\.id\s*=\s*["']([a-zA-Z][a-zA-Z0-9_-]*)["']"""),
     re.compile(r"""[{,]\s*id\s*:\s*["']([a-zA-Z][a-zA-Z0-9_-]*)["']"""),
 )
+
+
+def iter_dom_defs(line: str) -> Iterator[str]:
+    if "id" not in line or ('"' not in line and "'" not in line):
+        return
+    if "=" in line:
+        yield from DOM_DEF_PATS[0].findall(line)
+        if ".id" in line:
+            yield from DOM_DEF_PATS[1].findall(line)
+    if ":" in line and ("{" in line or "," in line):
+        yield from DOM_DEF_PATS[2].findall(line)
 DOM_REF_PATS = (
     re.compile(r"""getElementById\(\s*["']([a-zA-Z][a-zA-Z0-9_-]*)["']\s*\)"""),
     re.compile(r"""querySelector(?:All)?\(\s*["']#([a-zA-Z][a-zA-Z0-9_-]*)(?:["']\s*\)|[\s>+~.:,\[])"""),
@@ -94,6 +106,7 @@ _VERB_PREFIX_PAT = re.compile(r"""\(\s*["'](GET|POST|PUT|DELETE|PATCH)["']\s*,\s
 _FETCH_METHOD_VAL_PAT = re.compile(r"""\bmethod\s*:\s*["']([A-Za-z]+)["']""")
 _FETCH_METHOD_KEY_PAT = re.compile(r"""\bmethod\s*:""")
 _CALLEE_SPLIT_PAT = re.compile(r"[.\s]")
+_PLUS_PREFIX_PAT = re.compile(r"\s*\+")
 _CONCAT_PART_PAT = re.compile(
     r"""\s*\+\s*(?:(?P<q>["'])(?P<lit>(?:\\.|(?!(?P=q)).)*)(?P=q)|(?P<expr>[A-Za-z_$][\w$.]*(?:\([^()]*\))?))"""
 )
@@ -323,7 +336,7 @@ def _concat_url(line: str, start: int) -> str | None:
     else:
         return None
     url, pos = line[start + 1 : end], end + 1
-    if not re.match(r"\s*\+", line[pos:]):
+    if not _PLUS_PREFIX_PAT.match(line, pos):
         return None
     while "?" not in url:
         pm = _CONCAT_PART_PAT.match(line, pos)
@@ -340,24 +353,28 @@ def _concat_url(line: str, start: int) -> str | None:
     return url
 
 
-def _infer_fetch_method(lines: list[str], idx: int, col: int = 0) -> str | None:
-    chunk = lines[idx][col:] + (
-        "\n" + "\n".join(lines[idx + 1 : min(len(lines), idx + 8)]) if idx + 1 < len(lines) else ""
-    )
-    paren = chunk.find("(")
-    if paren < 0:
-        return None
-    depth, end = 0, len(chunk)
+def _scan_call_end(text: str, paren: int) -> tuple[int, bool]:
+    depth = 0
     in_str: str | None = None
     i = paren
-    while i < len(chunk):
-        ch = chunk[i]
+    n = len(text)
+    has_escape = "\\" in text
+    while i < n:
+        ch = text[i]
         if in_str:
-            if ch == "\\" and i + 1 < len(chunk):
-                i += 2
-                continue
-            if ch == in_str:
+            if has_escape:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            else:
+                nxt = text.find(in_str, i)
+                if nxt < 0:
+                    return n, False
+                i = nxt + 1
                 in_str = None
+                continue
         else:
             if ch in ("'", '"', "`"):
                 in_str = ch
@@ -366,9 +383,27 @@ def _infer_fetch_method(lines: list[str], idx: int, col: int = 0) -> str | None:
             elif ch == ")":
                 depth -= 1
                 if depth == 0:
-                    end = i + 1
-                    break
+                    return i + 1, True
         i += 1
+    return n, False
+
+
+def _infer_fetch_method(lines: list[str], idx: int, col: int = 0) -> str | None:
+    first = lines[idx][col:]
+    paren = first.find("(")
+    chunk = first
+    if paren >= 0:
+        end, closed = _scan_call_end(first, paren)
+    else:
+        end, closed = 0, False
+    if not closed:
+        chunk = first + (
+            "\n" + "\n".join(lines[idx + 1 : min(len(lines), idx + 8)]) if idx + 1 < len(lines) else ""
+        )
+        paren = chunk.find("(")
+        if paren < 0:
+            return None
+        end, _ = _scan_call_end(chunk, paren)
     call_src = chunk[:end]
     if "method" in call_src:
         m = _FETCH_METHOD_VAL_PAT.search(call_src)
@@ -377,6 +412,8 @@ def _infer_fetch_method(lines: list[str], idx: int, col: int = 0) -> str | None:
         if _FETCH_METHOD_KEY_PAT.search(call_src):
             return None
     callee = chunk[:paren].rstrip()
+    if callee == "fetch":
+        return "GET"
     name = _CALLEE_SPLIT_PAT.split(callee)[-1] if callee else ""
     verb = name.lower()
     if name == "fetch" or verb in {"get", "head", "options"}:
@@ -925,12 +962,16 @@ def extract_api_calls_from_lines(
         if not has_prefix:
             return sorted(out, key=lambda call: call.line) if http_wrappers else out
     in_block = False
+    single_prefix = api_prefixes[0] if len(api_prefixes) == 1 else None
     for lineno, raw_line in enumerate(lines, 1):
         if not in_block and "//" not in raw_line and "/*" not in raw_line:
             line = raw_line
         else:
             line, in_block = strip_js_comments(raw_line, in_block)
-        if not any(p in line for p in api_prefixes):
+        if single_prefix is not None:
+            if single_prefix not in line:
+                continue
+        elif not any(p in line for p in api_prefixes):
             continue
         call_matches: dict[int, re.Match[str]] = {}
         raw_refs: list[tuple[str, int, str]] = []
@@ -1186,9 +1227,8 @@ def extract_js_facts(
             )
         for lineno, line in enumerate(lines, 1):
             if "id" in line:
-                for pat in DOM_DEF_PATS:
-                    for el_id in pat.findall(line):
-                        facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
+                for el_id in iter_dom_defs(line):
+                    facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
             if need_find_or_check and (
                 "getElementById" in line or "querySelector" in line or "$(" in line or "jQuery(" in line
             ):

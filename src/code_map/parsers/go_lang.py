@@ -75,24 +75,41 @@ class GoDeclaration(NamedTuple):
 
 class GoSource:
     def __init__(self, source: str) -> None:
-        self.tokens: list[GoToken] = []
-        self.closes: dict[int, int] = {}
+        tokens: list[GoToken] = []
+        closes: dict[int, int] = {}
+        self.tokens = tokens
+        self.closes = closes
+        tokens_append = tokens.append
+        delims_get = _DELIMITERS.get
+        token_cls = GoToken
+        count = source.count
         stack: list[tuple[str, int]] = []
+        stack_append = stack.append
+        stack_pop = stack.pop
         line, offset = 1, 0
         for match in _TOKEN.finditer(source):
             start = match.start()
-            line += source.count("\n", offset, start)
+            if start > offset:
+                line += count("\n", offset, start)
             offset = start
-            if match["comment"]:
+            if match.lastindex:
                 continue
             value = match[0]
-            index = len(self.tokens)
-            self.tokens.append(GoToken(value, line))
-            if value in _DELIMITERS:
-                stack.append((_DELIMITERS[value], index))
+            index = len(tokens)
+            tokens_append(token_cls(value, line))
+            closer = delims_get(value)
+            if closer is not None:
+                stack_append((closer, index))
             elif stack and value == stack[-1][0]:
-                self.closes[stack.pop()[1]] = index
+                closes[stack_pop()[1]] = index
         self.imports = list(self._imports())
+
+    @classmethod
+    def from_tokens(cls, tokens: list[GoToken], closes: dict[int, int]) -> GoSource:
+        go = cls.__new__(cls)
+        go.tokens, go.closes = tokens, closes
+        go.imports = list(go._imports())
+        return go
 
     def text(self, index: int) -> str:
         return self.tokens[index].text if 0 <= index < len(self.tokens) else ""

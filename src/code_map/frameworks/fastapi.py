@@ -224,7 +224,11 @@ class FastAPIAdapter:
                 tree = cache.parse_ast(fp)
                 if isinstance(tree, ast.Module):
                     routers = file_routers.get(rel, {})
-                    flask_owners = constructor_receivers(tree, ("Flask", "Blueprint"))
+                    flask_owners = (
+                        constructor_receivers(tree, ("Flask", "Blueprint"))
+                        if ("Flask" in txt or "Blueprint" in txt)
+                        else set()
+                    )
                     for node in iter_func_defs(tree.body):
                         for dec in node.decorator_list:
                             if not (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)):

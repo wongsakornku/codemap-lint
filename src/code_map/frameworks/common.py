@@ -5,6 +5,7 @@ import ast
 import fnmatch
 import re
 from collections.abc import Iterator
+from functools import lru_cache
 from typing import Any
 
 from code_map.core.models import ProjectConfig
@@ -20,6 +21,10 @@ _ANGLE_PARAM_PAT = re.compile(r"<[^>]+>")
 _CATCH_ALL = re.compile(r"/(\[\[\.\.\.[^/]+\]\]|\[\.\.\.[^/]+\]|\*[\w-]*|\{[^/]+:path\}|\{[^/]+\.\.\.\}|<path:[^/]+>)/*$")
 
 
+_MISSING = object()
+
+
+@lru_cache(maxsize=8192)
 def normalize_api_path(path: str) -> str:
     """Normalize an API route or fetch URL into a canonical template path."""
     p = path.strip()
@@ -28,7 +33,11 @@ def normalize_api_path(path: str) -> str:
         p = _COLON_PARAM_PAT.sub("{}", p)
     if "{{" in p:
         p = _GO_TEMPLATE_PARAM_PAT.sub("{}", p)
-    p = p.partition("?")[0].partition("#")[0].rstrip()
+    if "?" in p:
+        p = p.partition("?")[0]
+    if "#" in p:
+        p = p.partition("#")[0]
+    p = p.rstrip()
     if "*" in p:
         p = _STAR_PARAM_PAT.sub("{}", p)
     if "${" in p:
@@ -65,6 +74,7 @@ class RouteMatcher:
         self._param_tries: dict[int, dict[Any, Any]] = {}
         self._static_tries: dict[int, dict[Any, Any]] = {}
         self._catch_alls: list[tuple[list[str], int, set[str]]] = []
+        self._cache: dict[str, set[str] | None] = {}
         for rn, ms in route_methods.items():
             rs = rn.split("/")
             if rs[-1] in ("{*}", "{**}"):
@@ -89,7 +99,13 @@ class RouteMatcher:
     ) -> set[str] | None:
         if idx == len(segs):
             leaf = node.get(None)
-            return ((found or set()) | leaf) if leaf is not None else found
+            if leaf is None:
+                return found
+            if found is None:
+                return leaf
+            if leaf is found or leaf <= found:
+                return found
+            return found | leaf
         seg = segs[idx]
         if seg in node:
             found = cls._walk_route_covers_call(node[seg], segs, idx + 1, found)
@@ -103,7 +119,13 @@ class RouteMatcher:
     ) -> set[str] | None:
         if idx == len(segs):
             leaf = node.get(None)
-            return ((found or set()) | leaf) if leaf is not None else found
+            if leaf is None:
+                return found
+            if found is None:
+                return leaf
+            if leaf is found or leaf <= found:
+                return found
+            return found | leaf
         seg = segs[idx]
         if seg == "{}":
             for key, child in node.items():
@@ -115,10 +137,14 @@ class RouteMatcher:
 
     def match(self, norm: str) -> set[str] | None:
         """Look up normalized routes with single-segment parameters and trailing catch-alls."""
+        cached = self._cache.get(norm, _MISSING)
+        if cached is not _MISSING:
+            return cached  # type: ignore[return-value]
         found = self._exact.get(norm)
         exact_found = found is not None
         norm_has_param = "{}" in norm
         if not self._param_tries and not self._catch_alls and (exact_found or not norm_has_param):
+            self._cache[norm] = found
             return found
         segs = norm.split("/")
         n_segs = len(segs)
@@ -135,6 +161,7 @@ class RouteMatcher:
                 norm_has_param and all(a == b or a == "{}" for a, b in zip(segs, rs, strict=False))
             ):
                 found = (found or set()) | ms
+        self._cache[norm] = found
         return found
 
 

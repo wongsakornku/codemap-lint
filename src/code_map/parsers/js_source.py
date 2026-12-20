@@ -55,32 +55,43 @@ def is_identifier(text: str) -> bool:
 
 class JSSource:
     def __init__(self, src: str) -> None:
-        self.tokens: list[Token] = []
-        self.closes: dict[int, int] = {}
+        tokens: list[Token] = []
+        closes: dict[int, int] = {}
+        self.tokens = tokens
+        self.closes = closes
+        tokens_append = tokens.append
+        search = _TOKEN.search
+        closers_get = _CLOSERS.get
+        token_cls = Token
+        rfind = src.rfind
+        count = src.count
         stack: list[tuple[str, int]] = []
+        stack_append = stack.append
+        stack_pop = stack.pop
         line, offset, line_start, cursor = 1, 0, 0, 0
-        while match := _TOKEN.search(src, cursor):
+        while match := search(src, cursor):
             start = match.start()
             cursor = match.end()
-            line += src.count("\n", offset, start)
-            last_newline = src.rfind("\n", offset, start)
+            last_newline = rfind("\n", offset, start)
             if last_newline >= 0:
+                line += count("\n", offset, last_newline) + 1
                 line_start = last_newline + 1
             offset = start
-            if match["comment"]:
+            if match.lastindex:
                 continue
             value = match[0]
             if value == "/":
-                end = regex_literal_end(src, start, self.tokens[-1].text if self.tokens else "")
+                end = regex_literal_end(src, start, tokens[-1].text if tokens else "")
                 if end > start:
                     value = src[start:end]
                     cursor = end
-            index = len(self.tokens)
-            self.tokens.append(Token(value, line, start - line_start))
-            if value in _CLOSERS:
-                stack.append((_CLOSERS[value], index))
+            index = len(tokens)
+            tokens_append(token_cls(value, line, start - line_start))
+            closer = closers_get(value)
+            if closer is not None:
+                stack_append((closer, index))
             elif stack and value == stack[-1][0]:
-                self.closes[stack.pop()[1]] = index
+                closes[stack_pop()[1]] = index
 
     def text(self, index: int) -> str:
         return self.tokens[index].text if 0 <= index < len(self.tokens) else ""

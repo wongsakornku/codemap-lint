@@ -15,10 +15,10 @@ from code_map.discovery import rel_path
 from code_map.frameworks.common import normalize_api_path
 from code_map.parsers.go_lang import GoSource, is_go_identifier
 from code_map.parsers.javascript import (
-    DOM_DEF_PATS,
     DOM_REF_PATS,
     extract_api_calls_from_lines,
     extract_js_env_reads,
+    iter_dom_defs,
     js_block_end,
     js_def,
 )
@@ -282,9 +282,8 @@ def extract_html_facts(
             )
         for lineno, line in enumerate(lines, 1):
             if "id" in line:
-                for pat in DOM_DEF_PATS:
-                    for el_id in pat.findall(line):
-                        facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
+                for el_id in iter_dom_defs(line):
+                    facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
             if need_find_or_check:
                 if "on" in line:
                     for fn in HTML_EVENT_PAT.findall(line):

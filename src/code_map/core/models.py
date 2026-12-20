@@ -14,7 +14,7 @@ from code_map.core.constants import (
 Confidence = Literal["high", "medium", "low"]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Diagnostic:
     """Non-fatal parser, IO, plugin, or adapter diagnostic."""
 
@@ -40,7 +40,7 @@ class Diagnostic:
         return out
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Location:
     """Source location with optional enclosing function/method name."""
 
@@ -55,14 +55,14 @@ class Location:
         return out
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GoCall:
     source: str
     target: str
     site: Location
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class OutlineItem:
     """Single symbol or structural landmark entry in --outline."""
 
@@ -73,6 +73,8 @@ class OutlineItem:
     extra: str = ""
     suspend: bool = False
     operators: tuple[dict[str, Any], ...] = ()
+    signature: str = ""
+    doc: str = ""
 
     @property
     def lines(self) -> str:
@@ -88,10 +90,14 @@ class OutlineItem:
             out["operators"] = list(self.operators)
         if self.extra:
             out["route"] = self.extra
+        if self.signature:
+            out["signature"] = self.signature
+        if self.doc:
+            out["doc"] = self.doc
         return out
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RouteDef:
     """Backend HTTP/WebSocket route definition."""
 
@@ -135,7 +141,7 @@ class RouteDef:
         return out
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ApiCall:
     """Frontend or client API call / URL literal reference."""
 
@@ -191,7 +197,7 @@ class ApiCall:
         return out
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Finding:
     """Single lint/contract check finding."""
 
@@ -202,7 +208,7 @@ class Finding:
     meta: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass
+@dataclass(slots=True)
 class LayerFacts:
     """Language-agnostic intermediate representation shared between adapters and checkers."""
 
@@ -274,7 +280,7 @@ class LayerFacts:
                 target.setdefault(k, []).extend(v)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ServiceConfig:
     """Optional service boundary definition for cross-port / multi-server checking."""
 
@@ -283,7 +289,7 @@ class ServiceConfig:
     web_files: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SettingsConfig:
     """Opt-in static config/settings key contract settings."""
 
@@ -291,7 +297,7 @@ class SettingsConfig:
     strict_getters: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DuplicateHelpersConfig:
     """Opt-in canonical helper ownership mapping."""
 
@@ -299,7 +305,7 @@ class DuplicateHelpersConfig:
     js: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DocsConfig:
     """Configuration for --check-docs."""
 
@@ -314,7 +320,7 @@ class DocsConfig:
     history_patterns: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HttpWrapper:
     """Positional HTTP arguments on a project's imported JavaScript function."""
 
@@ -324,7 +330,7 @@ class HttpWrapper:
     path_arg: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ProjectConfig:
     """Resolved codemap configuration."""
 
@@ -342,7 +348,7 @@ class ProjectConfig:
     source: Path | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class DiscoveredFiles:
     """Files discovered in a project root, categorized by role."""
 

@@ -58,6 +58,13 @@ _SPRING_METHOD_MAP_RE = re.compile(
     r"""@(Get|Post|Put|Delete|Patch|Request)Mapping(?:\s*\(([^)]*)\))?"""
 )
 _QUOTED_STR_RE = re.compile(r"""["']([^"']*)["']""")
+_NAMED_ATTR_RE = re.compile(r'\w+\s*=')
+_ANNOTATION_HEAD_RE = re.compile(r"@(?:[a-z]+:)?([A-Za-z_][\w.]*)")
+_PROP_KEY_RE = re.compile(r"^([A-Za-z0-9_.\[\]-]+)\s*[=:]")
+_YAML_KEY_RE = re.compile(r"""^\s*(?P<quote>["']?)([A-Za-z0-9_.\[\]-]+)(?P=quote)\s*:\s*(.*)$""")
+_POSITIONAL_STR_RE = re.compile(r"""\s*["']([^"']+)["']""")
+_VALUE_STRING_FIELD_RE = re.compile(r"\s*(?:(?:private|final|protected)\s+)*String\s+(\w+)")
+_WEBCLIENT_PATH_RE = re.compile(r'(?:\w+\s*->\s*\w+\.path\(\s*)?"([^"]*)"')
 _REQ_METHOD_RE = re.compile(r"""RequestMethod\.(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b""")
 
 
@@ -168,7 +175,7 @@ def extract_spring_mapping_specs(
             methods = [kind]
         named = _PATH_ARG.search(args)
         value = args[named.end():] if named else args
-        if not value or (not named and re.match(r'\w+\s*=', value)):
+        if not value or (not named and _NAMED_ATTR_RE.match(value)):
             paths = [""]
         else:
             # Keep aliases together and ignore non-path attributes such as produces.
@@ -281,10 +288,10 @@ def _peel_leading_annotations(code_line: str, bracket_line: str) -> tuple[list[s
             pos += 1
         if pos >= n or code_line[pos] != "@":
             break
-        m = re.match(r"@(?:[a-z]+:)?([A-Za-z_][\w.]*)", code_line[pos:])
+        m = _ANNOTATION_HEAD_RE.match(code_line, pos)
         if not m or m.group(1) == "interface":
             break
-        j = pos + m.end()
+        j = m.end()
         k = j
         while k < n and code_line[k].isspace():
             k += 1
@@ -307,7 +314,7 @@ def parse_spring_properties(lines: list[str]) -> set[str]:
         line = raw.strip()
         if not line or line.startswith(("#", "!")):
             continue
-        m = re.match(r"^([A-Za-z0-9_.\[\]-]+)\s*[=:]", line)
+        m = _PROP_KEY_RE.match(line)
         if m:
             keys.add(m.group(1))
     return keys
@@ -351,7 +358,7 @@ def spring_yaml_key_lines(lines: list[str]) -> dict[str, list[int]]:
         block_indent = None
         if stripped.startswith("-"):
             continue
-        match = re.match(r"""^\s*(?P<quote>["']?)([A-Za-z0-9_.\[\]-]+)(?P=quote)\s*:\s*(.*)$""", cleaned)
+        match = _YAML_KEY_RE.match(cleaned)
         if not match:
             continue
         val = (match.group(3) or "").strip()
@@ -451,7 +458,7 @@ def _props_prefix(code: str, start: int) -> str:
     named = re.search(r"""\b(?:prefix|value)\s*=\s*["']([^"']+)["']""", inside)
     if named:
         return named.group(1)
-    positional = re.match(r"""\s*["']([^"']+)["']""", inside)
+    positional = _POSITIONAL_STR_RE.match(inside)
     return positional.group(1) if positional else ""
 
 
@@ -1206,7 +1213,7 @@ def webclient_calls(lines: list[str], rel: str) -> list[dict[str, Any]]:
     bases = {}
     config_keys = {}
     for value in _VALUE_PAT.finditer(code):
-        field = re.match(r"\s*(?:(?:private|final|protected)\s+)*String\s+(\w+)", code[value.end():])
+        field = _VALUE_STRING_FIELD_RE.match(code, value.end())
         if field:
             config_keys[field[1]] = value[1]
     clients = set(re.findall(r"\bWebClient\s+(\w+)", mask))
@@ -1221,7 +1228,7 @@ def webclient_calls(lines: list[str], rel: str) -> list[dict[str, Any]]:
         if depth:
             continue
         args = code[match.end():end - 1].strip()
-        path = re.match(r'(?:\w+\s*->\s*\w+\.path\(\s*)?"([^"]*)"', args)
+        path = _WEBCLIENT_PATH_RE.match(args)
         if not path:
             continue
         template = path[1]
