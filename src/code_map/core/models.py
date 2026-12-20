@@ -56,6 +56,13 @@ class Location:
 
 
 @dataclass(frozen=True)
+class GoCall:
+    source: str
+    target: str
+    site: Location
+
+
+@dataclass(frozen=True)
 class OutlineItem:
     """Single symbol or structural landmark entry in --outline."""
 
@@ -101,6 +108,7 @@ class RouteDef:
     handler_line: int = 0
     handler_end_line: int = 0
     confidence: str = "high"
+    go_handler: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -204,6 +212,8 @@ class LayerFacts:
     unresolved_routes: list[dict[str, Any]] = field(default_factory=list)
     proxy_prefixes: set[str] = field(default_factory=set)
     api_calls: list[ApiCall] = field(default_factory=list)
+    go_definitions: dict[str, list[Location]] = field(default_factory=dict)
+    go_calls: list[GoCall] = field(default_factory=list)
     dom_defs: dict[str, list[Location]] = field(default_factory=dict)
     dom_refs: dict[str, list[Location]] = field(default_factory=dict)
     dom_fallback_groups: dict[tuple[str, int], tuple[str, ...]] = field(default_factory=dict)
@@ -234,6 +244,7 @@ class LayerFacts:
         self.unresolved_routes.extend(other.unresolved_routes)
         self.proxy_prefixes.update(other.proxy_prefixes)
         self.api_calls.extend(other.api_calls)
+        self.go_calls.extend(other.go_calls)
         self.template_includes.extend(other.template_includes)
         self.py_path_refs.extend(other.py_path_refs)
         self.diagnostics.extend(other.diagnostics)
@@ -244,6 +255,7 @@ class LayerFacts:
         self.dom_fallback_groups.update(other.dom_fallback_groups)
         for attr in (
             "dom_defs",
+            "go_definitions",
             "dom_refs",
             "event_refs",
             "handler_defs",

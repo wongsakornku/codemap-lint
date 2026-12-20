@@ -26,6 +26,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--doctor", action="store_true", help="Inspect discovered files, adapters, plugins, cache, and diagnostics")
     ap.add_argument("--outline", default="", metavar="FILE", help="Print compact symbol/line-range outline for a file")
     ap.add_argument(
+        "--sql", nargs="?", const="", default=None, metavar="FILTER",
+        help="List SQL statements in project files and source literals, optionally filtered by substring",
+    )
+    ap.add_argument(
         "--find",
         default="",
         metavar="QUERY",
@@ -34,6 +38,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--trace", default="", metavar="TARGET", help="Trace multi-hop call chain from a route or function")
     ap.add_argument("--to", default="", metavar="TARGET", help="Target route or function for shortest-path --trace")
     ap.add_argument("--depth", type=int, default=4, help="Maximum hop depth for --trace (default: 4)")
+    ap.add_argument("--direction", choices=("downstream", "upstream", "both"),
+                    help="Direction for --trace without --to (default: downstream)")
     ap.add_argument("--check", action="store_true", help="Check cross-layer wiring contracts (default mode)")
     ap.add_argument(
         "--min-confidence",
@@ -50,12 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Check backticked names/paths/routes/#ids in docs (AGENTS.md, CLAUDE.md, docs/*.md)",
     )
     ap.add_argument("--limit", type=int,
-                    help="Max items per --find section or text --check info section (0 = unlimited, config default or 40)")
+                    help="Max SQL results or items per --find or text --check info section (0 = unlimited)")
     ap.add_argument("--all", action="store_true", help="Lift result limits (alias for --limit 0)")
     ap.add_argument("--kind", action="append", choices=("definition", "caller", "route", "text"),
                     help="Show only this kind of --find result (repeatable)")
     ap.add_argument("--exact", action="store_true", help="Match whole-word / exact symbol names in --find")
-    ap.add_argument("-s", "--case-sensitive", action="store_true", help="Case-sensitive matching in --find")
+    ap.add_argument("-s", "--case-sensitive", action="store_true", help="Case-sensitive matching in --find and --sql")
     ap.add_argument("--strict", action="store_true", help="Exit 1 on info findings as well as errors in --check")
     ap.add_argument("-q", "--errors-only", action="store_true", help="Hide info findings in --check output")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
@@ -76,10 +82,12 @@ def _update_mixed(args: argparse.Namespace) -> bool:
         args.explain_config,
         args.doctor,
         args.outline,
+        args.sql is not None,
         args.find,
         args.trace,
         args.to,
         args.depth != 4,
+        args.direction is not None,
         args.check,
         args.min_confidence != "low",
         args.hotspots,
@@ -141,8 +149,11 @@ def main(argv: list[str] | None = None) -> int:
         return _input_error("--depth must be a non-negative integer", args.as_json)
     if args.to and not args.trace:
         return _input_error("--to requires --trace", args.as_json)
+    if args.direction and (not args.trace or args.to):
+        return _input_error("--direction requires --trace without --to", args.as_json)
     if args.explain_config and (
-        args.check or args.find or args.outline or args.check_docs is not None or args.doctor or args.trace
+        args.check or args.find or args.outline or args.sql is not None
+        or args.check_docs is not None or args.doctor or args.trace
     ):
         return _input_error("--explain-config cannot be combined with a search or check", args.as_json)
     root = Path(args.root).resolve() if args.root else find_project_root(Path.cwd())
@@ -219,8 +230,18 @@ def main(argv: list[str] | None = None) -> int:
             print(format_doctor(res))
         return 0
 
+    if args.sql is not None:
+        res = engine.extract_sql(args.sql, limit=limit, case_sensitive=args.case_sensitive)
+        if args.as_json:
+            print(format_json(res, compact=False))
+        else:
+            from code_map.formatters.text import format_sql
+
+            print(format_sql(res))
+        return 0
+
     if args.trace:
-        res = engine.trace(args.trace, to=args.to, max_depth=args.depth)
+        res = engine.trace(args.trace, to=args.to, max_depth=args.depth, direction=args.direction or "downstream")
         if args.as_json:
             print(format_json(res))
         else:

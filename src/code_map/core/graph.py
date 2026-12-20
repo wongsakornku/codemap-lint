@@ -25,7 +25,7 @@ class GraphNode:
     """Vertex in the lightweight multi-hop call graph."""
 
     id: str
-    kind: str  # "route" | "py_fn" | "js_fn" | "symbol"
+    kind: str  # "route" | "py_fn" | "js_fn" | "go_fn" | "symbol"
     label: str
     file: str = ""
     line: int = 0
@@ -206,13 +206,14 @@ def _index_js_ts(
     dict[str, list[str]],
 ]:
     from code_map.parsers.javascript import outline_js
+    from code_map.parsers.js_source import is_identifier
     from code_map.parsers.typescript import outline_ts_react
 
     by_file_name: dict[tuple[str, str], str] = {}
     file_spans: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
     name_to_nodes: dict[str, list[str]] = defaultdict(list)
     file_defs: dict[str, dict[str, str]] = defaultdict(dict)
-    pending: list[tuple[str, str, str, int]] = []
+    pending: list[tuple[str, str, int]] = []
 
     for fp in js_ts_files:
         rel = rel_path(fp, root)
@@ -229,15 +230,22 @@ def _index_js_ts(
             start = max(it.start_line, 1)
             end = min(max(it.end_line, start), len(lines))
             file_spans[rel].append((start, end, nid))
-            for lineno in range(start + 1, end + 1):
-                for m in _CALL_NAME_RE.finditer(lines[lineno - 1]):
-                    callee = m.group(1)
-                    if callee != it.name and callee not in _JS_KEYWORDS:
-                        pending.append((nid, rel, callee, lineno))
 
-    for src_id, rel, callee, lineno in pending:
+        if rel in file_spans:
+            source = cache.read_js(fp)
+            for index, token in enumerate(source.tokens):
+                if (
+                    source.text(index + 1) == "(" and source.text(index - 1) != "function"
+                    and token.text not in _JS_KEYWORDS and is_identifier(token.text)
+                ):
+                    pending.append((rel, token.text, token.line))
+
+    for rel, callee, lineno in pending:
         target = _resolve_js_callee(callee, rel, file_defs, name_to_nodes)
-        if target is not None and target != src_id:
+        if target is None:
+            continue
+        src_id = _enclosing_js_node(file_spans, rel, lineno)
+        if src_id is not None and target != src_id:
             graph.add_edge(GraphEdge(source=src_id, target=target, kind="calls", file=rel, line=lineno))
     return by_file_name, file_spans, file_defs, name_to_nodes
 
@@ -264,6 +272,7 @@ def build_call_graph(
     js_files = list(dict.fromkeys(discovered.js_non_vendor_files + discovered.ts_files))
     js_names, js_spans, js_file_defs, js_name_nodes = _index_js_ts(graph, js_files, root, cache)
 
+    go_nodes = {node_id for node_id, locations in facts.go_definitions.items() if len(locations) == 1}
     routes_by_key: dict[str, list[RouteDef]] = defaultdict(list)
     for r in facts.routes:
         if r.mount_unresolved:
@@ -274,7 +283,7 @@ def build_call_graph(
         for method in methods:
             route_id = f"route:{method} {r.norm}"
             graph.add_node(GraphNode(id=route_id, kind="route", label=f"{method} {r.norm}", file=r.file, line=r.line))
-            handler_id = None
+            handler_id = r.go_handler if r.go_handler in go_nodes else None
             if r.handler_line and not r.handler_end_line:
                 handler_id = py_locs.get((r.file, r.handler_line))
             if handler_id is None and r.handler:
@@ -322,6 +331,13 @@ def build_call_graph(
                                 )
             if handler_id is not None:
                 graph.add_edge(GraphEdge(source=route_id, target=handler_id, kind="handles", file=r.file, line=r.line))
+
+    for node_id in sorted(go_nodes):
+        loc = facts.go_definitions[node_id][0]
+        graph.add_node(GraphNode(node_id, "go_fn", node_id.rsplit(":", 1)[-1], loc.file, loc.line))
+    for call in facts.go_calls:
+        if call.source in go_nodes and call.target in go_nodes:
+            graph.add_edge(GraphEdge(call.source, call.target, "calls", call.site.file, call.site.line))
 
     matcher = RouteMatcher({key: {key} for key in routes_by_key})
     for call in facts.api_calls:

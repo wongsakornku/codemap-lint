@@ -205,6 +205,7 @@ class DiscoveryTests(FakeRepoTestCase):
 
         import io
         from contextlib import redirect_stdout
+
         from code_map import cli
 
         buf = io.StringIO()

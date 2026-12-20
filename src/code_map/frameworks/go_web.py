@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 from code_map.core.cache import FileCache
 from code_map.core.constants import HTTP_VERBS
-from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
+from code_map.core.models import DiscoveredFiles, GoCall, LayerFacts, Location, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import join_url_prefix, normalize_api_path, route_service_for
 from code_map.parsers.go_lang import GoSource, is_go_identifier
@@ -45,6 +45,9 @@ class GoFunction(NamedTuple):
     package: str
     name: str
 
+    def node_id(self) -> str:
+        return f"go:{self.package}:{self.name}"
+
 
 class Resource(NamedTuple):
     package: str
@@ -64,6 +67,7 @@ class Endpoint(NamedTuple):
     method: str
     path: str
     line: int
+    handler: str = ""
 
 
 class Mount(NamedTuple):
@@ -140,6 +144,9 @@ class GoWebFile:
         self._functions: list[tuple[int, GoFunction | None]] = []
         self._declarations = {decl.start: decl for decl in go.declarations() if decl.kind in ("fn", "method")}
         self._returns: dict[GoFunction, str | Resource] = {}
+        self._fields: dict[tuple[Resource, str], Resource] = {}
+        self._trace = False
+        self.calls: list[GoCall] = []
 
     def _new_router(self, index: int, framework: str) -> Router:
         owner = (self.rel, index)
@@ -202,6 +209,33 @@ class GoWebFile:
                 result[GoFunction(self.package, decl.name)] = kind
         return result
 
+    def field_types(self) -> dict[tuple[Resource, str], Resource]:
+        go = self.go
+        fields: dict[tuple[Resource, str], Resource] = {}
+        for decl in go.declarations():
+            if decl.kind != "struct":
+                continue
+            start = decl.name_index + 1
+            if go.text(start) == "[":
+                start = go.closes.get(start, start) + 1
+            start += 2  # Skip struct and its opening brace.
+            owner = Resource(self.package, decl.name)
+            while start < decl.end:
+                end = start
+                while end < decl.end and go.tokens[end].line == go.tokens[start].line and go.text(end) != ";":
+                    end = go.closes.get(end, end) + 1
+                type_start = start + 1
+                while type_start + 1 < end and go.text(type_start) == ",":
+                    type_start += 2
+                type_end = end - (end > type_start and go.string(end - 1, end) is not None)
+                kind = self._type(type_start, type_end)
+                if isinstance(kind, Resource):
+                    for index in range(start, type_start, 2):
+                        if is_go_identifier(name := go.text(index)):
+                            fields[owner, name] = kind
+                start = end + (go.text(end) == ";")
+        return fields
+
     def _parameter_bindings(self, parameters: int, function: GoFunction | None) -> dict[str, Binding]:
         names: list[tuple[int, int]] = []
         bindings: dict[str, Binding] = {}
@@ -224,18 +258,35 @@ class GoWebFile:
             names.clear()
         return bindings
 
-    def _callee(self, index: int) -> tuple[GoFunction, int] | None:
+    def _function_ref(self, index: int) -> tuple[GoFunction, int] | None:
         go = self.go
         name = go.text(index)
-        if go.text(index + 1) == "(":
-            return GoFunction(self.package, name), index + 1
-        if go.text(index + 1) == "." and go.text(index + 3) == "(":
-            method = go.text(index + 2)
-            if isinstance(receiver := self._lookup(name), Resource):
-                return GoFunction(receiver.package, f"{receiver.name}.{method}"), index + 3
-            if receiver is None and name in self.local_imports:
-                return GoFunction(self.local_imports[name], method), index + 3
+        if not is_go_identifier(name):
+            return None
+        end = index + 1
+        bound = any(name in scope for _, scope in self._scopes)
+        if go.text(end) != ".":
+            return None if bound else (GoFunction(self.package, name), end)
+        receiver = self._lookup(name)
+        if not bound and name in self.local_imports and is_go_identifier(member := go.text(end + 1)):
+            return GoFunction(self.local_imports[name], member), end + 2
+        while isinstance(receiver, Resource) and go.text(end) == "." and is_go_identifier(member := go.text(end + 1)):
+            end += 2
+            if go.text(end) != ".":
+                return GoFunction(receiver.package, f"{receiver.name}.{member}"), end
+            receiver = self._fields.get((receiver, member))
         return None
+
+    def _callee(self, index: int) -> tuple[GoFunction, int] | None:
+        ref = self._function_ref(index)
+        return ref if ref and self.go.text(ref[1]) == "(" else None
+
+    def _handler(self, args: list[tuple[int, int]], path_arg: int) -> str:
+        if not self._trace or len(args) != path_arg + 2:
+            return ""
+        start, end = args[path_arg + 1]
+        ref = self._function_ref(start)
+        return ref[0].node_id() if ref and ref[1] == end else ""
 
     def _call_result(self, function: GoFunction, index: int) -> Binding:
         result = self._returns.get(function)
@@ -306,8 +357,13 @@ class GoWebFile:
                 if isinstance(router, Router) and stop == end:
                     self.registrations.append(Registration(function, argument, router))
 
-    def collect(self, returns: dict[GoFunction, str | Resource]) -> None:
+    def collect(
+        self, returns: dict[GoFunction, str | Resource],
+        fields: dict[tuple[Resource, str], Resource] | None = None,
+    ) -> None:
         self._returns = returns
+        self._trace = fields is not None
+        self._fields = fields if fields is not None else {}
         go = self.go
         for i, token in enumerate(go.tokens):
             word = token.text
@@ -336,7 +392,10 @@ class GoWebFile:
                 value, _ = self._value(i + 1)
                 if isinstance(value, Router):
                     self.factories[function].add(value.owner)
-            elif go.text(i - 1) != "." and (next_word := go.text(i + 1)) in (".", "(") and is_go_identifier(word):
+            elif go.text(i - 1) not in (".", "func") and (next_word := go.text(i + 1)) in (".", "(") and is_go_identifier(word):
+                if self._trace and self._functions and (caller := self._functions[-1][1]):
+                    if (callee := self._callee(i)) and caller != callee[0]:
+                        self.calls.append(GoCall(caller.node_id(), callee[0].node_id(), Location(self.rel, token.line)))
                 router = self._lookup(word)
                 if not router and self.imports.get(word) == "http" and go.text(i + 2) in ("Handle", "HandleFunc"):
                     router = self._new_router(i, "http")
@@ -410,7 +469,7 @@ class GoWebFile:
             if match:
                 verb = match["method"] or "ANY"
                 path = match["path"].removesuffix("{$}")
-                self.routes[router.owner].append(Endpoint(verb, path, line))
+                self.routes[router.owner].append(Endpoint(verb, path, line, self._handler(args, 0)))
             return
         if (framework, method) in {
             ("gin", "Handle"), ("chi", "Method"), ("chi", "MethodFunc"), ("echo", "Add"),
@@ -434,7 +493,8 @@ class GoWebFile:
             return
         if len(args) > path_arg and (path := go.string(*args[path_arg])) is not None:
             path = _with_prefix(router.prefix, path)
-            self.routes[router.owner].extend(Endpoint(verb, path, line) for verb in verbs if verb)
+            handler = self._handler(args, path_arg)
+            self.routes[router.owner].extend(Endpoint(verb, path, line, handler) for verb in verbs if verb)
 
 
 class GoWebAdapter:
@@ -443,7 +503,9 @@ class GoWebAdapter:
     def detect(self, files: DiscoveredFiles, cache: FileCache) -> bool:
         return bool(files.go_files)
 
-    def extract_facts(self, files: DiscoveredFiles, root: Path, cache: FileCache, config: ProjectConfig) -> LayerFacts:
+    def extract_facts(
+        self, files: DiscoveredFiles, root: Path, cache: FileCache, config: ProjectConfig, *, trace: bool = False,
+    ) -> LayerFacts:
         facts = LayerFacts()
         owners: set[RouterId] = set()
         routes: dict[RouterId, list[Endpoint]] = {}
@@ -452,7 +514,7 @@ class GoWebAdapter:
         parameters: dict[tuple[GoFunction, int], Router] = {}
         registrations: list[Registration] = []
         sources = {rel_path(fp, root): cache.read_go(fp) for fp in files.go_files}
-        if not any(_framework(item.path) for go in sources.values() for item in go.imports):
+        if not trace and not any(_framework(item.path) for go in sources.values() for item in go.imports):
             return facts
         package_names = {posixpath.dirname(rel): go.text(1) for rel, go in sources.items() if go.text(0) == "package"}
         packages = _package_imports(files, root, cache, set(package_names))
@@ -460,8 +522,18 @@ class GoWebAdapter:
         returns: dict[GoFunction, str | Resource] = {}
         for module in modules:
             returns.update(module.return_types())
+        fields = None
+        if trace:
+            fields = {}
+            for module in modules:
+                fields.update(module.field_types())
+                for decl in module._declarations.values():
+                    node = GoFunction(module.package, decl.name).node_id()
+                    loc = Location(module.rel, module.go.tokens[decl.start].line)
+                    facts.go_definitions.setdefault(node, []).append(loc)
         for module in modules:
-            module.collect(returns)
+            module.collect(returns, fields)
+            facts.go_calls.extend(module.calls)
             owners.update(module.routers)
             routes.update(module.routes)
             mounts.extend(module.mounts)
@@ -502,6 +574,7 @@ class GoWebAdapter:
                     path = _with_prefix(prefix, route.path)
                     facts.routes.append(RouteDef(
                         route.method, path, normalize_api_path(path), rel, route.line, services[rel], mount_unresolved,
+                        go_handler=route.handler,
                     ))
                 stack.extend(
                     (child, join_url_prefix(prefix, subpath), ancestors | {owner})

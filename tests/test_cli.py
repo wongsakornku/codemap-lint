@@ -23,6 +23,141 @@ class CLITests(FakeRepoTestCase):
             env=env,
         )
 
+    def test_trace_both_directions_for_chi_route(self) -> None:
+        self.write("go.mod", "module example.com/project\n")
+        self.write("api/router.go", '''
+            package api
+            import (
+                "github.com/go-chi/chi/v5"
+                scans "example.com/project/scanner"
+            )
+            type Server struct { scanner *scans.Service }
+            func Router() chi.Router {
+                s := &Server{}
+                r := chi.NewRouter()
+                r.Route("/api", func(r chi.Router) {
+                    r.With(guard).Post("/scan", s.handleScan)
+                })
+                return r
+            }
+        ''')
+        self.write("api/handlers.go", '''
+            package api
+            func (s *Server) handleScan() {
+                s.scanner.Scan()
+            }
+        ''')
+        for directory in ("scanner", "other"):
+            self.write(f"{directory}/service.go", f"package {directory}\ntype Service struct{{}}\nfunc (*Service) Scan() {{}}\n")
+        self.write("web/client.ts", '''
+            export function scanProjectSql() {
+                return fetch("/api/scan", { method: "POST" });
+            }
+        ''')
+        self.write("web/view.tsx", '''
+            import { scanProjectSql } from "./client";
+            export function ProjectScanner() {
+                const handleScan = () => { scanProjectSql(); };
+                const unrelated = () => { /* scanProjectSql(); */ };
+                return <button onClick={handleScan}>Scan</button>;
+            }
+        ''')
+        result = self._run_cli("--trace", "/api/scan", "--direction", "both", "--depth", "2", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        trace = json.loads(result.stdout)
+        self.assertEqual(trace["direction"], "both")
+        handler, = trace["chains"][0]["children"]
+        self.assertEqual((handler["label"], handler["file"], handler["line"]), ("Server.handleScan", "api/handlers.go", 2))
+        service, = handler["children"]
+        self.assertEqual((service["label"], service["file"], service["line"]), ("Service.Scan", "scanner/service.go", 3))
+        client, = trace["upstream_chains"][0]["children"]
+        view, = client["children"]
+        self.assertEqual((client["label"], view["label"]), ("scanProjectSql", "handleScan"))
+        path = self._run_cli("--trace", view["node"], "--to", service["node"], "--json")
+        self.assertEqual(path.returncode, 0, path.stdout + path.stderr)
+        self.assertEqual([edge["kind"] for edge in json.loads(path.stdout)["path"]], ["calls", "fetches", "handles", "calls"])
+
+    def test_sql_inventory_reports_inline_queries_and_stable_json_fields(self) -> None:
+        self.write("db/001.sql", 'CREATE TABLE orders (id INTEGER);\n')
+        self.write("api/queries.go", '''
+            package api
+            const label = "select an option from the menu"
+            const query = "SELECT id FROM orders WHERE id = ?"
+        ''')
+        self.write("web/queries.ts", 'const q = (id: number) => `SELECT id FROM orders WHERE id = ${id}`;\n')
+        self.write("web/queries.js", 'const q = "DELETE FROM orders WHERE id = ?";\n')
+        self.write("worker.py", '''
+            """SELECT id FROM documentation"""
+            static = "SELECT id FROM orders WHERE id = %s"
+            dynamic = f"SELECT id FROM orders WHERE id = {order_id}"
+            formatted = "SELECT id FROM %s WHERE id = 1" % table
+        ''')
+        self.write("jvm/Repo.java", 'class Repo { String q = """\nSELECT id FROM orders\n"""; }\n')
+        self.write("jvm/Repo.kt", 'val q = "SELECT id FROM $table WHERE id = $1"\n')
+        self.write(".gitignore", "ignored.sql\n")
+        self.write("ignored.sql", "DROP TABLE orders;\n")
+
+        result = self._run_cli("--sql", "--all", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["by_lang"], {"go": 1, "java": 1, "js": 1, "kotlin": 1, "python": 3, "sql": 1, "ts": 1})
+        self.assertEqual(data["by_kind"], {"ddl": 1, "delete": 1, "select": 7})
+        self.assertEqual(data["total"], 9)
+        self.assertNotIn("truncated", data)
+        self.assertEqual(data["items"][0], {
+            "file": "api/queries.go", "line": 3, "end_line": 3, "lang": "go", "source": "inline",
+            "kind": "select", "dynamic": False, "sql": "SELECT id FROM orders WHERE id = ?",
+        })
+        self.assertEqual([item["dynamic"] for item in data["items"] if item["lang"] == "python"], [False, True, True])
+        self.assertEqual([item["lang"] for item in data["items"] if item["dynamic"]], ["kotlin", "ts", "python", "python"])
+        java = next(item for item in data["items"] if item["lang"] == "java")
+        self.assertEqual((java["line"], java["end_line"]), (1, 3))
+
+    def test_sql_splits_mysql_migrations_and_inventory_filters_before_limiting(self) -> None:
+        self.write("db/schema.sql", '''
+            -- Migration for Orders
+            CREATE TABLE Orders (id INTEGER, note TEXT);
+            DELIMITER $$
+            CREATE TRIGGER before_insert BEFORE INSERT ON Orders FOR EACH ROW
+            BEGIN
+              SET NEW.note = 'a;b';
+            END$$
+            DELIMITER ;
+            INSERT INTO Orders (id, note) VALUES (1, 'a'';b');
+            ANALYZE TABLE Orders;
+            KILL QUERY 123;
+            SELECT a FROM Orders;
+        ''')
+        self.write(".codemap.toml", "[output]\nlimit = 1\n")
+
+        result = self._run_cli("--sql", "orders", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual((data["total"], data["truncated"], data["filter"]), (5, 4, "orders"))
+        self.assertEqual(data["by_kind"], {"analyze": 1, "ddl": 2, "insert": 1, "select": 1})
+        self.assertEqual(len(data["items"]), 1)
+
+        all_items = json.loads(self._run_cli("--sql", "--all", "--limit", "2", "--json").stdout)["items"]
+        self.assertEqual([item["kind"] for item in all_items], ["ddl", "ddl", "insert", "analyze", "kill", "select"])
+        self.assertEqual((all_items[1]["line"], all_items[1]["end_line"]), (4, 7))
+        self.assertTrue(all_items[1]["sql"].endswith("END"))
+        self.assertTrue(all(item["source"] == "file" and not item["dynamic"] for item in all_items))
+
+        empty = self._run_cli("--sql", "orders", "-s", "--json")
+        self.assertEqual(json.loads(empty.stdout), {
+            "total": 0, "by_lang": {}, "by_kind": {}, "items": [], "filter": "orders",
+        })
+        text = self._run_cli("--sql")
+        self.assertIn("# sql: 6 statement(s) (sql=6)", text.stdout)
+        self.assertIn("[ddl|sql] db/schema.sql:2", text.stdout)
+        self.assertIn("... +5 more", text.stdout)
+
+    def test_sql_rejects_incompatible_config_and_update_modes(self) -> None:
+        for args in (("--explain-config", "--sql"), ("update", "--sql")):
+            result = self._run_cli(*args, "--json")
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("error", json.loads(result.stdout))
+
     def test_route_search_reuses_tokens_and_refreshes_cross_file_mounts(self) -> None:
         mount = self.write("src/app.js", '''
             import express from "express";

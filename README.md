@@ -116,6 +116,13 @@ Traces a symbol, API route, DOM ID, config key, env var, or free-text string acr
 - When an API path search includes both routes and callers, each local request can show the routes that match its HTTP method and path. JSON includes these results in `route_trace`. Multiple matches are shown as candidates. The result includes a handler name and definition line where the framework adapter can resolve them.
 - If text output says `(no matches in scanned files)`, use `rg -n -F -- 'query' path/to/source` to search a specific directory or a file outside Codemap's scan.
 
+For an endpoint's call graph, run `codemap-lint --trace /api/orders --direction both --depth 2`.
+The upstream tree shows statically linked callers. The downstream tree follows named Go route handlers and
+calls on statically known receiver types, including fields whose types come from an imported local package.
+With `--json`, `chains` contains the downstream tree and `upstream_chains` contains the upstream tree for `both`.
+Choose `--direction downstream` (the default), `upstream`, or `both` for a tree.
+Use `--trace <start> --to <symbol>` for a single shortest path, without `--direction`.
+
 For Java and Kotlin, `--find` shows enclosing methods, inferred receiver types, and Reactor operators in source order. `--outline` includes operator line ranges, Kotlin data classes, and suspend functions. Search Maven artifact IDs to see direct dependencies and plugin source roots from each `pom.xml`.
 
 Use `--kind caller` with the receiver and method name joined by a dot to find matching Java and Kotlin call sites, including calls in tests.
@@ -188,6 +195,20 @@ Name matching includes word occurrences in Dart and Robot Framework source files
 codemap-lint --check-docs
 ```
 
+### 5. `--sql [filter]` — Find SQL in source and migrations
+
+Lists SQL statements in `.sql` files and SQL-shaped strings in Go, JavaScript, TypeScript, Python, Java, and Kotlin. The scan runs offline and reports file and line ranges, statement kind, and a `dynamic` hint for interpolation or concatenation. Review dynamic snippets in source because the scan does not resolve runtime values or validate SQL.
+
+```bash
+codemap-lint --sql
+codemap-lint --sql orders --limit 10
+codemap-lint --root path/to/project --sql --all --json
+```
+
+The optional filter matches SQL text, file paths, kinds, or languages. Use `-s` for case-sensitive filtering, `--limit N` for a capped list, and `--all` for the full inventory. JSON follows the `codemap-rs --sql` inventory shape with `total`, `by_kind`, `by_lang`, and `items`, plus `truncated` when the output limit is reached. Counts describe all matches before the limit is applied.
+
+Run `--sql`, `--find`, and `--check` in separate invocations. If combined, `--sql` takes precedence over `--find`, `--check`, and `--trace`.
+
 ---
 
 ## Quick Setup for AI Agents
@@ -198,11 +219,13 @@ Choose a starting point based on what the project contains.
 | --- | --- |
 | Backend only | Find the route, then search each handler or callee by name. In Java and Kotlin, keep the default output to see typed receiver calls under `[java_contexts]` where available. |
 | UI only | Find the full name of a JS/TS handler or service method to see its definition, callers, and requests extracted from its body. Inspect the client configuration if the origin is unresolved. |
-| Full stack | Start at either end. Search the request path to see local route and caller candidates, then verify the HTTP method and handler in source. |
+| Full stack | For a known endpoint, use `--trace <path> --direction both --depth 2` to locate client callers and server handlers. Use `--find <path>` when you need HTTP method and route match candidates. |
+| SQL inventory | Use `--sql [filter] --limit 10` to locate statements, then read the source around dynamic fragments to see how they are assembled. |
 
 ```sh
 codemap-lint --find loadOrders --exact --kind definition --kind caller --limit 8
-codemap-lint --find '/api/orders' --exact --kind route --kind caller --limit 8
+codemap-lint --trace '/api/orders' --direction both --depth 2
+codemap-lint --sql orders --limit 10
 ```
 
 Open the relevant spans with `--outline` and read the source to confirm each connection. If a result is empty or a connection is missing, search the specific source directory with `rg -n -F`. Broaden a truncated result with `--all` only when you need the remaining locations.

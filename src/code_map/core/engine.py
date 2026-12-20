@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import re
 import sys
-from collections import defaultdict
-from dataclasses import replace
+from collections import Counter, defaultdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -233,6 +233,10 @@ class CodeMapEngine:
                     self.cache,
                     self.config,
                     route_literals=route_literals,
+                )
+            elif mode == "trace" and adapter_name == "go_web":
+                _merge_guarded(
+                    adapter_name, adapter.extract_facts, discovered, self.root, self.cache, self.config, trace=True,
                 )
             else:
                 _merge_guarded(adapter_name, adapter.extract_facts, discovered, self.root, self.cache, self.config)
@@ -475,6 +479,35 @@ class CodeMapEngine:
                     facts.diagnostics.append(rel_diag)
         return facts
 
+    def extract_sql(
+        self, query: str = "", *, limit: int = DEFAULT_OUTPUT_LIMIT, case_sensitive: bool = False,
+    ) -> dict[str, Any]:
+        """Inventory SQL statements found in project files and source literals."""
+        from code_map.parsers.sql import iter_sql
+
+        self.cache.clear()
+        snippets = iter_sql(self._discover(), self.root, self.cache)
+        if query:
+            needle = query if case_sensitive else query.casefold()
+            snippets = (
+                item for item in snippets
+                if any(needle in (value if case_sensitive else value.casefold())
+                       for value in (item.sql, item.file, item.kind, item.lang))
+            )
+        items = sorted(snippets, key=lambda item: (item.file, item.line, item.end_line))
+        shown = items[:limit] if limit else items
+        result: dict[str, Any] = {
+            "total": len(items),
+            "by_lang": dict(sorted(Counter(item.lang for item in items).items())),
+            "by_kind": dict(sorted(Counter(item.kind for item in items).items())),
+            "items": [asdict(item) for item in shown],
+        }
+        if query:
+            result["filter"] = query
+        if len(shown) < len(items):
+            result["truncated"] = len(items) - len(shown)
+        return result
+
     def outline(self, filepath: str) -> dict[str, Any]:
         """Return compact structural outline (symbols + line ranges) for a file."""
         self.cache.clear()
@@ -685,16 +718,18 @@ class CodeMapEngine:
                         best = cand
             return {"start": start, "to": to, "found": best is not None, "path": best or []}
 
-        chains = [
-            walk_chain(graph, nid, max_depth=max_depth, direction=direction)
-            for nid in starts
-        ]
-        return {
+        primary = "upstream" if direction == "upstream" else "downstream"
+        result = {
             "start": start,
             "direction": direction,
             "max_depth": max_depth,
-            "chains": chains,
+            "chains": [walk_chain(graph, nid, max_depth=max_depth, direction=primary) for nid in starts],
         }
+        if direction == "both":
+            result["upstream_chains"] = [
+                walk_chain(graph, nid, max_depth=max_depth, direction="upstream") for nid in starts
+            ]
+        return result
 
     def doctor(self) -> dict[str, Any]:
         """Inspect project discovery, active adapters/plugins, config, cache, and diagnostics."""

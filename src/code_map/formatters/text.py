@@ -50,6 +50,31 @@ def format_outline(res: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_sql(res: dict[str, Any]) -> str:
+    header = f"# sql: {res['total']} statement(s)"
+    if query := res.get("filter"):
+        header += f" [filter: {query}]"
+    if res["by_lang"]:
+        header += " (" + ", ".join(f"{lang}={count}" for lang, count in res["by_lang"].items()) + ")"
+    if not res["total"]:
+        return header + "\n  (no SQL statements found)"
+
+    lines = [header]
+    for item in res["items"]:
+        loc = f"{item['file']}:{item['line']}"
+        if item["end_line"] > item["line"]:
+            loc += f"-{item['end_line']}"
+        dynamic = " [dynamic]" if item["dynamic"] else ""
+        lines.append(f"  [{item['kind']}|{item['lang']}] {loc}{dynamic}")
+        sql_lines = item["sql"].splitlines()
+        lines.extend(f"    {line}" for line in sql_lines[:6])
+        if len(sql_lines) > 6:
+            lines.append(f"    ... (+{len(sql_lines) - 6} more lines)")
+    if truncated := res.get("truncated"):
+        lines.append(f"... +{truncated} more (use --all to show all)")
+    return "\n".join(lines)
+
+
 def format_find(res: dict[str, Any], limit: int = DEFAULT_OUTPUT_LIMIT) -> str:
     lines = [f"# find: {res['query']}"]
     if res.get("error"):
@@ -524,8 +549,17 @@ def format_trace(res: dict[str, Any]) -> str:
         for child in node.get("children", ()):
             _walk_lines(child, indent + 1)
 
+    direction = res.get("direction", "downstream")
+    if direction == "both":
+        lines.append("Downstream")
+    elif direction == "upstream":
+        lines.append("Upstream")
     for chain in res.get("chains", ()):
         _walk_lines(chain, 1)
+    if direction == "both":
+        lines.append("Upstream")
+        for chain in res.get("upstream_chains", ()):
+            _walk_lines(chain, 1)
     return "\n".join(lines)
 
 
