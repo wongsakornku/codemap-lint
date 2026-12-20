@@ -13,3 +13,4 @@ venv/
 .coverage
 htmlcov/
 plan/
+/presentation/
