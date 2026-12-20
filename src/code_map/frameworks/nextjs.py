@@ -10,12 +10,71 @@ from code_map.core.constants import DEFAULT_API_PREFIXES, HTTP_VERBS
 from code_map.core.models import DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import normalize_api_path
-from code_map.parsers.js_source import JSSource, is_identifier
+from code_map.parsers.js_source import JSSource, LiteralPositions, Token, is_identifier
 
 PAGES_API_RE = re.compile(r"(?:^|/)pages/(api/.+)(?<!\.d)\.(?:tsx?|jsx?|mjs)$")
 NEXT_ROUTE_FILE_RE = re.compile(r"(?:^|/)app/(?:(.+)/)?route\.(?:ts|tsx|js|mjs)$")
 _HTTP_VERBS = HTTP_VERBS
 _ROUTE_GROUP_RE = re.compile(r"^\([^)]+\)$")
+_CONFIG_NAMES = {f"next.config.{ext}" for ext in ("js", "mjs", "ts", "cjs", "mts", "cts")}
+
+
+def _rewrite_body(js: JSSource, start: int) -> int | None:
+    property_value = js.text(start) == ":"
+    if property_value:
+        start += 1
+        start += js.text(start) == "async"
+    function_style = not property_value or js.text(start) == "function"
+    start += js.text(start) == "function"
+    if js.text(start) != "(":
+        return None
+    if (close := js.closes.get(start)) is None:
+        return None
+    index = close + 1
+    typed = js.text(index) == ":"
+    angle_depth = 0
+    while index < len(js.tokens):
+        word = js.text(index)
+        if angle_depth == 0:
+            if not function_style and word == "=>":
+                opening = index + 1
+                return opening if js.text(opening) in ("{", "[", "(") else None
+            if function_style and word == "{":
+                if not typed or js.text(js.closes.get(index, index) + 1) not in ("[", "|", "&", "{"):
+                    return index
+            if word in (";", ",", "}"):
+                break
+        angle_depth += (word == "<") - (word == ">" and angle_depth > 0)
+        index = js.closes.get(index, index) + 1
+    return None
+
+
+def _rewrites(js: JSSource) -> Iterator[tuple[Token, Token]]:
+    for i, token in enumerate(js.tokens):
+        if token.text != "rewrites" or js.text(i - 1) == ".":
+            continue
+        if (body := _rewrite_body(js, i + 1)) is None:
+            continue
+        for index in range(body, js.closes.get(body, body)):
+            props = js.properties(index)
+            if "source" not in props or "destination" not in props:
+                continue
+            source = js.literal(props["source"])
+            destination = js.literal(props["destination"], template=True)
+            if source and destination:
+                yield source, destination
+
+
+def _rewrite_prefix(path: str) -> str:
+    segments = []
+    path = path.strip()
+    if path.startswith("/"):
+        for segment in path.split("/"):
+            if any(char in segment for char in ":*(["):
+                break
+            if segment:
+                segments.append(segment)
+    return "/" + "/".join(segments) if segments else ""
 
 
 def nextjs_route_path(rel: str, api_prefixes: tuple[str, ...] = DEFAULT_API_PREFIXES) -> str | None:
@@ -109,7 +168,7 @@ class NextJSAdapter:
     def detect(self, files: DiscoveredFiles, cache: FileCache) -> bool:
         for fp in files.ts_files + files.js_non_vendor_files:
             path = fp.replace("\\", "/")
-            if NEXT_ROUTE_FILE_RE.search(path) or PAGES_API_RE.search(path):
+            if Path(path).name in _CONFIG_NAMES or NEXT_ROUTE_FILE_RE.search(path) or PAGES_API_RE.search(path):
                 return True
         return False
 
@@ -119,12 +178,22 @@ class NextJSAdapter:
         root: Path,
         cache: FileCache,
         config: ProjectConfig,
+        *,
+        route_literals: dict[str, LiteralPositions] | None = None,
     ) -> LayerFacts:
         facts = LayerFacts()
         if not self.detect(files, cache):
             return facts
         for fp in files.ts_files + files.js_non_vendor_files:
             rel = rel_path(fp, root)
+            if Path(rel).name in _CONFIG_NAMES and "rewrites" in cache.read_text(fp):
+                for source, destination in _rewrites(cache.read_js(fp)):
+                    if prefix := _rewrite_prefix(source.literal() or ""):
+                        facts.proxy_prefixes.add(prefix)
+                    if route_literals is not None:
+                        literals = route_literals.setdefault(rel, {})
+                        for token in (source, destination):
+                            literals.setdefault(token.line, set()).add(token.column)
             url_path = nextjs_route_path(rel, config.api_prefixes)
             if not url_path:
                 continue

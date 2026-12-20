@@ -6,6 +6,21 @@ from tests.helpers import FakeRepoTestCase
 
 
 class NextJSIntegrationTests(FakeRepoTestCase):
+    def test_rewrite_config_literals_are_not_requests(self) -> None:
+        self.write("next.config.ts", """
+            const origin = process.env.API_ORIGIN;
+            export default {
+              async rewrites() {
+                return [{source: '/api/v1/:path*', destination: `${origin}/api/v1/:path*`}];
+              },
+            };
+        """)
+        self.write("client.ts", "fetch('/api/v1/orders');\nfetch('/api/other');\n")
+        report = CodeMapEngine(self.root).check()
+        self.assertEqual([item["raw"] for item in report["proxied_fetches"]], ["/api/v1/orders"])
+        self.assertEqual([item["raw"] for item in report["unmapped_fetches"]], ["/api/other"])
+        self.assertEqual(report["unresolved_api_origins"], [])
+
     def test_route_exports_ignore_comments_and_handle_multiline_aliases(self) -> None:
         self.write("app/api/orders/route.ts", """
             /*

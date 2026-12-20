@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from code_map.core.models import OutlineItem
 from code_map.discovery import rel_path
 
 if TYPE_CHECKING:
@@ -31,6 +32,16 @@ _DDL = re.compile(
     r"(?:TABLE|INDEX|VIEW|TRIGGER|SCHEMA|DATABASE|PROCEDURE|FUNCTION|EVENT)\b|TRUNCATE\s+TABLE\b)",
     re.I,
 )
+_SQL_IDENTIFIER = r'`(?:``|[^`])*`|"(?:""|[^"])*"|\[(?:[^\]])+\]|[\w$]+'
+_DDL_HEADER = re.compile(
+    r"(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:TEMP(?:ORARY)?\s+)?"
+    r"(?P<object>TABLE|VIEW|TRIGGER)|(?:UNIQUE\s+)?(?P<index>INDEX))"
+    r"|(?P<alter>ALTER)\s+TABLE)\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    rf"(?P<name>(?:{_SQL_IDENTIFIER})(?:\s*\.\s*(?:{_SQL_IDENTIFIER}))*)",
+    re.I,
+)
+_IDENTIFIER_PART = re.compile(_SQL_IDENTIFIER)
+_TRANSACTION_MODE = r"(?:READ\s+(?:ONLY|WRITE)|WITH\s+CONSISTENT\s+SNAPSHOT)"
 _SQL_KINDS = {
     "explain": r"EXPLAIN\s+(?:\(|(?:ANALYZE|FORMAT|SELECT|WITH|INSERT|UPDATE|DELETE|TABLE|QUERY)\b)",
     "insert": r"(?:INSERT\s+(?:(?:OR\s+\w+|IGNORE)\s+)?|REPLACE\s+)INTO\b",
@@ -38,6 +49,7 @@ _SQL_KINDS = {
     "delete": r"DELETE\s+FROM\b",
     "analyze": r"ANALYZE\s+(?:(?:LOCAL|NO_WRITE_TO_BINLOG)\s+)?(?:TABLE\s+\S|FORMAT\s*=\s*JSON\b)",
     "kill": r"KILL\s+(?:QUERY|CONNECTION)\s+(?:\d|[%?:$]|\{)",
+    "transaction": rf"START\s+TRANSACTION(?:\s+{_TRANSACTION_MODE}(?:\s*,\s*{_TRANSACTION_MODE})*)?\s*(?:;|$)",
 }
 _KIND_PATTERNS = {kind: re.compile(pattern, re.I) for kind, pattern in _SQL_KINDS.items()}
 _SELECT = re.compile(r"SELECT\b", re.I)
@@ -135,13 +147,35 @@ def _statement_spans(text: str) -> Iterator[tuple[int, int]]:
         yield start, len(text)
 
 
-def _file_sql(rel: str, text: str) -> Iterator[SqlSnippet]:
+def _located_statements(text: str) -> Iterator[tuple[str, int, int]]:
     newline_offsets = [match.start() for match in re.finditer("\n", text)]
     for start, end in _statement_spans(text):
         sql = text[start:end].rstrip()
+        first = bisect_right(newline_offsets, start) + 1
+        last = bisect_right(newline_offsets, start + len(sql) - 1) + 1
+        yield sql, first, last
+
+
+def outline_sql(text: str) -> list[OutlineItem]:
+    items = []
+    for sql, first, last in _located_statements(text):
+        if match := _DDL_HEADER.match(sql):
+            kind = (match["object"] or match["index"] or match["alter"]).lower()
+            parts = []
+            for part in _IDENTIFIER_PART.findall(match["name"]):
+                if part.startswith("["):
+                    part = part[1:-1]
+                elif part[0] in '`"':
+                    quote = part[0]
+                    part = part[1:-1].replace(quote * 2, quote)
+                parts.append(part)
+            items.append(OutlineItem(kind, ".".join(parts), first, last))
+    return items
+
+
+def _file_sql(rel: str, text: str) -> Iterator[SqlSnippet]:
+    for sql, first, last in _located_statements(text):
         if kind := _classify(sql, sql_file=True):
-            first = bisect_right(newline_offsets, start) + 1
-            last = bisect_right(newline_offsets, start + len(sql) - 1) + 1
             yield SqlSnippet(rel, first, last, kind, "sql", "file", False, sql)
 
 

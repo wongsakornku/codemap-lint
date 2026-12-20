@@ -224,7 +224,7 @@ class CodeMapEngine:
                     route_literals=route_literals,
                     hono_files=hono_files,
                 )
-            elif mode in ("check", "find", "trace") and adapter_name in ("vite", "tanstack"):
+            elif mode in ("check", "find", "trace") and adapter_name in ("vite", "tanstack", "nextjs"):
                 _merge_guarded(
                     adapter_name,
                     adapter.extract_facts,
@@ -370,6 +370,14 @@ class CodeMapEngine:
                     if (r := rel_path(fp, self.root)) in axios_imports or r in http_imports or _has_needle(fp)
                 ]
                 go_files = [fp for fp in go_files if _has_needle(fp)]
+                # A Go env key can appear at the call site in a different file from its reader.
+                go_dirs = {Path(fp).parent for fp in go_files}
+                go_matches = set(go_files)
+                go_files.extend(
+                    fp for fp in discovered.go_files
+                    if fp not in go_matches and Path(fp).parent in go_dirs
+                    and any(name in self.cache.read_text(fp) for name in ("Getenv", "LookupEnv"))
+                )
                 env_files = [fp for fp in env_files if _has_needle(fp)]
                 shell_files = [fp for fp in shell_files if _has_needle(fp)]
                 html_targets = [fp for fp in html_targets if _has_needle(fp)]
@@ -566,6 +574,10 @@ class CodeMapEngine:
             from code_map.parsers.go_lang import outline_go
 
             items = outline_go(lines)
+        elif rel.endswith(".sql"):
+            from code_map.parsers.sql import outline_sql
+
+            items = outline_sql(self.cache.read_text(str(abs_path)))
         else:
             from code_map.frameworks.nextjs import nextjs_route_path
             from code_map.frameworks.node_web import (

@@ -11,6 +11,7 @@ Run the checkout with `PYTHONPATH=src python -m code_map`.
 - For a known endpoint, use `--trace <path> --direction both --depth 2` to follow local client callers and server handlers. Go tracing follows named handlers and calls on statically known receiver types. Open the reported source locations to confirm the chain. Use `--find <path>` when you need route and caller matches.
 - `--trace` defaults to downstream. With `--direction both --json`, `chains` holds downstream trees and `upstream_chains` holds upstream trees. Use `--trace <start> --to <symbol>` for a shortest path.
 - `--sql [filter]` inventories `.sql` files and SQL-shaped strings in Go, JavaScript, TypeScript, Python, Java, and Kotlin offline. Use `--limit N` for a short list or `--all --json` for the full inventory. The optional filter matches text, path, kind, or language. Use `-s` for case-sensitive matching. Check the source for items marked `dynamic`.
+- Use `--outline <file.sql>` for DDL names and line ranges in migrations. Use `--sql transaction` to locate MySQL `START TRANSACTION` statements.
 - Run SQL extraction, symbol search, and wiring checks as separate commands. With combined flags, the SQL mode takes precedence over `--find`, `--trace`, and `--check`.
 
 ## Verification

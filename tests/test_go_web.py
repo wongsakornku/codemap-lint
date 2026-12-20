@@ -219,6 +219,26 @@ class GoIntegrationTests(FakeRepoTestCase):
         self.assertEqual(result["env"]["ORDERS_TOKEN"]["reads"], [{"file": "gin.go", "line": 14}])
         self.assertFalse(engine.find("/api/decoy", exact=True).get("routes"))
 
+    def test_env_helper_resolves_literal_keys_within_its_package(self) -> None:
+        self.write("config/env.go", '''
+            package config
+            import system "os"
+            func readInt(fallback int, key string) int {
+                if _, ok := system.LookupEnv(key); ok { return 0 }
+                return fallback
+            }
+        ''')
+        self.write("config/load.go", 'package config\nvar limit = readInt(10, "JOB_LIMIT")\n')
+        self.write("config/load_test.go", 'package config_test\nvar limit = readInt(10, "EXTERNAL_TEST")\n')
+        self.write("other/env.go", 'package other\nvar limit = readInt(10, "OTHER_PACKAGE")\n')
+        self.write(".env.example", "JOB_LIMIT=\nEXTERNAL_TEST=\nOTHER_PACKAGE=\n")
+        engine = CodeMapEngine(self.root)
+        report = engine.check()
+        self.assertEqual(report["unused_env_example"], ["EXTERNAL_TEST", "OTHER_PACKAGE"])
+        self.assertEqual(report["undeclared_env_reads"], [])
+        self.assertEqual(engine.find("JOB_LIMIT", exact=True)["env"]["JOB_LIMIT"]["reads"],
+                         [{"file": "config/load.go", "line": 2}])
+
     def test_go_module_routes_follow_imported_factories_and_router_arguments(self) -> None:
         self.write("go.mod", "module example.test/catalog\n")
         self.write(

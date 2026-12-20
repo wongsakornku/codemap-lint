@@ -329,6 +329,14 @@ def find_go_symbols(
 
 def extract_go_facts(go_files: list[str], root: Path, cache: FileCache) -> LayerFacts:
     facts = LayerFacts()
+    wrappers: dict[Path, dict[str, dict[str, set[int]]]] = defaultdict(dict)
+
+    def record(key: str, file: str, line: int) -> None:
+        location = Location(file, line)
+        locations = facts.env_reads.setdefault(key, [])
+        if location not in locations:
+            locations.append(location)
+
     for fp in go_files:
         src = cache.read_text(fp)
         if "Getenv" not in src and "LookupEnv" not in src:
@@ -336,14 +344,50 @@ def extract_go_facts(go_files: list[str], root: Path, cache: FileCache) -> Layer
         go = cache.read_go(fp)
         aliases = {item.alias for item in go.imports if item.path == "os" and item.alias != "_"}
         rel = rel_path(fp, root)
-        reads: dict[str, set[int]] = defaultdict(set)
+        forwarded = []
         for i, token in enumerate(go.tokens):
             if token.text not in ("Getenv", "LookupEnv") or go.text(i + 1) != "(":
                 continue
             receiver = go.text(i - 2) if go.text(i - 1) == "." else "."
             if receiver in aliases:
                 args = go.parts(i + 1)
-                if len(args) == 1 and (key := go.string(*args[0])) and token.line not in reads[key]:
-                    reads[key].add(token.line)
-                    facts.env_reads.setdefault(key, []).append(Location(rel, token.line))
+                if len(args) != 1:
+                    continue
+                if key := go.string(*args[0]):
+                    record(key, rel, token.line)
+                elif args[0][1] == args[0][0] + 1 and is_go_identifier(go.text(args[0][0])):
+                    forwarded.append((i, go.text(args[0][0])))
+        if not forwarded:
+            continue
+        for decl in go.declarations():
+            if decl.kind != "fn":
+                continue
+            parameters = decl.name_index + 1
+            if go.text(parameters) == "[":
+                parameters = go.closes[parameters] + 1
+            if (body := go.function_body(parameters)) is None:
+                continue
+            keys = {key for index, key in forwarded if body < index < decl.end}
+            for number, (start, end) in enumerate(go.parts(parameters)):
+                if end == start + 2 and go.text(start + 1) == "string" and go.text(start) in keys:
+                    package = wrappers[Path(fp).parent].setdefault(go.text(1), {})
+                    package.setdefault(decl.name, set()).add(number)
+
+    # Resolve one hop through named functions in the same Go package.
+    if not wrappers:
+        return facts
+    for fp in go_files:
+        packages = wrappers.get(Path(fp).parent)
+        if not packages:
+            continue
+        go = cache.read_go(fp)
+        group = packages.get(go.text(1), {})
+        rel = rel_path(fp, root)
+        for i, token in enumerate(go.tokens):
+            if token.text not in group or go.text(i - 1) in (".", "func") or go.text(i + 1) != "(":
+                continue
+            args = go.parts(i + 1)
+            for number in group[token.text]:
+                if number < len(args) and (key := go.string(*args[number])):
+                    record(key, rel, token.line)
     return facts

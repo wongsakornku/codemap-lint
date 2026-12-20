@@ -152,6 +152,26 @@ class CLITests(FakeRepoTestCase):
         self.assertIn("[ddl|sql] db/schema.sql:2", text.stdout)
         self.assertIn("... +5 more", text.stdout)
 
+        outline = json.loads(self._run_cli("--outline", "db/schema.sql", "--json").stdout)
+        self.assertNotIn("parser_fallback", outline)
+        self.assertEqual(outline["items"], [
+            {"kind": "table", "name": "Orders", "lines": "2"},
+            {"kind": "trigger", "name": "before_insert", "lines": "4-7"},
+        ])
+
+    def test_sql_inventory_extracts_mysql_transaction_modes(self) -> None:
+        self.write("transactions.go", '''
+            package db
+            const single = "START TRANSACTION READ ONLY"
+            const combined = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"
+            const label = "Start transaction processing now"
+        ''')
+        result = self._run_cli("--sql", "--all", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["by_kind"], {"transaction": 2})
+        self.assertEqual([item["line"] for item in data["items"]], [2, 3])
+
     def test_sql_rejects_incompatible_config_and_update_modes(self) -> None:
         for args in (("--explain-config", "--sql"), ("update", "--sql")):
             result = self._run_cli(*args, "--json")
