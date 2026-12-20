@@ -117,17 +117,11 @@ Drop the snippet from [AI Agent Templates](docs/agent-templates.md) into `CLAUDE
 
 ## Why `codemap-lint`?
 
-Designed to sit alongside—not replace—heavier AST graphs and module-boundary linters.
-
-| Capability | **codemap-lint** | **CodeGraph** | **Aider Repo Map** | **import-linter / ArchUnit** |
-| :--- | :---: | :---: | :---: | :---: |
-| **Primary goal** | Cross-layer wiring, doc drift & fast outline | Deep AST call-graph & impact queries via MCP | Rank & summarize symbols for LLM context | Enforce module import boundaries |
-| **Dependencies** | **None** (Python 3.11+ stdlib) | Standalone binary / runtime | `tree-sitter` & Python deps | Language-specific package |
-| **Cache / Index required** | **No** (live scan) | Yes (local index DB + watcher) | Built per session | Generally no |
-| **Typical scan speed** | **~70–160 ms** | Sub-second after initial index | Depends on repo size | Fast (single-language) |
-| **Cross-layer string bridges** | **Yes** | Limited (AST symbols) | No | No (imports only) |
-| **Docs vs. code drift (`--check-docs`)** | **Yes** | No | No | No |
-| **CI exit-code gating (`--check`)** | **Yes** | No | No | Yes |
+- **Zero dependencies, zero setup:** Pure Python 3.11+ standard library—no database, native extensions, or background indexing daemon. Run immediately with `uvx codemap-lint --check`.
+- **Fast live scans (~70–160 ms):** Always reads your current files directly, so results are never stale after rapid edits or branch switches.
+- **Catches broken string bridges:** Verifies cross-layer contracts that compilers and import linters miss—API routes vs. `fetch`/Axios/HTMX/Thymeleaf/JSP calls, HTTP methods, HTML `#id` / `hx-target` hooks, inline event handlers, and env/Spring config keys.
+- **Built for AI coding agents & CI:** Save context tokens with `--outline`, trace blast radius with `--diff` and `--trace`, catch stale docs with `--check-docs`, and gate merges with `--check` exit codes.
+- **Honest scan coverage:** Reports `scan_coverage` (`complete`, `partial`, or `unavailable`) with actionable next steps whenever dynamic routes, unresolved origins, or oversized files limit static analysis.
 
 ---
 
