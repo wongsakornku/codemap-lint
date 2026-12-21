@@ -403,7 +403,17 @@ def format_find(res: dict[str, Any], limit: int = DEFAULT_OUTPUT_LIMIT) -> str:
     if scan_cov := res.get("scan_coverage"):
         lines.append(_format_coverage_line(scan_cov))
     if trunc:
-        lines.append(f"Next: codemap-lint --find {res['query']} --all")
+        if res.get("routes"):
+            first_path = res["routes"][0]["path"]
+            lines.append(
+                f"Next: codemap-lint --trace {first_path} --direction both --depth 2"
+                f" · codemap-lint --find {res['query']} --kind route --kind caller"
+            )
+        else:
+            lines.append(
+                f"Next: codemap-lint --find {res['query']} --kind definition --kind caller"
+                " (--all includes docs/comments)"
+            )
     elif res.get("routes"):
         first_path = res["routes"][0]["path"]
         lines.append(f"Next: codemap-lint --trace {first_path} --direction both --depth 2")

@@ -15,7 +15,7 @@
 - **Unfamiliar or large file:** run `--outline <path>` (optional `--detail signatures` or `--detail docs`) before reading full source.
 - **Cross-layer routes, callers, or blast radius:** use `--find <query>`, `--trace <path> --direction both --depth 2`, or `--diff [REF]`. Open reported locations to confirm chains.
 - **In-progress changes:** start with `git diff --stat`, then `git diff -U2 -- <path>`.
-- **Keep output small:** use `--limit N`, `--kind`, `-q`, or `jq` on `--json` output. Run `--sql`, `--find`, `--trace`, and `--check` as separate commands (`--sql` overrides the others if combined).
+- **Keep output small:** prefer `--kind definition`, `--kind caller`, `--kind route`, or `--trace` over `--find ... --all` (which pulls in docs/comments via `[unclassified]`/`[other]`). Use `--limit N`, `-q`, or `jq` on `--json`, and run `--sql`, `--find`, `--trace`, and `--check` separately (`--sql` overrides the others).
 - **Large repeated scans:** pass `--parse-cache DIR` in a private local directory to reuse parsed facts.
 - **Tests:** iterate on the touched test file with `-f` (fail-fast) and `-k` first (e.g., `PYTHONPATH=src python -m unittest tests/test_cli.py -f`), then run the full suite once at the end.
 

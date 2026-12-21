@@ -181,6 +181,23 @@ class ConfigAndFormatterTests(FakeRepoTestCase):
         self.assertIn("[tests] (top 2 of 4 files, --all for all)", rendered)
         self.assertIn("showing 1 of 3", rendered)
         self.assertIn("README.md: (+2 more hits)", rendered)
+        self.assertIn(
+            "Next: codemap-lint --find helper --kind definition --kind caller (--all includes docs/comments)",
+            rendered,
+        )
+
+        with_routes = format_find(
+            {
+                "query": "/api/items",
+                "truncated": {"routes": 3},
+                "routes": [{"method": "GET", "path": "/api/items", "file": "app.py", "line": 10}],
+            }
+        )
+        self.assertIn(
+            "Next: codemap-lint --trace /api/items --direction both --depth 2"
+            " · codemap-lint --find /api/items --kind route --kind caller",
+            with_routes,
+        )
 
     def test_format_find_omits_method_bodies_when_many_contexts_match(self) -> None:
         def context(index: int) -> dict:
