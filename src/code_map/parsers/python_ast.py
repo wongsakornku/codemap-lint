@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 from pathlib import Path
 from typing import Any, Callable
 
-from code_map.core.cache import FileCache
+from code_map.core.cache import FileCache, atomic_write_text
 from code_map.core.constants import DEFAULT_OUTPUT_LIMIT, HTTP_VERBS
 from code_map.core.models import ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
@@ -157,6 +158,21 @@ def outline_python(
     return items
 
 
+def _symbol_line_scores(lines: list[str], needle: str) -> list[int]:
+    """Prefix sums for pruning statements when searching for an ASCII identifier.
+
+    Keep normalized identifiers, escaped strings and adjacent string literals.
+    Four quotes suffice for two literals, even across a line break.
+    """
+    scores = [0]
+    for line in lines:
+        if not line.isascii() or "\\" in line or needle in line.lower():
+            scores.append(scores[-1] + 4)
+        else:
+            scores.append(scores[-1] + line.count("'") + line.count('"'))
+    return scores
+
+
 def find_python_symbols(
     query: str,
     files: list[str],
@@ -216,6 +232,12 @@ def find_python_symbols(
             continue
         rel = rel_path(fp, root)
         src_lines = cache.read_lines(fp)
+        # splitlines() also splits on form feeds etc., unlike AST line numbers.
+        scores = None
+        if query.isascii() and word_pat and len(src_lines) >= 64:
+            source = cache.read_text(fp)
+            if len(src_lines) == source.count("\n") + (not source.endswith("\n")):
+                scores = _symbol_line_scores(src_lines, q)
 
         const_def_lines: set[tuple[int, str]] = set()
         for top in tree.body:
@@ -251,6 +273,15 @@ def find_python_symbols(
             node, cls_ctx = stack.pop()
             cls = node.__class__
             child_cls = cls_ctx
+            # Decorators precede a definition's lineno. Qualified class names
+            # can also match via the enclosing class, outside this statement.
+            if (
+                scores is not None and isinstance(node, ast.stmt) and node.end_lineno
+                and scores[node.end_lineno] - scores[node.lineno - 1] < 4
+                and not getattr(node, "decorator_list", None)
+                and not (cls_ctx and _match_name(cls_ctx))
+            ):
+                continue
 
             if cls in (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
                 body = node.body  # type: ignore[attr-defined]
@@ -392,7 +423,19 @@ def find_python_symbols(
                         seen_imports.add(isig)
                         imports.append({"name": label, "file": rel, "line": node.lineno})  # type: ignore[attr-defined]
 
-            if cls not in _LEAF_AST_NODES:
+            # Preserve iter_child_nodes order while avoiding field reflection
+            # and context nodes for common expressions.
+            if cls in _LEAF_AST_NODES:
+                continue
+            if cls is ast.Attribute or cls is ast.keyword or cls is ast.Expr:
+                stack.append((node.value, child_cls))
+            elif cls is ast.Call:
+                stack.append((node.func, child_cls))
+                for arg in node.args:
+                    stack.append((arg, child_cls))
+                for kw in node.keywords:
+                    stack.append((kw, child_cls))
+            else:
                 for child in iter_children(node):
                     stack.append((child, child_cls))
 
@@ -542,6 +585,59 @@ def _fn_reads_env_param(fn: ast.FunctionDef | ast.AsyncFunctionDef, param: str) 
     return False
 
 
+def _cached_python_rows(
+    fp: str,
+    cache: FileCache,
+    kind: str,
+    extract: Callable[[ast.Module], list[Any]],
+    valid_row: Callable[[Any], bool],
+) -> list[Any]:
+    entry = cache.python_wrapper_entry(fp, kind)
+    if entry is not None:
+        path, meta = entry
+        try:
+            stored_meta, rows = json.loads(path.read_bytes())
+            if stored_meta == meta and isinstance(rows, list) and all(map(valid_row, rows)):
+                return rows
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass
+
+    tree = cache.parse_ast(fp)
+    if not isinstance(tree, ast.Module):
+        return []
+    rows = extract(tree)
+    if entry is not None:
+        try:
+            atomic_write_text(path, json.dumps([meta, rows], separators=(",", ":")), fsync=False)
+        except OSError:
+            pass
+    return rows
+
+
+def _is_env_wrapper_name(name: Any) -> bool:
+    return isinstance(name, str) and name.isidentifier() and len(name) >= 3 and name not in {"get", "pop", "read", "load"}
+
+
+def _env_wrapper_names(tree: ast.Module, lines: list[str]) -> list[str]:
+    names: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not _is_env_wrapper_name(node.name):
+            continue
+        pos_args = node.args.posonlyargs + node.args.args
+        if not pos_args:
+            continue
+        end_line = node.end_lineno
+        if end_line is not None:
+            fn_text = "\n".join(lines[node.lineno - 1 : end_line])
+            if "environ" not in fn_text and "getenv" not in fn_text:
+                continue
+        if _fn_reads_env_param(node, pos_args[0].arg):
+            names.append(node.name)
+    return names
+
+
 def _find_py_env_wrappers(files: list[str], cache: FileCache) -> set[str]:
     """Find top-level Python functions that forward their first parameter to os.getenv/os.environ."""
     wrappers: set[str] = set()
@@ -549,25 +645,11 @@ def _find_py_env_wrappers(files: list[str], cache: FileCache) -> set[str]:
         src = cache.read_text(fp)
         if "environ" not in src and "getenv" not in src:
             continue
-        tree = cache.parse_ast(fp)
-        if not isinstance(tree, ast.Module):
-            continue
-        lines = cache.read_lines(fp)
-        for node in tree.body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if len(node.name) < 3 or node.name in {"get", "pop", "read", "load"}:
-                continue
-            pos_args = getattr(node.args, "posonlyargs", []) + node.args.args
-            if not pos_args:
-                continue
-            end_line = getattr(node, "end_lineno", None)
-            if end_line is not None:
-                fn_text = "\n".join(lines[node.lineno - 1 : end_line])
-                if "environ" not in fn_text and "getenv" not in fn_text:
-                    continue
-            if _fn_reads_env_param(node, pos_args[0].arg):
-                wrappers.add(node.name)
+        wrappers.update(_cached_python_rows(
+            fp, cache, "env",
+            lambda tree, fp=fp: _env_wrapper_names(tree, cache.read_lines(fp)),
+            _is_env_wrapper_name,
+        ))
     return wrappers
 
 
@@ -657,62 +739,9 @@ def _http_wrapper_signature(
     return method_idx, path_idx
 
 
-def _find_py_http_wrappers(files: list[str], cache: FileCache) -> dict[str, tuple[int | None, int]]:
-    wrappers: dict[str, tuple[int | None, int]] = {}
-    for fp in files:
-        src = cache.read_text(fp)
-        if not any(token in src for token in ("urllib", "requests", "httpx", "aiohttp", "urlopen")):
-            continue
-        tree = cache.parse_ast(fp)
-        if not isinstance(tree, ast.Module):
-            continue
-        http_names: set[str] = set()
-        funcs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
-        stack: list[ast.AST] = list(reversed(tree.body))
-        while stack:
-            node = stack.pop()
-            t = type(node)
-            if t is ast.Import:
-                for alias in node.names:
-                    if alias.name in _PY_HTTP_MODULES or alias.name.startswith("urllib"):
-                        http_names.add(alias.asname or alias.name.split(".")[0])
-                        http_names.add(alias.asname or alias.name)
-                continue
-            if t is ast.ImportFrom:
-                if node.module and (node.module in _PY_HTTP_MODULES or node.module.startswith("urllib")):
-                    for alias in node.names:
-                        http_names.add(alias.asname or alias.name)
-                continue
-            if t is ast.FunctionDef or t is ast.AsyncFunctionDef:
-                funcs.append(node)
-                stack.extend(reversed(node.body))
-                continue
-            if t is ast.ClassDef:
-                stack.extend(reversed(node.body))
-                continue
-            # Imports and defs only live in statement suites, never inside expressions.
-            for attr in ("body", "orelse", "finalbody"):
-                suite = getattr(node, attr, None)
-                if suite:
-                    stack.extend(reversed(suite))
-            handlers = getattr(node, "handlers", None)
-            if handlers:
-                for handler in reversed(handlers):
-                    stack.extend(reversed(handler.body))
-            cases = getattr(node, "cases", None)
-            if cases:
-                for case in reversed(cases):
-                    stack.extend(reversed(case.body))
-        for fn in funcs:
-            if sig := _http_wrapper_signature(fn, http_names):
-                wrappers[fn.name] = sig
-    return wrappers
-
-
-def _collect_http_names_and_calls(tree: ast.Module) -> tuple[set[str], list[ast.Call]]:
-    """Single-pass AST walk collecting imported HTTP names and non-decorator Call nodes."""
+def _http_wrapper_rows(tree: ast.Module) -> list[tuple[str, int | None, int]]:
     http_names: set[str] = set()
-    calls: list[ast.Call] = []
+    funcs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
     stack: list[ast.AST] = list(reversed(tree.body))
     while stack:
         node = stack.pop()
@@ -728,9 +757,94 @@ def _collect_http_names_and_calls(tree: ast.Module) -> tuple[set[str], list[ast.
                 for alias in node.names:
                     http_names.add(alias.asname or alias.name)
             continue
+        if t is ast.FunctionDef or t is ast.AsyncFunctionDef:
+            funcs.append(node)
+            stack.extend(reversed(node.body))
+            continue
+        if t is ast.ClassDef:
+            stack.extend(reversed(node.body))
+            continue
+        # Imports and defs only live in statement suites, never inside expressions.
+        for attr in ("body", "orelse", "finalbody"):
+            suite = getattr(node, attr, None)
+            if suite:
+                stack.extend(reversed(suite))
+        handlers = getattr(node, "handlers", None)
+        if handlers:
+            for handler in reversed(handlers):
+                stack.extend(reversed(handler.body))
+        cases = getattr(node, "cases", None)
+        if cases:
+            for case in reversed(cases):
+                stack.extend(reversed(case.body))
+    rows: list[tuple[str, int | None, int]] = []
+    for fn in funcs:
+        if sig := _http_wrapper_signature(fn, http_names):
+            rows.append((fn.name, *sig))
+    return rows
+
+
+def _valid_http_wrapper_row(row: Any) -> bool:
+    if not isinstance(row, list) or len(row) != 3:
+        return False
+    name, method_idx, path_idx = row
+    return (
+        isinstance(name, str) and name.isidentifier()
+        and type(path_idx) is int and path_idx >= 0
+        and (method_idx is None or (type(method_idx) is int and method_idx >= 0 and method_idx != path_idx))
+    )
+
+
+def _find_py_http_wrappers(files: list[str], cache: FileCache) -> dict[str, tuple[int | None, int]]:
+    wrappers: dict[str, tuple[int | None, int]] = {}
+    for fp in files:
+        src = cache.read_text(fp)
+        if not any(token in src for token in ("urllib", "requests", "httpx", "aiohttp", "urlopen")):
+            continue
+        wrappers.update(
+            (name, (method_idx, path_idx))
+            for name, method_idx, path_idx in _cached_python_rows(
+                fp, cache, "http", _http_wrapper_rows, _valid_http_wrapper_row,
+            )
+        )
+    return wrappers
+
+
+def _collect_http_names_and_calls(tree: ast.Module, source: str) -> tuple[set[str], list[ast.Call]]:
+    """Collect imports and calls that could contain a path, excluding decorators."""
+    # _path_from_ast requires a literal slash or a "{}" prefix. Keep escape
+    # sequences too, and visit imports even in suites with no path literals.
+    last_hint = [0]
+    for lineno, line in enumerate(source.split("\n"), 1):
+        hint = "/" in line or "\\" in line or "{" in line or "import" in line
+        last_hint.append(lineno if hint else last_hint[-1])
+    http_names: set[str] = set()
+    calls: list[ast.Call] = []
+    stack: list[ast.AST] = list(reversed(tree.body))
+    while stack:
+        node = stack.pop()
+        t = type(node)
+        if t in _LEAF_AST_NODES and t is not ast.Import and t is not ast.ImportFrom:
+            continue
+        if isinstance(node, (ast.stmt, ast.expr)) and node.end_lineno and last_hint[node.end_lineno] < node.lineno:
+            continue
+        if t is ast.Import:
+            for alias in node.names:
+                if alias.name in _PY_HTTP_MODULES or alias.name.startswith("urllib"):
+                    http_names.add(alias.asname or alias.name.split(".")[0])
+                    http_names.add(alias.asname or alias.name)
+            continue
+        if t is ast.ImportFrom:
+            if node.module and (node.module in _PY_HTTP_MODULES or node.module.startswith("urllib")):
+                for alias in node.names:
+                    http_names.add(alias.asname or alias.name)
+            continue
         if t is ast.Call:
-            calls.append(node)
-            stack.extend(reversed(list(ast.iter_child_nodes(node))))
+            if node.args:
+                calls.append(node)
+            stack.extend(reversed(node.keywords))
+            stack.extend(reversed(node.args))
+            stack.append(node.func)
             continue
         if t is ast.FunctionDef or t is ast.AsyncFunctionDef:
             # Skip decorator_list so decorator calls are excluded without a second walk.
@@ -744,27 +858,52 @@ def _collect_http_names_and_calls(tree: ast.Module) -> tuple[set[str], list[ast.
             stack.extend(reversed(node.keywords))
             stack.extend(reversed(node.bases))
             continue
-        if t in _LEAF_AST_NODES:
-            continue
         stack.extend(reversed(list(ast.iter_child_nodes(node))))
     return http_names, calls
 
 
-def _wrapper_call_args(node: ast.Call, wrappers: dict[str, tuple[int | None, int]]) -> tuple[str, list[ast.AST]] | None:
-    name = _call_attr(node)
-    if name in wrappers:
-        return name, list(node.args)
-    if name in _PY_THREAD_FUNCS and node.args:
-        target = node.args[1] if name == "run_in_executor" and len(node.args) > 1 else node.args[0]
-        target_name = ""
-        if isinstance(target, ast.Name):
-            target_name = target.id
-        elif isinstance(target, ast.Attribute):
-            target_name = target.attr
-        if target_name in wrappers:
-            start = 2 if name == "run_in_executor" else 1
-            return target_name, list(node.args[start:])
-    return None
+def _http_call_sites(tree: ast.Module, source: str) -> list[list[Any]]:
+    """Collect call arguments without binding to the project-wide wrapper signatures."""
+    http_names, calls = _collect_http_names_and_calls(tree, source)
+    sites: list[list[Any]] = []
+    for node in calls:
+        name = _call_attr(node)
+        if not name:
+            continue
+        paths = [_path_from_ast(arg) for arg in node.args]
+        if not any(paths):
+            continue
+        verbs = []
+        for arg in node.args:
+            value = _const_str(arg)
+            verb = value.upper() if value else ""
+            verbs.append(verb if verb in HTTP_VERBS else None)
+
+        thread_target = ""
+        if name in _PY_THREAD_FUNCS:
+            target = node.args[1] if name == "run_in_executor" and len(node.args) > 1 else node.args[0]
+            if isinstance(target, ast.Name):
+                thread_target = target.id
+            elif isinstance(target, ast.Attribute):
+                thread_target = target.attr
+        sites.append([node.lineno, name, thread_target, _is_http_library_call(node, http_names), paths, verbs])
+    return sites
+
+
+def _valid_http_call_site(row: Any) -> bool:
+    if not isinstance(row, list) or len(row) != 6:
+        return False
+    line, name, target, direct, paths, verbs = row
+    return (
+        type(line) is int and line > 0
+        and isinstance(name, str) and name.isidentifier()
+        and isinstance(target, str) and (not target or (name in _PY_THREAD_FUNCS and target.isidentifier()))
+        and type(direct) is bool
+        and isinstance(paths, list) and isinstance(verbs, list) and len(paths) == len(verbs)
+        and all(path is None or (isinstance(path, str) and path) for path in paths)
+        and any(paths)
+        and all(verb is None or (isinstance(verb, str) and verb in HTTP_VERBS) for verb in verbs)
+    )
 
 
 def extract_python_api_calls(
@@ -782,36 +921,39 @@ def extract_python_api_calls(
         src = cache.read_text(fp)
         if not any(token in src for token in _PY_HTTP_SRC_TOKENS) and not any(w in src for w in wrappers):
             continue
-        tree = cache.parse_ast(fp)
-        if not isinstance(tree, ast.Module):
-            continue
-        http_names, call_nodes = _collect_http_names_and_calls(tree)
+        sites = _cached_python_rows(
+            fp, cache, "call-sites",
+            lambda tree, src=src: _http_call_sites(tree, src),
+            _valid_http_call_site,
+        )
         rel = rel_path(fp, root)
-        for node in call_nodes:
+        for line, name, thread_target, direct, paths, verbs in sites:
             method: str | None = None
             path: str | None = None
             wrapper = ""
-            if bound := _wrapper_call_args(node, wrappers):
-                wrapper, args = bound
+            offset = 0
+            if name in wrappers:
+                wrapper = name
+            elif thread_target in wrappers:
+                wrapper = thread_target
+                offset = 2 if name == "run_in_executor" else 1
+            if wrapper:
                 method_idx, path_idx = wrappers[wrapper]
-                if path_idx < len(args):
-                    path = _path_from_ast(args[path_idx])
-                if method_idx is not None and method_idx < len(args):
-                    verb = _const_str(args[method_idx])
-                    method = verb.upper() if verb and verb.upper() in HTTP_VERBS else None
-            elif _is_http_library_call(node, http_names) and node.args:
-                attr = _call_attr(node)
-                path = _path_from_ast(node.args[0])
-                if attr.lower() in _PY_HTTP_VERBS:
-                    method = attr.upper()
-                elif attr == "request" and node.args:
-                    verb = _const_str(node.args[0])
-                    method = verb.upper() if verb and verb.upper() in HTTP_VERBS else None
-                    path = _path_from_ast(node.args[1]) if len(node.args) > 1 else path
+                if offset + path_idx < len(paths):
+                    path = paths[offset + path_idx]
+                if method_idx is not None and offset + method_idx < len(verbs):
+                    method = verbs[offset + method_idx]
+            elif direct:
+                path = paths[0]
+                if name.lower() in _PY_HTTP_VERBS:
+                    method = name.upper()
+                elif name == "request":
+                    method = verbs[0]
+                    path = paths[1] if len(paths) > 1 else path
             if not path:
                 continue
             norm = normalize_api_path(path)
-            key = (rel, getattr(node, "lineno", 1), norm, method)
+            key = (rel, line, norm, method)
             if key in seen:
                 continue
             seen.add(key)
@@ -820,7 +962,7 @@ def extract_python_api_calls(
                 norm=norm,
                 method=method,
                 file=rel,
-                line=getattr(node, "lineno", 1),
+                line=line,
                 via="call",
                 wrapper=wrapper,
             ))

@@ -190,7 +190,7 @@ def find_nested_git_repos(root: Path) -> list[str]:
     return repos if len(repos) >= 2 else []
 
 
-def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+def _glob_pattern(pattern: str) -> str:
     """Translate a gitignore glob pattern into an anchored regex."""
     i = 0
     n = len(pattern)
@@ -223,25 +223,22 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
             out.append(re.escape(ch))
         i += 1
     out.append("$")
-    return re.compile("".join(out))
+    return "".join(out)
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    return re.compile(_glob_pattern(pattern))
 
 
 class _IgnoreRule:
     __slots__ = ("negated", "dir_only", "base_rel", "anchored", "regex")
 
-    def __init__(self, raw: str, base_rel: str) -> None:
-        line = raw.rstrip("\r\n")
-        self.negated = line.startswith("!")
-        if self.negated:
-            line = line[1:]
-        self.dir_only = line.endswith("/")
-        if self.dir_only:
-            line = line[:-1]
-        self.anchored = line.startswith("/") or "/" in line
-        if line.startswith("/"):
-            line = line[1:]
+    def __init__(self, base_rel: str, negated: bool, dir_only: bool, anchored: bool, patterns: list[str]) -> None:
         self.base_rel = base_rel
-        self.regex = _glob_to_regex(line)
+        self.negated = negated
+        self.dir_only = dir_only
+        self.anchored = anchored
+        self.regex = re.compile("|".join(patterns))
 
     def matches(self, path_rel: str, is_dir: bool) -> bool:
         if self.dir_only and not is_dir:
@@ -318,13 +315,24 @@ class GitIgnoreMatcher:
                 lines = f.read().splitlines()
         except OSError:
             return []
-        rules: list[_IgnoreRule] = []
+        # Within a run of the same polarity the order cannot change the result.
+        # Keep negation boundaries and matching scopes separate.
+        groups: list[dict[tuple[bool, bool, bool], list[str]]] = []
+        previous = None
         for raw in lines:
             stripped = raw.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            rules.append(_IgnoreRule(raw, base_rel))
-        return rules
+            negated = raw.startswith("!")
+            if negated != previous:
+                groups.append({})
+                previous = negated
+            line = raw.removeprefix("!")
+            dir_only = line.endswith("/")
+            line = line.removesuffix("/")
+            key = (negated, dir_only, "/" in line)
+            groups[-1].setdefault(key, []).append(_glob_pattern(line.removeprefix("/")))
+        return [_IgnoreRule(base_rel, *key, patterns) for group in groups for key, patterns in group.items()]
 
     def load_dir(self, dir_path: Path | str, dir_rel: str) -> list[_IgnoreRule]:
         cached = self._rules_by_dir.get(dir_rel)
@@ -360,11 +368,10 @@ class GitIgnoreMatcher:
         if self.is_excluded(path_rel, is_dir):
             return True
         rules = self._rules if active_rules is None else active_rules
-        ignored = False
-        for rule in rules:
+        for rule in reversed(rules):
             if rule.matches(path_rel, is_dir):
-                ignored = not rule.negated
-        return ignored
+                return not rule.negated
+        return False
 
     def is_excluded(self, path_rel: str, is_dir: bool) -> bool:
         for pat, p in self._parsed_excludes:

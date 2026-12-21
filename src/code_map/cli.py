@@ -5,12 +5,15 @@ import argparse
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from code_map import __version__
 from code_map.config import load_config
 from code_map.discovery import find_project_root, unsafe_auto_root_reason
 from code_map.formatters.json_fmt import format_json
+
+if TYPE_CHECKING:
+    from code_map.core.engine import CodeMapEngine
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -21,7 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--version", action="version", version=f"codemap-lint {__version__}")
     ap.add_argument("--root", default="", help="Project root directory (auto-detected if omitted)")
     ap.add_argument("--config", default="", metavar="FILE", help="Path to a .codemap.toml (or pyproject.toml) config file")
-    ap.add_argument("--parse-cache", type=Path, metavar="DIR", help="Reuse JS/TS and Go tokenization across commands in DIR")
+    ap.add_argument("--parse-cache", type=Path, metavar="DIR", help="Reuse parsed source facts across commands in DIR")
     ap.add_argument("--explain-config", action="store_true", help="Show the selected config and effective output limit")
     ap.add_argument("--doctor", action="store_true", help="Inspect discovered files, adapters, plugins, cache, and diagnostics")
     ap.add_argument("--outline", default="", metavar="PATH", help="Print compact symbol/line-range outline for a file or directory")
@@ -217,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
             for rule in config.http_wrappers:
                 print(f"wrapper: {rule.module}:{rule.symbol} (method_arg={rule.method_arg}, path_arg={rule.path_arg})")
         return 0
-    from code_map.core.engine import ERROR_KEYS, INFO_KEYS, CodeMapEngine
+    from code_map.core.engine import CodeMapEngine
 
     engine = CodeMapEngine(root, config=config, parse_cache=args.parse_cache)
 
@@ -290,6 +293,26 @@ def main(argv: list[str] | None = None) -> int:
         if args.to and not res.get("found"):
             return 1
         return 0
+
+    # A one-shot CLI scan retains its ASTs and tokens until output is complete.
+    # Collecting these live objects every few thousand allocations is expensive.
+    if argv is not None or sys.implementation.name != "cpython":
+        return _find_or_check(engine, args, limit)
+    import gc
+
+    thresholds = gc.get_threshold()
+    if not 0 < thresholds[0] < 500_000:
+        return _find_or_check(engine, args, limit)
+    try:
+        gc.set_threshold(500_000, *thresholds[1:])
+        return _find_or_check(engine, args, limit)
+    finally:
+        del engine
+        gc.set_threshold(*thresholds)
+
+
+def _find_or_check(engine: CodeMapEngine, args: argparse.Namespace, limit: int) -> int:
+    from code_map.core.engine import ERROR_KEYS, INFO_KEYS
 
     if args.find:
         queries = [q.strip() for q in args.find.split(",") if q.strip()] or [args.find]

@@ -476,6 +476,7 @@ class CodeMapEngine:
             and not plugin_diags
         )
         manifest_files: list[tuple[str, str]] = []
+        manifest = None
         cfg_digest = ""
         if can_cache:
             assert self.cache._parse_cache is not None
@@ -499,6 +500,7 @@ class CodeMapEngine:
             cached = self.cache.load_facts(self.root, mode, cfg_digest, manifest_files)
             if cached is not None:
                 return cached
+            manifest = self.cache.snapshot_facts_inputs(manifest_files)
 
         facts = LayerFacts()
         route_literals: dict[str, LiteralPositions] = {}
@@ -791,8 +793,8 @@ class CodeMapEngine:
                 if rel_diag not in seen_diag:
                     seen_diag.add(rel_diag)
                     facts.diagnostics.append(rel_diag)
-        if can_cache:
-            self.cache.save_facts(self.root, mode, cfg_digest, manifest_files, facts)
+        if manifest is not None:
+            self.cache.save_facts(self.root, mode, cfg_digest, manifest_files, manifest, facts)
         return facts
 
     def extract_sql(
@@ -1498,7 +1500,13 @@ class CodeMapEngine:
         cache_path = getattr(self.cache, "_parse_cache", None)
         cache_entries = 0
         if cache_path is not None and cache_path.is_dir():
-            cache_entries = sum(1 for p in cache_path.iterdir() if p.name.startswith(("js-", "go-", "facts-")) and p.suffix == ".json")
+            cache_entries = sum(
+                1 for path in cache_path.iterdir()
+                if path.name.startswith(
+                    ("js-", "go-", "facts-", "py-env-", "py-http-", "py-call-sites-", "win-js-", "win-html-", "html-")
+                )
+                and path.suffix == ".json"
+            )
 
         return {
             "version": __version__,

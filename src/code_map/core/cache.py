@@ -1,4 +1,4 @@
-"""Per-command source cache with optional reuse of JS and Go tokens across commands."""
+"""Per-command source cache with optional reuse of parsed data across commands."""
 from __future__ import annotations
 
 import ast
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from code_map import __version__
+from code_map.core.constants import HTTP_VERBS
 from code_map.core.models import ApiCall, Diagnostic, GoCall, LayerFacts, Location, RouteDef
 
 if TYPE_CHECKING:
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
     from code_map.parsers.js_source import JSSource
 
 _RACY_WINDOW_NS = 100_000_000  # 100 ms guard for same-tick edits
-_WRITE_HASH_WINDOW_NS = 500_000_000  # 500 ms window to record raw-byte SHA-256 on save
+_POSIX_CHANGE_TIME = os.name == "posix"
 
 _LOC_DICT_ATTRS: tuple[str, ...] = (
     "go_definitions",
@@ -54,6 +55,19 @@ _DICT_LIST_ATTRS: tuple[str, ...] = (
     "unresolved_routes",
     "template_includes",
 )
+
+
+def _source_stamp(st: os.stat_result) -> list[int]:
+    return [st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_dev, st.st_ino]
+
+
+def _stamp_matches(stored: Any, current: list[int]) -> bool:
+    return isinstance(stored, list) and stored == current and all(type(value) is int for value in stored)
+
+
+def _needs_content_hash(st: os.stat_result, reference_ns: int) -> bool:
+    # Only use the stat fast path where ctime represents an inode change.
+    return not _POSIX_CHANGE_TIME or reference_ns - max(st.st_mtime_ns, st.st_ctime_ns) < _RACY_WINDOW_NS
 
 
 def _pid_alive(pid: int) -> bool:
@@ -124,6 +138,18 @@ def atomic_write_text(path: Path, data: str, *, mode: int = 0o600, fsync: bool =
 
 
 @lru_cache(maxsize=1)
+def _python_parser_digest() -> str | None:
+    from code_map.parsers import python_ast
+
+    try:
+        digest = hashlib.sha256(Path(python_ast.__file__).read_bytes())
+    except OSError:
+        return None
+    digest.update("\0".join(sorted(HTTP_VERBS)).encode())
+    return digest.hexdigest()
+
+
+@lru_cache(maxsize=1)
 def _js_parser_digest() -> str | None:
     from code_map.parsers import js_source
 
@@ -143,6 +169,20 @@ def _go_parser_digest() -> str | None:
     except (OSError, TypeError):
         return None
     return hashlib.sha256(source.encode()).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def _html_parser_digest() -> str | None:
+    from code_map.parsers import html_templates, javascript, vue_sfc
+
+    try:
+        digest = hashlib.sha256()
+        for mod in (html_templates, javascript, vue_sfc):
+            digest.update(Path(mod.__file__).read_bytes())
+            digest.update(b"\0")
+    except OSError:
+        return None
+    return digest.hexdigest()
 
 
 @lru_cache(maxsize=1)
@@ -484,31 +524,33 @@ class FileCache:
             st = os.stat(fp)
         except OSError:
             return GoSource(self.read_text(fp))
-        mtime_ns, size = st.st_mtime_ns, st.st_size
+        # A text snapshot already read by another parser may predate this stat.
+        stamp = None if fp in self._text else _source_stamp(st)
         path_key = hashlib.sha256(str(Path(fp).absolute()).encode(errors="surrogatepass")).hexdigest()
         entry = self._parse_cache / f"go-{path_key}.json"
-        prefix = ["go-2", __version__, list(sys.version_info[:3]), digest]
+        prefix = ["go-3", __version__, list(sys.version_info[:3]), digest]
         source: str | None = None
         content_sha: str | None = None
         try:
-            entry_stat = os.stat(entry)
-            stored_meta, records, pairs = json.loads(entry.read_bytes())
+            with entry.open("rb") as handle:
+                entry_mtime_ns = os.fstat(handle.fileno()).st_mtime_ns
+                stored_meta, records, pairs = json.loads(handle.read())
             if (
                 isinstance(stored_meta, list)
-                and len(stored_meta) == 7
+                and len(stored_meta) == 6
                 and stored_meta[:4] == prefix
                 and isinstance(records, list)
                 and isinstance(pairs, list)
             ):
                 matched = (
-                    stored_meta[4] == mtime_ns
-                    and stored_meta[5] == size
-                    and (entry_stat.st_mtime_ns - mtime_ns) >= _RACY_WINDOW_NS
+                    stamp is not None
+                    and _stamp_matches(stored_meta[4], stamp)
+                    and not _needs_content_hash(st, entry_mtime_ns)
                 )
                 if not matched:
                     source = self.read_text(fp)
                     content_sha = hashlib.sha256(source.encode()).hexdigest()
-                    matched = stored_meta[6] == content_sha
+                    matched = stored_meta[5] == content_sha
                 if matched:
                     tokens: list[GoToken] = []
                     valid = True
@@ -536,7 +578,7 @@ class FileCache:
         if content_sha is None:
             content_sha = hashlib.sha256(source.encode()).hexdigest()
         go = GoSource(source)
-        meta = [*prefix, mtime_ns, size, content_sha]
+        meta = [*prefix, stamp, content_sha]
         try:
             atomic_write_text(
                 entry, json.dumps([meta, go.tokens, list(go.closes.items())], separators=(",", ":")), fsync=False,
@@ -563,31 +605,33 @@ class FileCache:
             st = os.stat(fp)
         except OSError:
             return JSSource(self.read_text(fp))
-        mtime_ns, size = st.st_mtime_ns, st.st_size
+        # A text snapshot already read by another parser may predate this stat.
+        stamp = None if fp in self._text else _source_stamp(st)
         path_key = hashlib.sha256(str(Path(fp).absolute()).encode(errors="surrogatepass")).hexdigest()
         entry = self._parse_cache / f"js-{path_key}.json"
-        prefix = ["js-2", __version__, list(sys.version_info[:3]), parser_digest]
+        prefix = ["js-3", __version__, list(sys.version_info[:3]), parser_digest]
         source: str | None = None
         content_sha: str | None = None
         try:
-            entry_stat = os.stat(entry)
-            stored_meta, records, pairs = json.loads(entry.read_bytes())
+            with entry.open("rb") as handle:
+                entry_mtime_ns = os.fstat(handle.fileno()).st_mtime_ns
+                stored_meta, records, pairs = json.loads(handle.read())
             if (
                 isinstance(stored_meta, list)
-                and len(stored_meta) == 7
+                and len(stored_meta) == 6
                 and stored_meta[:4] == prefix
                 and isinstance(records, list)
                 and isinstance(pairs, list)
             ):
                 matched = (
-                    stored_meta[4] == mtime_ns
-                    and stored_meta[5] == size
-                    and (entry_stat.st_mtime_ns - mtime_ns) >= _RACY_WINDOW_NS
+                    stamp is not None
+                    and _stamp_matches(stored_meta[4], stamp)
+                    and not _needs_content_hash(st, entry_mtime_ns)
                 )
                 if not matched:
                     source = self.read_text(fp)
                     content_sha = hashlib.sha256(source.encode()).hexdigest()
-                    matched = stored_meta[6] == content_sha
+                    matched = stored_meta[5] == content_sha
                 if matched:
                     tokens: list[Token] = []
                     valid = True
@@ -624,7 +668,7 @@ class FileCache:
         if content_sha is None:
             content_sha = hashlib.sha256(source.encode()).hexdigest()
         js = JSSource(source)
-        meta = [*prefix, mtime_ns, size, content_sha]
+        meta = [*prefix, stamp, content_sha]
         try:
             atomic_write_text(
                 entry,
@@ -634,6 +678,56 @@ class FileCache:
         except OSError:
             pass
         return js
+
+    def python_wrapper_entry(self, fp: str, kind: str) -> tuple[Path, list[Any]] | None:
+        """Identify a Python wrapper or call-site entry using the prefilter's text."""
+        if self._parse_cache is None or (digest := _python_parser_digest()) is None:
+            return None
+        path = hashlib.sha256(os.fsencode(os.path.abspath(fp))).hexdigest()
+        # The prefilter already loaded this exact text. Validate that snapshot
+        # directly so a same-size replacement cannot be mistaken for a cache hit.
+        text_digest = hashlib.sha256(self.read_text(fp).encode()).hexdigest()
+        return (
+            self._parse_cache / f"py-{kind}-{path}.json",
+            ["python-wrappers-1", __version__, list(sys.version_info[:3]), digest, text_digest],
+        )
+
+    def window_summary_entry(self, fp: str, kind: str, parser_digest: str) -> tuple[Path, list[Any]] | None:
+        """Identify a per-file JS/HTML window-global summary entry using the loaded text."""
+        if self._parse_cache is None:
+            return None
+        path = hashlib.sha256(os.fsencode(os.path.abspath(fp))).hexdigest()
+        text_digest = hashlib.sha256(self.read_text(fp).encode()).hexdigest()
+        return (
+            self._parse_cache / f"win-{kind}-{path}.json",
+            ["window-1", __version__, list(sys.version_info[:3]), parser_digest, text_digest],
+        )
+
+    def html_facts_entry(
+        self,
+        fp: str,
+        rel: str,
+        api_prefixes: tuple[str, ...],
+        collect_js_defs: bool,
+    ) -> tuple[Path, list[Any]] | None:
+        """Identify a per-file HTML check-mode facts entry using the loaded text."""
+        if self._parse_cache is None or (digest := _html_parser_digest()) is None:
+            return None
+        path = hashlib.sha256(os.fsencode(os.path.abspath(fp))).hexdigest()
+        text_digest = hashlib.sha256(self.read_text(fp).encode()).hexdigest()
+        return (
+            self._parse_cache / f"html-{path}.json",
+            [
+                "html-facts-1",
+                __version__,
+                list(sys.version_info[:3]),
+                digest,
+                rel,
+                list(api_prefixes),
+                collect_js_defs,
+                text_digest,
+            ],
+        )
 
     def _facts_entry(self, root: Path, mode: str, config_digest: str) -> Path:
         assert self._parse_cache is not None
@@ -653,38 +747,48 @@ class FileCache:
         if self._parse_cache is None:
             return None
         entry = self._facts_entry(root, mode, config_digest)
-        expected_meta = ["facts-1", __version__, list(sys.version_info[:3]), _code_map_digest(), mode, config_digest]
+        expected_meta = ["facts-2", __version__, list(sys.version_info[:3]), _code_map_digest(), mode, config_digest]
         try:
-            entry_mtime_ns = os.stat(entry).st_mtime_ns
             stored_meta, stored_manifest, payload = json.loads(entry.read_bytes())
         except (OSError, ValueError, TypeError, RecursionError):
             return None
         if stored_meta != expected_meta:
             return None
-        if not isinstance(stored_manifest, list) or len(stored_manifest) != len(manifest_files):
-            return None
-        for (rel, abs_fp), row in zip(manifest_files, stored_manifest, strict=True):
-            if not (isinstance(row, list) and len(row) == 4):
-                return None
-            m_rel, m_mtime, m_size, m_sha = row
-            if m_rel != rel or type(m_mtime) is not int or type(m_size) is not int:
-                return None
-            try:
+        if isinstance(stored_manifest, list) and self._facts_inputs_match(manifest_files, stored_manifest):
+            return deserialize_layer_facts(payload)
+        return None
+
+    @staticmethod
+    def snapshot_facts_inputs(manifest_files: list[tuple[str, str]]) -> list[list[Any]] | None:
+        """Record the inputs before analysis so a concurrent edit can't be cached as current."""
+        started_ns = time.time_ns()
+        manifest: list[list[Any]] = []
+        try:
+            for rel, abs_fp in manifest_files:
                 st = os.stat(abs_fp)
-            except OSError:
-                return None
-            if st.st_mtime_ns != m_mtime or st.st_size != m_size:
-                return None
-            if (entry_mtime_ns - m_mtime) < _RACY_WINDOW_NS:
-                if not (isinstance(m_sha, str) and m_sha):
-                    return None
-                try:
-                    actual_sha = hashlib.sha256(Path(abs_fp).read_bytes()).hexdigest()
-                except OSError:
-                    return None
-                if actual_sha != m_sha:
-                    return None
-        return deserialize_layer_facts(payload)
+                sha = hashlib.sha256(Path(abs_fp).read_bytes()).hexdigest() if _needs_content_hash(st, started_ns) else ""
+                manifest.append([rel, _source_stamp(st), sha])
+        except OSError:
+            return None
+        return manifest
+
+    @staticmethod
+    def _facts_inputs_match(manifest_files: list[tuple[str, str]], manifest: list[list[Any]]) -> bool:
+        if len(manifest_files) != len(manifest):
+            return False
+        try:
+            for (rel, abs_fp), row in zip(manifest_files, manifest, strict=True):
+                if not (isinstance(row, list) and len(row) == 3):
+                    return False
+                path, stamp, sha = row
+                if path != rel or not isinstance(sha, str) or not _stamp_matches(stamp, _source_stamp(os.stat(abs_fp))):
+                    return False
+                if sha or not _POSIX_CHANGE_TIME:
+                    if hashlib.sha256(Path(abs_fp).read_bytes()).hexdigest() != sha:
+                        return False
+        except OSError:
+            return False
+        return True
 
     def save_facts(
         self,
@@ -692,25 +796,15 @@ class FileCache:
         mode: str,
         config_digest: str,
         manifest_files: list[tuple[str, str]],
+        manifest: list[list[Any]],
         facts: LayerFacts,
     ) -> None:
-        """Persist LayerFacts with a manifest of file (rel, mtime_ns, size, optional sha256)."""
-        if self._parse_cache is None:
+        """Persist LayerFacts only if their input snapshot is still current."""
+        if self._parse_cache is None or not self._facts_inputs_match(manifest_files, manifest):
             return
         entry = self._facts_entry(root, mode, config_digest)
-        meta = ["facts-1", __version__, list(sys.version_info[:3]), _code_map_digest(), mode, config_digest]
-        now_ns = time.time_ns()
-        manifest: list[list[Any]] = []
+        meta = ["facts-2", __version__, list(sys.version_info[:3]), _code_map_digest(), mode, config_digest]
         try:
-            for rel, abs_fp in manifest_files:
-                st = os.stat(abs_fp)
-                mtime_ns = st.st_mtime_ns
-                sha = (
-                    hashlib.sha256(Path(abs_fp).read_bytes()).hexdigest()
-                    if (now_ns - mtime_ns) < _WRITE_HASH_WINDOW_NS
-                    else ""
-                )
-                manifest.append([rel, mtime_ns, st.st_size, sha])
             atomic_write_text(
                 entry,
                 json.dumps([meta, manifest, serialize_layer_facts(facts)], separators=(",", ":")),

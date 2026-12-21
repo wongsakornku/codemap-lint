@@ -12,7 +12,7 @@ from code_map.core.constants import HTTP_VERBS
 from code_map.core.models import DiscoveredFiles, GoCall, LayerFacts, Location, ProjectConfig, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import join_url_prefix, normalize_api_path, route_service_for
-from code_map.parsers.go_lang import GoSource, is_go_identifier
+from code_map.parsers.go_lang import GoSource, go_declaration_source, is_go_identifier
 
 _FRAMEWORK_IMPORTS = {
     "github.com/gin-gonic/gin": "gin",
@@ -80,6 +80,15 @@ class Registration(NamedTuple):
     function: GoFunction
     argument: int
     router: Router
+
+
+def _may_import_framework(source: str) -> bool:
+    # Quoted import paths can contain numeric escapes. Raw literals drop CRs.
+    return "import" in source and (
+        any(path in source for path in _FRAMEWORK_IMPORTS)
+        or "\r" in source
+        or bool(re.search(r"\\[0-7xuU]", source))
+    )
 
 
 def _framework(path: str) -> str:
@@ -515,7 +524,18 @@ class GoWebAdapter:
         factories: dict[GoFunction, set[RouterId]] = defaultdict(set)
         parameters: dict[tuple[GoFunction, int], Router] = {}
         registrations: list[Registration] = []
-        sources = {rel_path(fp, root): cache.read_go(fp) for fp in files.go_files}
+        paths = {rel_path(fp, root): fp for fp in files.go_files}
+        # Keep partial sources out of FileCache. Search and env analysis need full tokens.
+        if trace:
+            candidates = set(paths)
+        else:
+            candidates = {rel for rel, fp in paths.items() if _may_import_framework(cache.read_text(fp))}
+            if not candidates:
+                return facts
+        sources = {
+            rel: cache.read_go(fp) if rel in candidates else GoSource(go_declaration_source(cache.read_text(fp)))
+            for rel, fp in paths.items()
+        }
         if not trace and not any(_framework(item.path) for go in sources.values() for item in go.imports):
             return facts
         package_names = {posixpath.dirname(rel): go.text(1) for rel, go in sources.items() if go.text(0) == "package"}
@@ -536,7 +556,13 @@ class GoWebAdapter:
         # A file without framework imports can still obtain a router from
         # a factory in another file or package, including a receiver method.
         factory_names = {fn.name.rsplit(".", 1)[-1] for fn, kind in returns.items() if isinstance(kind, str)}
-        for module in modules:
+        for i, module in enumerate(modules):
+            if module.rel not in candidates:
+                fp = paths[module.rel]
+                source = cache.read_text(fp)
+                if not any(name in source for name in factory_names):
+                    continue
+                module = modules[i] = GoWebFile(module.rel, cache.read_go(fp), packages, package_names)
             if not trace and not module.imports and not (
                 factory_names and any(t.text in factory_names for t in module.go.tokens)
             ):

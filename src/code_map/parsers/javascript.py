@@ -1,15 +1,17 @@
 """JavaScript parser for outlines, symbol searches, API calls, DOM wiring, and environment reads."""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from code_map.core.cache import FileCache
+from code_map.core.cache import FileCache, atomic_write_text
 from code_map.core.constants import (
     DEFAULT_API_PREFIXES,
     DEFAULT_OUTPUT_LIMIT,
@@ -1168,6 +1170,105 @@ def find_js_symbols(
     }
 
 
+_WINDOW_ASSIGN_PAT = re.compile(r"""\bwindow\.([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)""")
+_WINDOW_INLINE_EV_PAT = re.compile(r"""\bon[a-z]+\s*=\s*["'][^"']*?\b([A-Za-z_][A-Za-z0-9_]*)\(""", re.I)
+_WINDOW_WORD_PAT = re.compile(r"[A-Za-z_$][\w$]*")
+_WINDOW_READ_PAT = re.compile(r"\bwindow\.([A-Za-z_$][\w$]*)")
+_WINDOW_BARE_PAT = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)")
+_WINDOW_DECL_PAT = re.compile(r"(?:\bfunction\s*\*?\s*|\b(?:const|let|var)\s+)([A-Za-z_$][\w$]*)")
+
+
+@lru_cache(maxsize=1)
+def _window_summary_digest() -> str:
+    h = hashlib.sha256()
+    for pat in (
+        _WINDOW_ASSIGN_PAT,
+        _WINDOW_INLINE_EV_PAT,
+        _WINDOW_WORD_PAT,
+        _WINDOW_READ_PAT,
+        _WINDOW_BARE_PAT,
+        _WINDOW_DECL_PAT,
+    ):
+        h.update(f"{pat.flags}:{pat.pattern}\0".encode())
+    return h.hexdigest()
+
+
+def _has_io_error(cache: FileCache, fp: str) -> bool:
+    return bool(cache.diagnostics) and any(d.code == "IO001" and d.file == fp for d in cache.diagnostics)
+
+
+def _cached_js_window_summary(fp: str, src: str, cache: FileCache) -> tuple[list[str], list[str], dict[str, int]]:
+    """Return per-file (window_reads, inline_calls, bare_minus_decl) for window_used resolution."""
+    entry = cache.window_summary_entry(fp, "js", _window_summary_digest())
+    if entry is not None and not _has_io_error(cache, fp):
+        entry_path, meta = entry
+        try:
+            stored_meta, payload = json.loads(entry_path.read_bytes())
+            if (
+                stored_meta == meta
+                and isinstance(payload, list)
+                and len(payload) == 3
+                and isinstance(payload[0], list)
+                and all(isinstance(x, str) for x in payload[0])
+                and isinstance(payload[1], list)
+                and all(isinstance(x, str) for x in payload[1])
+                and isinstance(payload[2], dict)
+                and all(isinstance(k, str) and type(v) is int for k, v in payload[2].items())
+            ):
+                return payload[0], payload[1], payload[2]
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass
+
+    js_no_assign = _WINDOW_ASSIGN_PAT.sub("", src)
+    inline_calls = sorted(set(_WINDOW_INLINE_EV_PAT.findall(src)))
+    window_reads = sorted(set(_WINDOW_READ_PAT.findall(js_no_assign)))
+    bare_minus_decl: Counter[str] = Counter(_WINDOW_BARE_PAT.findall(js_no_assign))
+    bare_minus_decl.subtract(_WINDOW_DECL_PAT.findall(js_no_assign))
+    diff = {k: v for k, v in bare_minus_decl.items() if v}
+
+    if entry is not None and not _has_io_error(cache, fp):
+        entry_path, meta = entry
+        try:
+            atomic_write_text(
+                entry_path,
+                json.dumps([meta, [window_reads, inline_calls, diff]], separators=(",", ":")),
+                fsync=False,
+            )
+        except OSError:
+            pass
+    return window_reads, inline_calls, diff
+
+
+def _cached_html_window_words(fp: str, src: str, cache: FileCache) -> list[str]:
+    """Return sorted unique identifier words in an HTML file for window_used resolution."""
+    entry = cache.window_summary_entry(fp, "html", _window_summary_digest())
+    if entry is not None and not _has_io_error(cache, fp):
+        entry_path, meta = entry
+        try:
+            stored_meta, payload = json.loads(entry_path.read_bytes())
+            if (
+                stored_meta == meta
+                and isinstance(payload, list)
+                and all(isinstance(x, str) for x in payload)
+            ):
+                return payload
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass
+
+    words = sorted(set(_WINDOW_WORD_PAT.findall(src)))
+    if entry is not None and not _has_io_error(cache, fp):
+        entry_path, meta = entry
+        try:
+            atomic_write_text(
+                entry_path,
+                json.dumps([meta, words], separators=(",", ":")),
+                fsync=False,
+            )
+        except OSError:
+            pass
+    return words
+
+
 def extract_js_facts(
     js_files: list[str],
     non_vendor_js: list[str],
@@ -1197,7 +1298,6 @@ def extract_js_facts(
         if need_full
         else ()
     )
-    assign_pat = re.compile(r"""\bwindow\.([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)""")
 
     for fp in js_files:
         rel = rel_path(fp, root)
@@ -1251,7 +1351,7 @@ def extract_js_facts(
     if not need_full:
         return facts
 
-    # Window global usage (single-pass tokenizer to avoid O(N*M) regex scanning)
+    # Window global usage (per-file summaries aggregated cross-file on every run)
     for fp in non_vendor_js + html_files:
         rel = rel_path(fp, root)
         src = cache.read_text(fp)
@@ -1259,28 +1359,26 @@ def extract_js_facts(
             continue
         for lineno, line in enumerate(cache.read_lines(fp), 1):
             if "window." in line:
-                for fn in assign_pat.findall(line):
+                for fn in _WINDOW_ASSIGN_PAT.findall(line):
                     facts.window_defs.setdefault(fn, []).append(Location(rel, lineno))
 
     if facts.window_defs:
-        html_blob = "\n".join(cache.read_text(fp) for fp in html_files)
-        js_blob = "\n".join(cache.read_text(fp) for fp in non_vendor_js)
-        js_no_assign = assign_pat.sub("", js_blob)
-        inline_ev_pat = re.compile(r"""\bon[a-z]+\s*=\s*["'][^"']*?\b([A-Za-z_][A-Za-z0-9_]*)\(""", re.I)
-        js_inline_calls = set(inline_ev_pat.findall(js_blob))
-        html_words = set(re.findall(r"[A-Za-z_$][\w$]*", html_blob))
-        window_reads = set(re.findall(r"\bwindow\.([A-Za-z_$][\w$]*)", js_no_assign))
-        bare_counts: dict[str, int] = defaultdict(int)
-        for m in re.finditer(r"(?<![\w$.])([A-Za-z_$][\w$]*)", js_no_assign):
-            bare_counts[m.group(1)] += 1
-        decl_counts: dict[str, int] = defaultdict(int)
-        for m in re.finditer(r"(?:\bfunction\s*\*?\s*|\b(?:const|let|var)\s+)([A-Za-z_$][\w$]*)", js_no_assign):
-            decl_counts[m.group(1)] += 1
+        html_words: set[str] = set()
+        window_reads: set[str] = set()
+        js_inline_calls: set[str] = set()
+        bare_minus_decl: Counter[str] = Counter()
+        for fp in html_files:
+            html_words.update(_cached_html_window_words(fp, cache.read_text(fp), cache))
+        for fp in non_vendor_js:
+            reads, inline_calls, diff = _cached_js_window_summary(fp, cache.read_text(fp), cache)
+            window_reads.update(reads)
+            js_inline_calls.update(inline_calls)
+            bare_minus_decl.update(diff)
         for fn in facts.window_defs:
             if (
                 fn in html_words
                 or fn in window_reads
-                or bare_counts.get(fn, 0) > decl_counts.get(fn, 0)
+                or bare_minus_decl[fn] > 0
                 or fn in js_inline_calls
             ):
                 facts.window_used.add(fn)

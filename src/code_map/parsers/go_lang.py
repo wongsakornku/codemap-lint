@@ -15,6 +15,7 @@ _GO_COMMENT = r"//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)"
 _GO_STRING = r'(?:"(?:\\[^\n]|[^"\\\n])*"|\x60[^\x60]*\x60)'
 _GO_RUNE = r"'(?:\\[^\n]|[^'\\\n])*'"
 _NONCODE = re.compile(rf"{_GO_COMMENT}|{_GO_STRING}|{_GO_RUNE}")
+_STRUCTURE = re.compile(rf"{_NONCODE.pattern}|[{{}}()\[\]]")
 _TOKEN = re.compile(rf"(?P<comment>{_GO_COMMENT})|{_GO_STRING}|{_GO_RUNE}|[^\W\d]\w*|:=|\S")
 _IDENT = re.compile(r"[^\W\d]\w*")
 _DELIMITERS = {"(": ")", "[": "]", "{": "}"}
@@ -28,6 +29,29 @@ def is_go_identifier(word: str) -> bool:
 def mask_go_comments_and_strings(lines: list[str]) -> list[str]:
     """Replace comments and literals with spaces, preserving lines and columns."""
     return _NONCODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), "\n".join(lines)).split("\n") if lines else []
+
+
+def go_declaration_source(source: str) -> str:
+    """Elide balanced top-level brace interiors for return-type analysis only."""
+    stack: list[str] = []
+    chunks: list[str] = []
+    offset = 0
+    for match in _STRUCTURE.finditer(source):
+        char = match[0]
+        if len(char) != 1:  # Comment, rune or string (including multiline raw strings).
+            continue
+        if char in _DELIMITERS:
+            if not stack and char == "{":
+                chunks.append(source[offset:match.end()])
+            stack.append(_DELIMITERS[char])
+        elif not stack or stack.pop() != char:
+            return source
+        elif not stack and char == "}":
+            offset = match.start()
+    if stack or not chunks:
+        return source
+    chunks.append(source[offset:])
+    return "".join(chunks)
 
 
 class GoToken(NamedTuple):
@@ -322,12 +346,12 @@ def find_go_symbols(
             elif matches(item.path):
                 add("imports", item.path, rel, item.line, alias=item.alias)
         for i, token in enumerate(go.tokens):
+            after = i + 1
+            if after >= len(go.tokens) or go.tokens[after].text not in ("(", "["):
+                continue
             if i in declaration_names or token.text in _NON_CALLS or not is_go_identifier(token.text):
                 continue
-            after = i + 1
-            if go.text(after) == "[":
-                after = go.closes.get(after, after) + 1
-            if go.text(after) != "(":
+            if go.tokens[after].text == "[" and go.text(go.closes.get(after, after) + 1) != "(":
                 continue
             start = i
             while go.text(start - 1) == "." and is_go_identifier(go.text(start - 2)):

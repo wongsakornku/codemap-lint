@@ -1,14 +1,16 @@
 """Parse HTML and web templates for outlines, DOM wiring, and API references."""
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict
 from collections.abc import Iterator
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 
-from code_map.core.cache import FileCache
+from code_map.core.cache import FileCache, atomic_write_text
 from code_map.core.constants import DEFAULT_API_PREFIXES
 from code_map.core.models import ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
@@ -224,6 +226,174 @@ class _HTMLRequestParser(HTMLParser):
             ))
 
 
+_HTML_LOC_DICT_ATTRS = ("dom_defs", "dom_refs", "event_refs", "handler_defs", "js_defs", "env_reads")
+_HTML_DEF_PATS = (
+    re.compile(r"""window\.([a-zA-Z_][a-zA-Z0-9_]*)\s*="""),
+    re.compile(r"""(?:async\s+)?function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\("""),
+)
+
+
+def _has_io_error(cache: FileCache, fp: str) -> bool:
+    return bool(cache.diagnostics) and any(d.code == "IO001" and d.file == fp for d in cache.diagnostics)
+
+
+def _serialize_html_file_facts(facts: LayerFacts) -> list[Any]:
+    return [
+        [
+            [
+                c.raw, c.norm, c.method, c.line, c.via,
+                c.is_relative, c.dynamic, c.host, c.origin_dynamic,
+                c.wrapper, list(c.unresolved_arguments), c.confidence,
+            ]
+            for c in facts.api_calls
+        ],
+        [[ln, list(ids)] for (_, ln), ids in facts.dom_fallback_groups.items()],
+        [[item["name"], item["line"]] for item in facts.template_includes],
+        *({k: [loc.line for loc in v] for k, v in getattr(facts, attr).items()} for attr in _HTML_LOC_DICT_ATTRS),
+    ]
+
+
+def _deserialize_html_file_facts(rel: str, payload: Any) -> LayerFacts | None:
+    if not isinstance(payload, list) or len(payload) != 3 + len(_HTML_LOC_DICT_ATTRS):
+        return None
+    raw_calls, raw_groups, raw_includes = payload[:3]
+    if not (isinstance(raw_calls, list) and isinstance(raw_groups, list) and isinstance(raw_includes, list)):
+        return None
+    facts = LayerFacts()
+    for row in raw_calls:
+        if not (isinstance(row, list) and len(row) == 12):
+            return None
+        (
+            raw_url, norm, method, ln, via, is_relative, dynamic,
+            host, origin_dynamic, wrapper, unresolved_args, confidence,
+        ) = row
+        if not (
+            isinstance(raw_url, str)
+            and isinstance(norm, str)
+            and (method is None or isinstance(method, str))
+            and type(ln) is int and ln >= 1
+            and isinstance(via, str)
+            and type(is_relative) is bool
+            and type(dynamic) is bool
+            and isinstance(host, str)
+            and type(origin_dynamic) is bool
+            and isinstance(wrapper, str)
+            and isinstance(unresolved_args, list)
+            and all(isinstance(a, str) for a in unresolved_args)
+            and isinstance(confidence, str)
+        ):
+            return None
+        facts.api_calls.append(
+            ApiCall(
+                raw_url, norm, method, rel, ln, via, "",
+                is_relative, dynamic, host, origin_dynamic, wrapper,
+                tuple(unresolved_args), confidence,
+            )
+        )
+    for row in raw_groups:
+        if not (isinstance(row, list) and len(row) == 2):
+            return None
+        ln, ids = row
+        if not (type(ln) is int and ln >= 1 and isinstance(ids, list) and all(isinstance(i, str) for i in ids)):
+            return None
+        facts.dom_fallback_groups[(rel, ln)] = tuple(ids)
+    for row in raw_includes:
+        if not (isinstance(row, list) and len(row) == 2):
+            return None
+        name, ln = row
+        if not (isinstance(name, str) and type(ln) is int and ln >= 1):
+            return None
+        facts.template_includes.append({"name": name, "file": rel, "line": ln})
+    for attr, raw_map in zip(_HTML_LOC_DICT_ATTRS, payload[3:], strict=True):
+        if not isinstance(raw_map, dict):
+            return None
+        bucket: dict[str, list[Location]] = {}
+        for k, raw_lines in raw_map.items():
+            if not (
+                isinstance(k, str)
+                and isinstance(raw_lines, list)
+                and all(type(ln) is int and ln >= 1 for ln in raw_lines)
+            ):
+                return None
+            bucket[k] = [Location(rel, ln) for ln in raw_lines]
+        setattr(facts, attr, bucket)
+    return facts
+
+
+def _extract_html_file_facts(
+    fp: str,
+    rel: str,
+    cache: FileCache,
+    config: ProjectConfig,
+    *,
+    need_full: bool,
+    need_find_or_check: bool,
+    collect_js_defs: bool,
+) -> LayerFacts:
+    facts = LayerFacts()
+    lines = cache.read_lines(fp)
+    if need_find_or_check:
+        src = cache.read_text(fp)
+        lower = src.lower()
+        requests = _HTMLRequestParser(rel, facts, config.api_prefixes)
+        if any(hint in lower for hint in ("hx-", "action", "th:href", "<script")) or _INLINE_CALL_RE.search(src):
+            requests.feed(src)
+            requests.close()
+        facts.template_includes.extend(
+            {"name": target, "file": rel, "line": lineno}
+            for _, target, lineno in _go_template_includes(src)
+        )
+        is_vue = rel.endswith(".vue")
+        script_lines = (
+            vue_script_lines(src) if is_vue else [
+                "; ".join(requests.inline_scripts.get(lineno, ())) for lineno in range(1, len(lines) + 1)
+            ]
+        )
+        if is_vue:
+            for key, locs in extract_js_env_reads("\n".join(script_lines), rel).items():
+                facts.env_reads.setdefault(key, []).extend(locs)
+        facts.api_calls.extend(
+            extract_api_calls_from_lines(
+                script_lines,
+                rel,
+                fp,
+                cache,
+                config.api_prefixes,
+                is_js_file=is_vue,
+                include_enclosing_fn=False,
+            )
+        )
+    for lineno, line in enumerate(lines, 1):
+        if "id" in line:
+            for el_id in iter_dom_defs(line):
+                facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
+        if need_find_or_check:
+            if "on" in line:
+                for fn in HTML_EVENT_PAT.findall(line):
+                    if fn not in _EVENT_KEYWORDS:
+                        facts.event_refs.setdefault(fn, []).append(Location(rel, lineno))
+            if "getElementById" in line or "querySelector" in line or "$(" in line or "jQuery(" in line:
+                line_dom_ids: list[str] = []
+                for pat in DOM_REF_PATS:
+                    for el_id in pat.findall(line):
+                        facts.dom_refs.setdefault(el_id, []).append(Location(rel, lineno))
+                        line_dom_ids.append(el_id)
+                if len(set(line_dom_ids)) >= 2 and ("||" in line or "??" in line):
+                    facts.dom_fallback_groups[(rel, lineno)] = tuple(dict.fromkeys(line_dom_ids))
+            if "{%" in line:
+                for _kind, target in _JINJA_INC_RE.findall(line):
+                    facts.template_includes.append({"name": target, "file": rel, "line": lineno})
+        if need_full and ("window." in line or "function" in line):
+            for pat in _HTML_DEF_PATS:
+                for fn in pat.findall(line):
+                    facts.handler_defs.setdefault(fn, []).append(Location(rel, lineno))
+        if collect_js_defs:
+            name = js_def(line)
+            if name:
+                facts.js_defs.setdefault(name, []).append(Location(rel, lineno))
+    return facts
+
+
 def extract_html_facts(
     html_files: list[str],
     root: Path,
@@ -237,75 +407,42 @@ def extract_html_facts(
     need_full = mode == "check"
     need_find_or_check = mode in ("check", "find")
     collect_js_defs = bool(config.duplicate_helpers.js) and need_full
-    def_pats = (
-        [
-            re.compile(r"""window\.([a-zA-Z_][a-zA-Z0-9_]*)\s*="""),
-            re.compile(r"""(?:async\s+)?function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\("""),
-        ]
-        if need_full
-        else ()
-    )
 
     for fp in html_files:
         rel = rel_path(fp, root)
-        lines = cache.read_lines(fp)
-        if need_find_or_check:
-            src = cache.read_text(fp)
-            lower = src.lower()
-            requests = _HTMLRequestParser(rel, facts, config.api_prefixes)
-            if any(hint in lower for hint in ("hx-", "action", "th:href", "<script")) or _INLINE_CALL_RE.search(src):
-                requests.feed(src)
-                requests.close()
-            facts.template_includes.extend(
-                {"name": target, "file": rel, "line": lineno}
-                for _, target, lineno in _go_template_includes(src)
+        entry = (
+            cache.html_facts_entry(fp, rel, config.api_prefixes, collect_js_defs)
+            if need_full and not _has_io_error(cache, fp)
+            else None
+        )
+        file_facts: LayerFacts | None = None
+        if entry is not None:
+            entry_path, meta = entry
+            try:
+                stored_meta, payload = json.loads(entry_path.read_bytes())
+                if stored_meta == meta:
+                    file_facts = _deserialize_html_file_facts(rel, payload)
+            except (OSError, ValueError, TypeError, RecursionError):
+                pass
+        if file_facts is None:
+            file_facts = _extract_html_file_facts(
+                fp,
+                rel,
+                cache,
+                config,
+                need_full=need_full,
+                need_find_or_check=need_find_or_check,
+                collect_js_defs=collect_js_defs,
             )
-            is_vue = rel.endswith(".vue")
-            script_lines = (
-                vue_script_lines(src) if is_vue else [
-                    "; ".join(requests.inline_scripts.get(lineno, ())) for lineno in range(1, len(lines) + 1)
-                ]
-            )
-            if is_vue:
-                for key, locs in extract_js_env_reads("\n".join(script_lines), rel).items():
-                    facts.env_reads.setdefault(key, []).extend(locs)
-            facts.api_calls.extend(
-                extract_api_calls_from_lines(
-                    script_lines,
-                    rel,
-                    fp,
-                    cache,
-                    config.api_prefixes,
-                    is_js_file=is_vue,
-                    include_enclosing_fn=False,
-                )
-            )
-        for lineno, line in enumerate(lines, 1):
-            if "id" in line:
-                for el_id in iter_dom_defs(line):
-                    facts.dom_defs.setdefault(el_id, []).append(Location(rel, lineno))
-            if need_find_or_check:
-                if "on" in line:
-                    for fn in HTML_EVENT_PAT.findall(line):
-                        if fn not in _EVENT_KEYWORDS:
-                            facts.event_refs.setdefault(fn, []).append(Location(rel, lineno))
-                if "getElementById" in line or "querySelector" in line or "$(" in line or "jQuery(" in line:
-                    line_dom_ids: list[str] = []
-                    for pat in DOM_REF_PATS:
-                        for el_id in pat.findall(line):
-                            facts.dom_refs.setdefault(el_id, []).append(Location(rel, lineno))
-                            line_dom_ids.append(el_id)
-                    if len(set(line_dom_ids)) >= 2 and ("||" in line or "??" in line):
-                        facts.dom_fallback_groups[(rel, lineno)] = tuple(dict.fromkeys(line_dom_ids))
-                if "{%" in line:
-                    for _kind, target in _JINJA_INC_RE.findall(line):
-                        facts.template_includes.append({"name": target, "file": rel, "line": lineno})
-            if need_full and ("window." in line or "function" in line):
-                for pat in def_pats:
-                    for fn in pat.findall(line):
-                        facts.handler_defs.setdefault(fn, []).append(Location(rel, lineno))
-            if collect_js_defs:
-                name = js_def(line)
-                if name:
-                    facts.js_defs.setdefault(name, []).append(Location(rel, lineno))
+            if entry is not None and not _has_io_error(cache, fp):
+                entry_path, meta = entry
+                try:
+                    atomic_write_text(
+                        entry_path,
+                        json.dumps([meta, _serialize_html_file_facts(file_facts)], separators=(",", ":")),
+                        fsync=False,
+                    )
+                except OSError:
+                    pass
+        facts.merge(file_facts)
     return facts

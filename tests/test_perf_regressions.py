@@ -1,13 +1,16 @@
 """Regression tests covering pure-Python performance optimization edge cases."""
 from __future__ import annotations
 
+import gc
 import json
 import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from code_map import cli
 from code_map.core.cache import FileCache, atomic_write_text
 from code_map.core.engine import CodeMapEngine
 from code_map.core.models import ProjectConfig
@@ -19,6 +22,235 @@ from code_map.parsers.sql import iter_sql
 
 
 class TestPerfRegressions(unittest.TestCase):
+    def test_cli_restores_gc_thresholds_after_failed_scan(self) -> None:
+        original = gc.get_threshold()
+        with tempfile.TemporaryDirectory() as tmp, patch("sys.argv", ["code_map", "--root", tmp, "--check"]):
+            with patch.object(CodeMapEngine, "check", side_effect=RuntimeError("interrupted")):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    cli.main()
+        self.assertEqual(gc.get_threshold(), original)
+
+    def test_python_find_pruning_preserves_implicit_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = (
+                '# config\n'
+                '@config()\n'
+                'def decorated(): pass\n'
+                'class Config:\n'
+                '    def run(self): pass\n'
+                'a = ("con"\n'
+                '     "fig")\n'
+                'b = "conf\\x69g"\n'
+                'ｃｏｎｆｉｇ()\n'
+                'obj.config(key=other(config=True))\n'
+                'query = "SELECT config FROM settings"\n'
+            )
+            fp = root / "app.py"
+            fp.write_text(source, encoding="utf-8")
+            engine = CodeMapEngine(root)
+            expected = engine.find("config", limit=0)["python"]
+            self.assertEqual([item["line"] for item in expected["strings"]], [6, 8])
+            self.assertEqual([item["line"] for item in expected["calls"]], [2, 9, 10])
+            self.assertIn("Config.run", [item["name"] for item in expected["definitions"]])
+            self.assertEqual(expected["sql_refs"][0]["line"], 11)
+            fp.write_text(source + "unrelated = compute(42)\n" * 100, encoding="utf-8")
+            self.assertEqual(engine.find("config", limit=0)["python"], expected)
+
+    def test_python_http_pruning_preserves_nested_calls_and_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "client.py").write_text(
+                'if enabled:\n    import requests as client\n'
+                '@client.get("/api/decorator")\n'
+                'def run(arg=client.get("\\x2fapi/default")):\n'
+                '    process(data=client.post(\n'
+                '        f"/api/items/{arg}"\n'
+                '    ))\n'
+                '    return client.delete("/api/" + "old")\n',
+                encoding="utf-8",
+            )
+            engine = CodeMapEngine(root)
+            result = engine.find("/api/")
+            self.assertEqual(
+                [(call["method"], call["norm"]) for call in result["fetches"]],
+                [("GET", "/api/default"), ("POST", "/api/items/{}"), ("DELETE", "/api/old")],
+            )
+
+    def test_python_wrapper_cache_reuses_signatures_and_validates_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            cache_dir = Path(tmp) / "cache"
+            helpers = root / "helpers.py"
+            source = (
+                "import os\nimport requests\n"
+                "def read_env(key): return os.getenv(key)\n"
+                "def send_req(method, path): return requests.request(method, path)\n"
+            )
+            helpers.write_text(source, encoding="utf-8")
+            (root / "app.py").write_text(
+                'from helpers import read_env, send_req\n'
+                'send_req("GET", "/api/orders")\n'
+                'read_env("ORDER_TOKEN")\n',
+                encoding="utf-8",
+            )
+            old = time.time() - 10.0
+            os.utime(helpers, (old, old))
+            initial = helpers.stat()
+
+            def find_orders(engine: CodeMapEngine) -> dict:
+                return engine.find("orders", limit=0)
+
+            expected = find_orders(CodeMapEngine(root))
+            self.assertEqual([call["norm"] for call in expected["fetches"]], ["/api/orders"])
+            self.assertEqual(find_orders(CodeMapEngine(root, parse_cache=cache_dir)), expected)
+            warm = CodeMapEngine(root, parse_cache=cache_dir)
+            self.assertEqual(find_orders(warm), expected)
+            self.assertNotIn(str(helpers), warm.cache._ast)
+            self.assertEqual(warm.find("ORDER_TOKEN"), CodeMapEngine(root).find("ORDER_TOKEN"))
+            self.assertNotIn(str(helpers), warm.cache._ast)
+            self.assertEqual(warm.doctor()["parse_cache"]["entries"], 3)
+
+            # A same-size edit that keeps the timestamp must still invalidate the signatures.
+            edited = source.replace("send_req(method, path)", "send_req(path, method)")
+            helpers.write_text(edited, encoding="utf-8")
+            os.utime(helpers, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+            self.assertEqual(helpers.stat().st_size, initial.st_size)
+            updated = find_orders(CodeMapEngine(root))
+            self.assertEqual(updated["fetches"], [])
+            self.assertEqual(find_orders(CodeMapEngine(root, parse_cache=cache_dir)), updated)
+
+            http_entry, = cache_dir.glob("py-http-*.json")
+            payload = json.loads(http_entry.read_bytes())
+            payload[1] = [["send_req", False, 1]]
+            http_entry.write_text(json.dumps(payload), encoding="utf-8")
+            recovered = CodeMapEngine(root, parse_cache=cache_dir)
+            self.assertEqual(find_orders(recovered), updated)
+            self.assertIn(str(helpers), recovered.cache._ast)
+
+            helpers.write_text(source + "def broken(\n", encoding="utf-8")
+            invalid = find_orders(CodeMapEngine(root))
+            self.assertEqual(invalid["scan_coverage"]["status"], "partial")
+            self.assertEqual(find_orders(CodeMapEngine(root, parse_cache=cache_dir)), invalid)
+
+    def test_python_cached_call_sites_rebind_after_wrapper_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            cache_dir = Path(tmp) / "cache"
+            helpers = root / "helpers.py"
+            helper_source = "import requests\ndef send_req(method, path): return requests.request(method, path)\n"
+            helpers.write_text(helper_source, encoding="utf-8")
+            client = root / "client.py"
+            client_source = (
+                "import asyncio\nimport requests as http\nfrom helpers import send_req, late_req\n"
+                'http.request("PATCH", "/api/direct")\n'
+                '@http.get("/api/decorator")\n'
+                'def run():\n'
+                '    send_req("GET", "/api/wrapper")\n'
+                '    asyncio.to_thread(send_req, "POST", "/api/thread")\n'
+                '    loop.run_in_executor(None, send_req, "DELETE", "/api/executor")\n'
+                '    late_req("PUT", "/api/late")\n'
+            )
+            client.write_text(client_source, encoding="utf-8")
+            aged_ns = time.time_ns() - 10_000_000_000
+            os.utime(client, ns=(aged_ns, aged_ns))
+            initial = client.stat()
+
+            def find_calls(engine: CodeMapEngine) -> dict:
+                return engine.find("api", limit=0)
+
+            expected = find_calls(CodeMapEngine(root))
+            self.assertEqual(
+                [(item["method"], item["norm"]) for item in expected["fetches"]],
+                [("PATCH", "/api/direct"), ("GET", "/api/wrapper"), ("POST", "/api/thread"), ("DELETE", "/api/executor")],
+            )
+            self.assertEqual(find_calls(CodeMapEngine(root, parse_cache=cache_dir)), expected)
+            entry = FileCache(cache_dir).python_wrapper_entry(str(client), "call-sites")
+            assert entry is not None
+            path, _ = entry
+            original_rows = path.read_bytes()
+
+            helpers.write_text(
+                helper_source.replace("send_req(method, path)", "send_req(path, method)")
+                + "def late_req(method, path): return requests.request(method, path)\n",
+                encoding="utf-8",
+            )
+            expected = find_calls(CodeMapEngine(root))
+            self.assertEqual(
+                [(item["method"], item["norm"]) for item in expected["fetches"]],
+                [("PATCH", "/api/direct"), ("PUT", "/api/late")],
+            )
+            self.assertEqual(find_calls(CodeMapEngine(root, parse_cache=cache_dir)), expected)
+            cached_check = CodeMapEngine(root, parse_cache=cache_dir)
+            self.assertEqual(cached_check.check(), CodeMapEngine(root).check())
+            self.assertNotIn(str(client), cached_check.cache._ast)
+            self.assertEqual(path.read_bytes(), original_rows)
+
+            client.write_text(client_source.replace("/api/direct", "/api/update"), encoding="utf-8")
+            os.utime(client, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+            self.assertEqual(client.stat().st_size, initial.st_size)
+            self.assertEqual(client.stat().st_mtime_ns, initial.st_mtime_ns)
+            expected = find_calls(CodeMapEngine(root))
+            self.assertIn("/api/update", [item["norm"] for item in expected["fetches"]])
+            self.assertEqual(find_calls(CodeMapEngine(root, parse_cache=cache_dir)), expected)
+
+            metadata, rows = json.loads(path.read_bytes())
+            rows[0][3] = "invalid"
+            path.write_text(json.dumps([metadata, rows]), encoding="utf-8")
+            recovered = CodeMapEngine(root, parse_cache=cache_dir)
+            self.assertEqual(find_calls(recovered), expected)
+            self.assertIs(json.loads(path.read_bytes())[1][0][3], True)
+
+    def test_go_route_scan_preserves_resource_return_types_and_full_search(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "service.go").write_text(
+                'package main\ntype Service struct {}\n'
+                'func NewService() *Service {\n'
+                '    logMessage(`{raw}`, "}", \'{\') // }\n'
+                '    return &Service{}\n}\n',
+                encoding="utf-8",
+            )
+            (root / "router.go").write_text(
+                'package main\nimport "github.com/gin-gonic/gin"\n'
+                'func (s *Service) Router() *gin.Engine { return gin.New() }\n',
+                encoding="utf-8",
+            )
+            (root / "main.go").write_text(
+                'package main\nfunc main() {\n'
+                '    s := NewService()\n    r := s.Router()\n    r.GET("/api/one", handler)\n}\n',
+                encoding="utf-8",
+            )
+            (root / "other.go").write_text(
+                'package main\nimport h "net\\x2fhttp"\n'
+                'func setup() { h.HandleFunc("/api/two", handler) }\n',
+                encoding="utf-8",
+            )
+            engine = CodeMapEngine(root)
+            result = engine.check()
+            self.assertEqual(result["coverage"]["route_paths"], 2)
+            self.assertNotIn(str(root / "service.go"), engine.cache._go)
+            self.assertEqual(engine.find("logMessage")["go"]["calls"][0]["line"], 4)
+            self.assertEqual(engine.find("/api/one", kinds=["route"])["routes"][0]["line"], 5)
+
+    def test_grouped_ignore_rules_preserve_negation_and_nested_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sub").mkdir()
+            (root / ".gitignore").write_text(
+                '*.py\n*.go\n!keep.py\n!/sub/drop.py\n/sub/drop.py\nonly_dir/\n', encoding="utf-8",
+            )
+            (root / "sub/.gitignore").write_text('!other.py\nkeep.py\n', encoding="utf-8")
+            for rel in ("keep.py", "other.py", "sub/drop.py", "sub/keep.py", "sub/other.py", "only_dir", "lib.go"):
+                (root / rel).write_text("", encoding="utf-8")
+            files = CodeMapEngine(root)._discover().all_files
+            self.assertEqual(
+                [Path(fp).relative_to(root).as_posix() for fp in files if not fp.endswith(".gitignore")],
+                ["keep.py", "only_dir", "sub/other.py"],
+            )
+
     def test_infer_fetch_method_edge_cases(self) -> None:
         cases = [
             (['fetch("/api/items")'], 0, 0, "GET"),
@@ -159,7 +391,8 @@ class TestPerfRegressions(unittest.TestCase):
             atomic_write_text(probe, "ok")
             self.assertEqual(probe.read_text(encoding="utf-8"), "ok")
 
-    def test_parse_cache_mtime_fast_path_for_aged_files(self) -> None:
+    @unittest.skipUnless(os.name == "posix", "requires POSIX inode change times")
+    def test_parse_cache_stat_fast_path_for_aged_files(self) -> None:
         with tempfile.TemporaryDirectory(prefix="codemap_mtime_perf_") as tmp:
             root = Path(tmp)
             cache_dir = root / "cache"
@@ -176,9 +409,13 @@ class TestPerfRegressions(unittest.TestCase):
             go1 = c1.read_go(str(go_file))
             entries = sorted(cache_dir.glob("*.json"))
             self.assertEqual(len(entries), 2)
+            # Put the cache timestamps past the racy window for both mtime and ctime.
+            settled_ns = max(js_file.stat().st_ctime_ns, go_file.stat().st_ctime_ns) + 1_000_000_000
+            for entry in entries:
+                os.utime(entry, ns=(settled_ns, settled_ns))
             mtimes_before = {p: p.stat().st_mtime_ns for p in entries}
 
-            # Warm read via (mtime_ns, size) fast-path should NOT call read_text
+            # The POSIX stat fast path can reuse tokens without reading the source.
             c2 = FileCache(cache_dir)
             original_read_text = c2.read_text
 
@@ -193,17 +430,46 @@ class TestPerfRegressions(unittest.TestCase):
             self.assertEqual(go1.tokens, go2.tokens)
             self.assertEqual({p: p.stat().st_mtime_ns for p in entries}, mtimes_before)
 
-            # Edit invalidates fast-path even if file size is identical
-            js_file.write_text("export function betaa() { return 1; }\n", encoding="utf-8")
+            # Restoring the original mtime after a same-size edit invalidates both token caches.
+            # Replace the files so the test also exercises inode identity.
+            js_replacement = root / "next.js"
+            go_replacement = root / "next.go"
+            js_replacement.write_text("export function betaa() { return 1; }\n", encoding="utf-8")
+            go_replacement.write_text("package main\nfunc Omega() int { return 1 }\n", encoding="utf-8")
+            os.utime(js_replacement, (old, old))
+            os.utime(go_replacement, (old, old))
+            js_replacement.replace(js_file)
+            go_replacement.replace(go_file)
             c3 = FileCache(cache_dir)
             self.assertIn("betaa", [t.text for t in c3.read_js(str(js_file)).tokens])
+            self.assertIn("Omega", [t.text for t in c3.read_go(str(go_file)).tokens])
 
             # Corrupt cache entry falls back cleanly
             for entry in entries:
                 entry.write_text("{bad", encoding="utf-8")
             c4 = FileCache(cache_dir)
             self.assertIn("betaa", [t.text for t in c4.read_js(str(js_file)).tokens])
-            self.assertIn("Alpha", [t.text for t in c4.read_go(str(go_file)).tokens])
+            self.assertIn("Omega", [t.text for t in c4.read_go(str(go_file)).tokens])
+
+    def test_tokens_from_preloaded_text_are_validated_by_content(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            cache = FileCache(cache_dir)
+            js_file = str(root / "mod.js")
+            go_file = str(root / "mod.go")
+            for source, read_tokens in ((js_file, FileCache.read_js), (go_file, FileCache.read_go)):
+                with self.subTest(source=source):
+                    Path(source).write_text("alpha", encoding="utf-8")
+                    cache.read_text(source)
+                    Path(source).write_text("omega", encoding="utf-8")
+                    self.assertEqual([t.text for t in read_tokens(cache, source).tokens], ["alpha"])
+
+                    # Exercise an entry aged past the timestamp guard independently of scheduler timing.
+                    settled_ns = Path(source).stat().st_ctime_ns + 1_000_000_000
+                    for entry in cache_dir.glob("*.json"):
+                        os.utime(entry, ns=(settled_ns, settled_ns))
+                    self.assertEqual([t.text for t in read_tokens(FileCache(cache_dir), source).tokens], ["omega"])
 
     def test_layer_facts_disk_cache_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory(prefix="codemap_facts_perf_") as tmp:
@@ -245,6 +511,13 @@ class TestPerfRegressions(unittest.TestCase):
             e5 = CodeMapEngine(root, parse_cache=cache_dir)
             self.assertEqual(e5.check(), r3)
 
+            # A manifest from the previous cache version is rebuilt automatically.
+            old_entry = json.loads(facts_entries[0].read_bytes())
+            old_entry[0][0] = "facts-1"
+            atomic_write_text(facts_entries[0], json.dumps(old_entry), fsync=False)
+            self.assertEqual(CodeMapEngine(root, parse_cache=cache_dir).check(), r3)
+            self.assertEqual(json.loads(facts_entries[0].read_bytes())[0][0], "facts-2")
+
             # Added file invalidates cache
             extra = root / "extra.js"
             extra.write_text("fetch('/api/extra');\n", encoding="utf-8")
@@ -273,6 +546,211 @@ class TestPerfRegressions(unittest.TestCase):
             doc = e9.doctor()
             self.assertTrue(doc["parse_cache"]["enabled"])
             self.assertGreaterEqual(doc["parse_cache"]["entries"], 1)
+
+    def test_check_cache_invalidates_after_restoring_aged_mtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            cache_dir = Path(tmp) / "cache"
+            (root / "server.py").write_text(
+                "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/api/ping')\ndef ping(): pass\n",
+                encoding="utf-8",
+            )
+            client = root / "client.js"
+            client.write_text("fetch('/api/ping');\n", encoding="utf-8")
+            old_ns = time.time_ns() - 10_000_000_000
+            os.utime(client, ns=(old_ns, old_ns))
+            original = client.stat()
+
+            warm = CodeMapEngine(root, parse_cache=cache_dir).check()
+            self.assertEqual(warm["unmapped_fetches"], [])
+            client.write_text("fetch('/api/pong');\n", encoding="utf-8")
+            os.utime(client, ns=(original.st_atime_ns, original.st_mtime_ns))
+            self.assertEqual(client.stat().st_size, original.st_size)
+            self.assertEqual(client.stat().st_mtime_ns, original.st_mtime_ns)
+
+            expected = CodeMapEngine(root).check()
+            self.assertEqual(len(expected["unmapped_fetches"]), 1)
+            self.assertEqual(CodeMapEngine(root, parse_cache=cache_dir).check(), expected)
+            self.assertEqual(CodeMapEngine(root, parse_cache=cache_dir).check(), expected)
+
+    def test_layer_facts_are_not_saved_if_source_changes_during_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            cache_dir = Path(tmp) / "cache"
+            client = root / "client.js"
+            client.write_text("fetch('/api/ping');\n", encoding="utf-8")
+            read_text = FileCache.read_text
+
+            def edit_after_read(cache: FileCache, fp: str) -> str:
+                text = read_text(cache, fp)
+                if fp == str(client) and text == "fetch('/api/ping');\n":
+                    client.write_text("fetch('/api/pong');\n", encoding="utf-8")
+                return text
+
+            with patch.object(FileCache, "read_text", edit_after_read):
+                CodeMapEngine(root, parse_cache=cache_dir).check()
+            self.assertIn("pong", client.read_text(encoding="utf-8"))
+            self.assertEqual(list(cache_dir.glob("facts-*.json")), [])
+            self.assertEqual(CodeMapEngine(root, parse_cache=cache_dir).check(), CodeMapEngine(root).check())
+
+    def test_window_summary_cache_reuses_per_file_and_validates_cross_file_usage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            cache_dir = Path(tmp) / "cache"
+            defs = root / "defs.js"
+            caller = root / "caller.js"
+            page = root / "index.html"
+
+            defs_src = (
+                "window.usedByHtml = function() {};\n"
+                "window.usedByBare = function() {};\n"
+                "window.unusedName = function() {};\n"
+                "function usedByBare() {}\n"
+            )
+            caller_src = "function callSite() { return usedByBare(); }\n"
+            page_src = "<button onclick=\"usedByHtml()\">Go</button>\n"
+            defs.write_text(defs_src, encoding="utf-8")
+            caller.write_text(caller_src, encoding="utf-8")
+            page.write_text(page_src, encoding="utf-8")
+
+            aged_ns = time.time_ns() - 10_000_000_000
+            for path in (defs, caller, page):
+                os.utime(path, ns=(aged_ns, aged_ns))
+            caller_initial = caller.stat()
+            page_initial = page.stat()
+
+            expected = CodeMapEngine(root).check()
+            self.assertEqual(list(expected["unused_window_handlers"]), ["unusedName"])
+            cached = CodeMapEngine(root, parse_cache=cache_dir)
+            self.assertEqual(cached.check(), expected)
+            win_js = sorted(cache_dir.glob("win-js-*.json"))
+            win_html = sorted(cache_dir.glob("win-html-*.json"))
+            self.assertEqual(len(win_js), 2)
+            self.assertEqual(len(win_html), 1)
+            mtimes = {p: p.stat().st_mtime_ns for p in (*win_js, *win_html)}
+            self.assertGreaterEqual(cached.doctor()["parse_cache"]["entries"], 3)
+
+            # Warm run after facts invalidation reuses win-* entries without rewriting them.
+            for facts_entry in cache_dir.glob("facts-*.json"):
+                facts_entry.unlink()
+            warm = CodeMapEngine(root, parse_cache=cache_dir)
+            self.assertEqual(warm.check(), expected)
+            self.assertEqual({p: p.stat().st_mtime_ns for p in (*win_js, *win_html)}, mtimes)
+
+            # Same-size edit on caller.js with restored aged mtime invalidates only caller.js.
+            caller_edited = caller_src.replace("usedByBare", "unusedName")
+            self.assertEqual(len(caller_edited), len(caller_src))
+            caller.write_text(caller_edited, encoding="utf-8")
+            os.utime(caller, ns=(caller_initial.st_atime_ns, caller_initial.st_mtime_ns))
+            expected = CodeMapEngine(root).check()
+            self.assertEqual(list(expected["unused_window_handlers"]), ["usedByBare"])
+            self.assertEqual(CodeMapEngine(root, parse_cache=cache_dir).check(), expected)
+
+            # Same-size edit on index.html with restored aged mtime updates cross-file usage.
+            page_edited = page_src.replace("usedByHtml", "usedByBare")
+            self.assertEqual(len(page_edited), len(page_src))
+            page.write_text(page_edited, encoding="utf-8")
+            os.utime(page, ns=(page_initial.st_atime_ns, page_initial.st_mtime_ns))
+            expected = CodeMapEngine(root).check()
+            self.assertEqual(list(expected["unused_window_handlers"]), ["usedByHtml"])
+            self.assertEqual(CodeMapEngine(root, parse_cache=cache_dir).check(), expected)
+
+            # Corrupt entries (invalid bool count in diff and malformed JSON) recover cleanly.
+            for facts_entry in cache_dir.glob("facts-*.json"):
+                facts_entry.unlink()
+            for entry in win_js:
+                meta, payload = json.loads(entry.read_bytes())
+                payload[2]["bad"] = True
+                entry.write_text(json.dumps([meta, payload]), encoding="utf-8")
+            win_html[0].write_text("{corrupt", encoding="utf-8")
+            self.assertEqual(CodeMapEngine(root, parse_cache=cache_dir).check(), expected)
+            for entry in win_js:
+                self.assertNotIn("bad", json.loads(entry.read_bytes())[1][2])
+            self.assertIn("usedByBare", json.loads(win_html[0].read_bytes())[1])
+
+            # Repos without window assignments do not write win-* cache files.
+            empty_root = Path(tmp) / "no-window"
+            empty_root.mkdir()
+            empty_cache = Path(tmp) / "no-window-cache"
+            (empty_root / "plain.js").write_text("function hello() { return 1; }\n", encoding="utf-8")
+            (empty_root / "plain.html").write_text("<div>hello</div>\n", encoding="utf-8")
+            CodeMapEngine(empty_root, parse_cache=empty_cache).check()
+            self.assertEqual(list(empty_cache.glob("win-*.json")), [])
+
+    def test_html_facts_cache_reuses_per_file_and_validates_freshness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            cache_dir = Path(tmp) / "cache"
+            find_cache = Path(tmp) / "find-cache"
+            page = root / "index.html"
+            other = root / "other.html"
+            (root / "server.py").write_text(
+                "from fastapi import FastAPI\napp = FastAPI()\n"
+                "@app.get('/api/ping')\ndef ping(): return {'ok': True}\n",
+                encoding="utf-8",
+            )
+            page_src = (
+                '<div id="main"><button onclick="runMain()" hx-get="/api/ping" hx-target="#main">Go</button></div>\n'
+                '<script>\n'
+                'function runMain() { fetch("/api/ping"); }\n'
+                'const el = document.getElementById("main") || document.getElementById("alt");\n'
+                '</script>\n'
+            )
+            other_src = '<div id="alt"></div>\n'
+            page.write_text(page_src, encoding="utf-8")
+            other.write_text(other_src, encoding="utf-8")
+            aged_ns = time.time_ns() - 10_000_000_000
+            for path in (page, other):
+                os.utime(path, ns=(aged_ns, aged_ns))
+            initial = page.stat()
+
+            # find() should not populate check-mode html-* cache entries.
+            CodeMapEngine(root, parse_cache=find_cache).find("ping")
+            self.assertEqual(list(find_cache.glob("html-*.json")), [])
+
+            expected = CodeMapEngine(root).check()
+            cached = CodeMapEngine(root, parse_cache=cache_dir)
+            self.assertEqual(cached.check(), expected)
+            html_entries = sorted(cache_dir.glob("html-*.json"))
+            self.assertEqual(len(html_entries), 2)
+            mtimes = {p: p.stat().st_mtime_ns for p in html_entries}
+            self.assertGreaterEqual(cached.doctor()["parse_cache"]["entries"], 2)
+
+            # Warm run after facts invalidation reuses html-* entries without rewriting them.
+            for facts_entry in cache_dir.glob("facts-*.json"):
+                facts_entry.unlink()
+            self.assertEqual(CodeMapEngine(root, parse_cache=cache_dir).check(), expected)
+            self.assertEqual({p: p.stat().st_mtime_ns for p in html_entries}, mtimes)
+
+            # Same-size edit with restored aged mtime invalidates that file's cache entry.
+            page_edited = page_src.replace("/api/ping", "/api/pong")
+            self.assertEqual(len(page_edited), len(page_src))
+            page.write_text(page_edited, encoding="utf-8")
+            os.utime(page, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+            expected_edited = CodeMapEngine(root).check()
+            self.assertEqual(len(expected_edited["unmapped_fetches"]), 2)
+            self.assertEqual(CodeMapEngine(root, parse_cache=cache_dir).check(), expected_edited)
+
+            # Different api_prefixes config recomputes instead of reusing mismatched cached calls.
+            custom_cfg = ProjectConfig(api_prefixes=("/custom/",))
+            expected_custom = CodeMapEngine(root, config=custom_cfg).check()
+            self.assertEqual(CodeMapEngine(root, config=custom_cfg, parse_cache=cache_dir).check(), expected_custom)
+
+            # Corrupt entries (invalid bool line and malformed JSON) recover cleanly.
+            for facts_entry in cache_dir.glob("facts-*.json"):
+                facts_entry.unlink()
+            meta, payload = json.loads(html_entries[0].read_bytes())
+            payload[0] = [["/api/bad", "/api/bad", "GET", True, "call", True, False, "", False, "", [], "high"]]
+            html_entries[0].write_text(json.dumps([meta, payload]), encoding="utf-8")
+            html_entries[1].write_text("{corrupt", encoding="utf-8")
+            self.assertEqual(CodeMapEngine(root, parse_cache=cache_dir).check(), expected_edited)
+            repaired_meta, repaired_payload = json.loads(html_entries[0].read_bytes())
+            self.assertEqual(repaired_meta[0], "html-facts-1")
+            self.assertFalse(any(row[3] is True for row in repaired_payload[0]))
 
 
 if __name__ == "__main__":
