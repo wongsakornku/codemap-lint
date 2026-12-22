@@ -21,6 +21,8 @@
 
 ## Verification
 
+If the gitignored installer scripts are present, use `./install-local.sh --python python3.15` for a checkout install or `./install-pypi.sh --python python3.15` for a PyPI install.
+
 ```bash
 PYTHONPATH=src python -m unittest discover -s tests
 ruff check src tests

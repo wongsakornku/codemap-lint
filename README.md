@@ -31,7 +31,7 @@ missing_onclick_handlers:
 uvx codemap-lint --check
 
 # Or install into your environment
-pip install codemap-lint
+python -m pip install codemap-lint
 codemap-lint --check
 
 # Refresh a pipx-installed copy
@@ -40,6 +40,10 @@ codemap-lint update
 # Or run the latest main branch from GitHub
 uvx --from git+https://github.com/wongsakornku/codemap-lint codemap-lint --check
 ```
+
+Python 3.11 is the minimum supported version. On Python 3.15, run `python3.15 -m pip install codemap-lint` to select that interpreter explicitly.
+
+If you have the gitignored installer scripts in your checkout, use `./install-pypi.sh --python python3.15` to install from PyPI or `./install-local.sh --python python3.15` to install from the checkout.
 
 For restricted agent sandboxes and standalone `zipapp` builds (Node.js, Go, Java), see [Installation Notes](docs/cli-reference.md#installation-notes).
 
