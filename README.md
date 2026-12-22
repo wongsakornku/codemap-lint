@@ -137,6 +137,12 @@ Coverage: complete
 
 `--strict` exits with status 1 for this wiring error. In CI, pass the PR base ref to check the PR's changes.
 
+## When to use it
+
+`codemap-lint` is built for repos where you want fast, zero-build code navigation (`--outline`, `--find`, `--trace`, `--diff`) and static checks over string-based wiring—whether that is a polyglot web app, REST/HTMX templates, a backend-only service (Python, Go, Java/Kotlin), or Robot Framework test suites.
+
+If your project is a pure TypeScript monorepo with end-to-end tRPC, GraphQL, or OpenAPI codegen, your type system already covers most API request/route checks. `codemap-lint` is not a replacement for compile-time schemas, though it can still help with edges outside that contract (raw `fetch` calls, webhooks, env/config reads, SQL inventory, doc checks, and zero-build impact traces).
+
 ## Supported Stacks
 
 - **Python:** FastAPI, Flask, HTML/Jinja2, Vanilla JS
@@ -145,6 +151,7 @@ Coverage: complete
 - **Go:** Gin, Echo, Chi, Fiber, Go 1.22 `net/http`
 - **Java / Kotlin:** Spring Boot, Spring WebFlux, Thymeleaf, JSP, `@Value` / `@ConfigurationProperties`
 - **HTMX / HTML:** Root-relative request checks in HTML, Go templates, and `templ`
+- **Robot Framework:** Test and keyword outlines, definition/caller search, local resource & Python keyword library traces, and RequestsLibrary route links
 - **SQL & Config:** `.sql` DDL/statements, `.env.example`, `application.properties`, `application.yml`, `*.sh`
 
 See [Supported Stacks](docs/supported-stacks.md) for framework-specific behavior and examples.
