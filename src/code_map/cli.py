@@ -139,7 +139,7 @@ def _select_kinds(result: dict[str, Any], kinds: list[str]) -> dict[str, Any]:
     if "text" in kinds:
         keys.update(("text", "other", "unclassified", "unclassified_total"))
     selected = {k: v for k, v in result.items() if k in keys}
-    for lang in ("js", "python", "java", "go"):
+    for lang in ("js", "python", "java", "go", "robot"):
         symbols = result.get(lang, {})
         for kind, key in (("definition", "definitions"), ("caller", "calls")):
             if kind in kinds and symbols.get(key):

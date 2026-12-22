@@ -6,13 +6,17 @@ import re
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from code_map.core.cache import FileCache
 from code_map.core.constants import HTTP_VERBS
 from code_map.core.models import DiscoveredFiles, LayerFacts, RouteDef
 from code_map.discovery import rel_path
 from code_map.frameworks.common import RouteMatcher, normalize_api_path, route_match_key
+from code_map.parsers.robot import robot_name
+
+if TYPE_CHECKING:
+    from code_map.parsers.robot_wiring import RobotProject
 
 _CALL_NAME_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\s*\(")
 _JS_KEYWORDS = frozenset(
@@ -25,7 +29,7 @@ class GraphNode:
     """Vertex in the lightweight multi-hop call graph."""
 
     id: str
-    kind: str  # "route" | "py_fn" | "js_fn" | "go_fn" | "symbol"
+    kind: str
     label: str
     file: str = ""
     line: int = 0
@@ -63,10 +67,13 @@ class CallGraph:
         if node.kind == "route":
             self._route_matcher = None
         for alias in _aliases_for(node):
-            seen = self._by_name_sets[alias]
-            if node.id not in seen:
-                seen.add(node.id)
-                self.by_name[alias].append(node.id)
+            self.add_alias(node.id, alias)
+
+    def add_alias(self, node_id: str, alias: str) -> None:
+        seen = self._by_name_sets[alias]
+        if node_id not in seen:
+            seen.add(node_id)
+            self.by_name[alias].append(node_id)
 
     def add_edge(self, edge: GraphEdge) -> None:
         sig = (edge.source, edge.target, edge.kind, edge.file, edge.line)
@@ -102,11 +109,13 @@ class CallGraph:
                     return sorted(matched)
         q_lower = q.lower()
         partial = [nid for nid, n in self.nodes.items() if n.label.lower() == q_lower]
-        return sorted(partial)
+        return sorted(set(partial) | set(self.by_name.get(f"robot-name:{robot_name(q)}", ())))
 
 
 def _aliases_for(node: GraphNode) -> tuple[str, ...]:
     out = [node.id, node.label]
+    if node.kind in ("robot_keyword", "robot_task", "robot_test", "robot_suite"):
+        return node.id, node.label, node.file, f"robot-name:{robot_name(node.label)}"
     if "." in node.label:
         out.append(node.label.rsplit(".", 1)[-1])
     if node.kind == "route" and " " in node.label:
@@ -266,6 +275,41 @@ def _enclosing_js_node(file_spans: dict[str, list[tuple[int, int, str]]], rel: s
     return best_id
 
 
+def _index_robot(
+    graph: CallGraph, project: RobotProject, python: dict[tuple[str, int], str],
+) -> dict[tuple[str, str], str]:
+    from code_map.parsers.robot_wiring import robot_node_id
+
+    owners = {}
+    for path, keywords in project.python_libraries.items():
+        for name, lines in keywords.items():
+            for line in lines:
+                if node := python.get((path.as_posix(), line)):
+                    graph.add_alias(node, f"robot-name:{name}")
+    for path, source in project.sources.items():
+        file = path.as_posix()
+        for item in source.definitions:
+            node = robot_node_id(file, item.start_line)
+            graph.add_node(GraphNode(node, item.kind, item.name, file, item.start_line))
+            owners[file, item.name] = node
+        if any(call.owner == 0 for call in source.calls):
+            suite = robot_node_id(file, 0)
+            graph.add_node(GraphNode(suite, "robot_suite", path.stem, file))
+            owners[file, ""] = suite
+    for path in project.sources:
+        file = path.as_posix()
+        for call in project.calls(path):
+            targets = project.keyword_targets(path, call.name)
+            if len(targets) != 1:
+                continue
+            target, line = next(iter(targets))
+            target_file = target.as_posix()
+            node = python.get((target_file, line)) if target.suffix == ".py" else robot_node_id(target_file, line)
+            if node is not None:
+                graph.add_edge(GraphEdge(robot_node_id(file, call.owner), node, "calls", file, call.line))
+    return owners
+
+
 def build_call_graph(
     facts: LayerFacts,
     discovered: DiscoveredFiles,
@@ -274,7 +318,13 @@ def build_call_graph(
 ) -> CallGraph:
     """Build a cross-layer directed graph connecting client callers, HTTP routes, and functions."""
     graph = CallGraph()
-    py_locs = _index_python(graph, discovered.py_files, root, cache)
+    robot = None
+    py_files = discovered.py_files
+    if discovered.robot_files:
+        robot = cache.robot_project(discovered, root)
+        library_files = {str(root / path) for path in robot.python_libraries}
+        py_files = py_files + [fp for fp in discovered.py_test_files if fp in library_files]
+    py_locs = _index_python(graph, py_files, root, cache)
     js_files = list(dict.fromkeys(discovered.js_non_vendor_files + discovered.ts_files))
     js_names, js_spans, js_file_defs, js_name_nodes = _index_js_ts(graph, js_files, root, cache)
 
@@ -345,8 +395,31 @@ def build_call_graph(
         if call.source in go_nodes and call.target in go_nodes:
             graph.add_edge(GraphEdge(call.source, call.target, "calls", call.site.file, call.site.line))
 
+    robot_owners = _index_robot(graph, robot, py_locs) if robot is not None else {}
     matcher = RouteMatcher({key: {key} for key in routes_by_key})
     for call in facts.api_calls:
+        if call.via == "robot":
+            from code_map.parsers.robot_wiring import is_local_robot_request
+
+            owner = robot_owners.get((call.file, call.enclosing_fn))
+            if owner is None:
+                continue
+            matched = (matcher.match(call.norm) or ()) if is_local_robot_request(call) else ()
+            targets = {
+                f"route:{method} {route.norm}"
+                for key in matched for route in routes_by_key[key]
+                for method in (verb.strip().upper() for verb in route.method.split(","))
+                if method in (call.method, "ANY")
+            }
+            if not targets:
+                node = f"robot-request:{call.file}:{call.line}:{call.method}:{call.norm or call.raw}"
+                path = call.norm or call.raw or call.wrapper
+                label = f"{call.method} {path}"
+                graph.add_node(GraphNode(node, "robot_request", label, call.file, call.line))
+                targets.add(node)
+            for target in sorted(targets):
+                graph.add_edge(GraphEdge(owner, target, "fetches", call.file, call.line))
+            continue
         if call.via == "path_ref" or call.origin_dynamic or call.unresolved_arguments:
             continue
         matched_keys = matcher.match(call.norm)

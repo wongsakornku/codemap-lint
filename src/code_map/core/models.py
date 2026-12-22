@@ -369,6 +369,7 @@ class DiscoveredFiles:
     env_files: list[str] = field(default_factory=list)
     shell_files: list[str] = field(default_factory=list)
     doc_files: list[str] = field(default_factory=list)
+    robot_files: list[str] = field(default_factory=list)
     other_files: list[str] = field(default_factory=list)
     all_files: list[str] = field(default_factory=list)
     skipped_oversized: list[str] = field(default_factory=list)

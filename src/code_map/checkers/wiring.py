@@ -131,6 +131,11 @@ def check_wiring(
         if f.origin_dynamic:
             unresolved_api_origins.append({**f.to_dict(), "reason": "host or base URL could not be determined statically"})
             continue
+        if f.via == "robot":
+            from code_map.parsers.robot_wiring import is_local_robot_request
+
+            if not is_local_robot_request(f):
+                continue
         checked += 1
         call_conf = _CONFIDENCE_RANK.get(f.effective_confidence, 2)
         allowed = route_matcher.match(f.norm)

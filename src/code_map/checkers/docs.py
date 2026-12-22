@@ -22,7 +22,7 @@ from code_map.discovery import (
 from code_map.frameworks.common import RouteMatcher, normalize_api_path, route_match_key
 
 _DOC_TICK_PAT = re.compile(r"`([^`\n]+)`")
-_DOC_EXTRA_SOURCE_EXT = (".dart", ".robot")
+_DOC_EXTRA_SOURCE_EXT = (".dart", ".robot", ".resource")
 _DOC_PATH_EXT = (
     ".py", ".js", ".mjs", ".ts", ".tsx", ".vue", ".html", ".htm", ".css", ".md", ".sh",
     ".toml", ".txt", ".json", ".yml", ".yaml", ".properties", ".go", ".gohtml", ".tmpl", ".templ",

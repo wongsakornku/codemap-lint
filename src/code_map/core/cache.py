@@ -16,11 +16,13 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from code_map import __version__
 from code_map.core.constants import HTTP_VERBS
-from code_map.core.models import ApiCall, Diagnostic, GoCall, LayerFacts, Location, RouteDef
+from code_map.core.models import ApiCall, Diagnostic, DiscoveredFiles, GoCall, LayerFacts, Location, RouteDef
 
 if TYPE_CHECKING:
     from code_map.parsers.go_lang import GoSource
     from code_map.parsers.js_source import JSSource
+    from code_map.parsers.robot import RobotSource
+    from code_map.parsers.robot_wiring import RobotProject
 
 _RACY_WINDOW_NS = 100_000_000  # 100 ms guard for same-tick edits
 _POSIX_CHANGE_TIME = os.name == "posix"
@@ -438,6 +440,8 @@ class FileCache:
         self._lines: dict[str, list[str]] = {}
         self._ast: dict[str, Optional[ast.AST]] = {}
         self._go: dict[str, GoSource] = {}
+        self._robot: dict[str, RobotSource] = {}
+        self._robot_project: tuple[DiscoveredFiles, Path, RobotProject] | None = None
         self._js: dict[str, JSSource] = {}
         self._js_spans: dict[str, list[tuple[int, int, str]]] = {}
         self.diagnostics: list[Diagnostic] = []
@@ -451,8 +455,25 @@ class FileCache:
         self._ast.clear()
         self._js_spans.clear()
         self._go.clear()
+        self._robot.clear()
+        self._robot_project = None
         self._js.clear()
         self.diagnostics.clear()
+
+    def robot_project(self, discovered: DiscoveredFiles, root: Path) -> RobotProject:
+        project = self._robot_project
+        if project is None or project[0] is not discovered or project[1] != root:
+            from code_map.parsers.robot_wiring import RobotProject
+
+            project = self._robot_project = (discovered, root, RobotProject(discovered, root, self))
+        return project[2]
+
+    def read_robot(self, fp: str) -> RobotSource:
+        if fp not in self._robot:
+            from code_map.parsers.robot import parse_robot
+
+            self._robot[fp] = parse_robot(self.read_lines(fp))
+        return self._robot[fp]
 
     def read_text(self, fp: str) -> str:
         if fp not in self._text:

@@ -48,6 +48,8 @@ def _format_outline_item(it: dict[str, Any]) -> list[str]:
 def format_outline(res: dict[str, Any]) -> str:
     if res.get("error"):
         return f"{res.get('file')}: {res['error']}"
+    if res.get("skipped") == "generated_robot_output":
+        return f"{res['file']}: skipped Robot Framework output"
     if "directory" in res:
         lines = [f"# outline: {res['directory']} ({res['total_files']} file(s), detail={res['detail']})"]
         files = res.get("files", [])
@@ -155,7 +157,8 @@ def format_find(res: dict[str, Any], limit: int = DEFAULT_OUTPUT_LIMIT) -> str:
             method = f"{f['method']} " if f.get("method") else ""
             if missing := f.get("unresolved_arguments"):
                 tag = "  (unresolved " + ", ".join(missing) + ")"
-            destination = f["raw"] or f"{f['wrapper']}()"
+            destination = f.get("norm") if f.get("via") == "robot" else f["raw"]
+            destination = destination or f["raw"] or f"{f['wrapper']}()"
             lines.append(f"  {method}{destination} -> {f['file']}:{f['line']}{fn}{tag}")
             if trace := f.get("route_trace"):
                 status = {
@@ -240,7 +243,7 @@ def format_find(res: dict[str, Any], limit: int = DEFAULT_OUTPUT_LIMIT) -> str:
         for st in py["strings"]:
             lines.append(f"  {st['file']}:{st['line']}: {st['name']!r}")
 
-    for language in ("java", "go"):
+    for language in ("java", "go", "robot"):
         symbols = res.get(language) or {}
         if symbols.get("contexts"):
             contexts = symbols["contexts"]
@@ -291,6 +294,11 @@ def format_find(res: dict[str, Any], limit: int = DEFAULT_OUTPUT_LIMIT) -> str:
                         if item.get("owner"):
                             label = f"{item['owner']} -> {label}"
                         by_call_file[item["file"]][label].append(str(item["line"]))
+                    elif language == "robot" and key == "calls" and item.get("owner"):
+                        owner = item["owner"]
+                        if count := item.get("owner_count"):
+                            owner = f"{owner} (+{count - 1} more)"
+                        by_name[f"{owner} -> {item['name']}"].append(item)
                     else:
                         by_name[label].append(item)
                     if item.get("candidates"):

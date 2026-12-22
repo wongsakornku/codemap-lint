@@ -20,6 +20,7 @@ from code_map.core.constants import (
     JS_TS_EXTS,
     JSP_EXTS,
     JVM_EXTS,
+    ROBOT_EXTS,
     TS_EXTS,
 )
 from code_map.core.models import (
@@ -31,7 +32,7 @@ from code_map.core.models import (
     ProjectConfig,
     RouteDef,
 )
-from code_map.discovery import discover_files, find_nested_git_repos, rel_path
+from code_map.discovery import discover_files, find_nested_git_repos, is_robot_artifact, rel_path
 
 if TYPE_CHECKING:
     from code_map.parsers.js_source import LiteralPositions
@@ -361,7 +362,7 @@ def _has_structured(res: dict[str, Any]) -> bool:
         )
     ):
         return True
-    return any(v for sec in ("js", "python", "java", "go") for k, v in (res.get(sec) or {}).items() if k != "truncated")
+    return any(v for sec in ("js", "python", "java", "go", "robot") for k, v in (res.get(sec) or {}).items() if k != "truncated")
 
 
 class CodeMapEngine:
@@ -772,6 +773,11 @@ class CodeMapEngine:
 
                 _merge_guarded("env_shell", extract_env_shell_facts, env_files, shell_files, self.root, self.cache)
 
+        if discovered.robot_files and mode in ("check", "diff", "find", "trace"):
+            from code_map.parsers.robot_wiring import extract_robot_facts
+
+            _merge_guarded("robot", extract_robot_facts, discovered, self.root, self.cache)
+
         if facts.routes:
             seen_routes: set[tuple[str, str, str, int, str, int]] = set()
             deduped = []
@@ -851,6 +857,10 @@ class CodeMapEngine:
 
             is_python = True
             items = outline_python(abs_path, self.cache, route_label_fn=_combined_route_label, detail=detail)
+        elif rel.endswith(ROBOT_EXTS):
+            from code_map.parsers.robot import outline_robot
+
+            items = outline_robot(str(abs_path), self.cache, detail)
         elif rel.endswith(".vue"):
             from code_map.parsers.typescript import outline_ts_react
             from code_map.parsers.vue_sfc import vue_script_lines
@@ -922,7 +932,8 @@ class CodeMapEngine:
                     items.extend(outline_node_routes(rel, src, self.cache.read_js(str(abs_path))))
                     items.sort(key=lambda item: item.start_line)
             parser_fallback = not rpath and not rel.endswith(JS_EXTS)
-        items = _apply_outline_detail(items, lines, detail, is_python=is_python)
+        if not rel.endswith(ROBOT_EXTS):
+            items = _apply_outline_detail(items, lines, detail, is_python=is_python)
         return {
             "file": rel,
             "total_lines": len(lines),
@@ -944,6 +955,13 @@ class CodeMapEngine:
         p = Path(filepath)
         abs_path = p if p.is_absolute() else self.root / filepath
         if abs_path.is_file():
+            if is_robot_artifact(abs_path):
+                return {
+                    "file": rel_path(abs_path, self.root),
+                    "total_lines": 0,
+                    "items": [],
+                    "skipped": "generated_robot_output",
+                }
             return self._outline_file(abs_path, detail=detail)
         if abs_path.is_dir():
             abs_dir = abs_path.resolve()
@@ -956,6 +974,7 @@ class CodeMapEngine:
                 + discovered.java_files
                 + discovered.html_files
                 + discovered.jsp_files
+                + discovered.robot_files
                 + [fp for fp in discovered.other_files if fp.endswith(".sql")]
             )
             seen: set[str] = set()
@@ -1520,6 +1539,7 @@ class CodeMapEngine:
             "files": {
                 "total": len(discovered.all_files),
                 "python": len(discovered.py_files),
+                **({"robot": len(discovered.robot_files)} if discovered.robot_files else {}),
                 "py_tests": len(discovered.py_test_files),
                 "js": len(discovered.js_files),
                 "ts": len(discovered.ts_files),
@@ -1892,7 +1912,12 @@ class CodeMapEngine:
             if call.origin_dynamic:
                 return {"status": "unresolved_origin"}
             if not call.is_relative or call.host or call.raw.startswith("//"):
-                return {"status": "explicit_origin"}
+                if call.via != "robot":
+                    return {"status": "explicit_origin"}
+                from code_map.parsers.robot_wiring import is_local_robot_request
+
+                if not is_local_robot_request(call):
+                    return {"status": "explicit_origin"}
             if not call.method or call.unresolved_arguments:
                 return {"status": "unresolved_request"}
             signature = (call.method, call.norm)
@@ -1920,11 +1945,19 @@ class CodeMapEngine:
         fetches: list[dict[str, Any]] = []
         owned_fetches: list[dict[str, Any]] = []
         for f in facts.api_calls:
-            if f.norm and (_match(f.raw) or _match(f.norm) or _path_match(f.norm)):
+            if (f.norm or f.via == "robot") and (_match(f.raw) or _match(f.norm) or _path_match(f.norm)):
                 result = _with_enclosing_fn(f).to_dict()
                 if trace_routes and f.via not in ("ref", "path_ref"):
                     result["route_trace"] = _route_trace(f)
                 fetches.append(result)
+            elif f.via == "robot":
+                from code_map.parsers.robot import robot_name
+
+                owner_matches = _match(f.enclosing_fn) or (
+                    not case_sensitive and f.enclosing_fn and robot_name(f.enclosing_fn) == robot_name(query)
+                )
+                if _match(f.wrapper) or owner_matches:
+                    owned_fetches.append(f.to_dict())
             elif f.via == "call":
                 if f.wrapper and _match(f.wrapper):
                     owned_fetches.append(_with_enclosing_fn(f).to_dict())
@@ -2078,6 +2111,14 @@ class CodeMapEngine:
             )
         else:
             go_res = {"definitions": [], "calls": [], "imports": [], "truncated": {}}
+        robot_res: dict[str, Any] = {}
+        if discovered.robot_files and (kinds is None or set(kinds) & {"definition", "caller"}):
+            from code_map.parsers.robot import find_robot_symbols
+
+            robot_res = find_robot_symbols(
+                query, discovered, self.root, self.cache, limit,
+                exact=exact, case_sensitive=case_sensitive,
+            )
         need_text_layers = kinds is None or "text" in kinds
         if need_text_layers:
             test_files = discovered.all_test_files
@@ -2118,6 +2159,7 @@ class CodeMapEngine:
         truncated.update(py_res.get("truncated") or {})
         truncated.update(java_res.get("truncated") or {})
         truncated.update(go_res.get("truncated") or {})
+        truncated.update(robot_res.pop("truncated", {}))
 
         res: dict[str, Any] = {
             "query": query,
@@ -2136,6 +2178,7 @@ class CodeMapEngine:
             "python": py_res,
             "java": java_res,
             "go": go_res,
+            **({"robot": robot_res} if robot_res else {}),
             "tests": tests_list,
             "env": env_hits,
             "other": other_hits,
@@ -2147,7 +2190,7 @@ class CodeMapEngine:
         res["text"] = (
             self._scan_text(
                 needle,
-                py_files + web_files + java_files + go_files,
+                py_files + web_files + java_files + go_files + discovered.robot_files,
                 limit=limit,
                 text_pat=text_pat,
                 case_sensitive=case_sensitive,
@@ -2190,7 +2233,7 @@ class CodeMapEngine:
             covered_all.update(_iter_locs(res))
             unc: list[dict[str, Any]] = []
             unc_total = 0
-            for fp in py_files + web_files + java_files + go_files:
+            for fp in py_files + web_files + java_files + go_files + discovered.robot_files:
                 rel = rel_path(fp, self.root)
                 for lineno, line in enumerate(self.cache.read_lines(fp), 1):
                     if (rel, lineno) in covered_all:

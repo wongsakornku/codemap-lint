@@ -13,6 +13,7 @@ from code_map.core.constants import (
     JSP_EXTS,
     JVM_EXTS,
     PYPROJECT_FILENAME,
+    ROBOT_EXTS,
     TS_EXTS,
 )
 from code_map.core.models import DiscoveredFiles, ProjectConfig
@@ -90,7 +91,17 @@ def is_worktree_rel(path_rel: str) -> bool:
 _VENDOR_JS_SUFFIXES = (".min.js", ".min.mjs", ".min.cjs", ".production.js", ".bundle.js", ".chunk.js", ".umd.js")
 _JS_TS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|cts|mts|js|jsx|mjs|cjs)$")
 _SPRING_CFG_RE = re.compile(r"^application(?:-[\w.-]+)?\.(?:properties|ya?ml)$")
-_ROBOT_GENERATOR = re.compile(r"<meta\b[^>]*\bcontent=[\"']Robot Framework\b[^>]*>", re.I)
+_ROBOT_HTML_GENERATOR = re.compile(
+    r"""<meta\b(?=[^>]*\bname\s*=\s*["']generator["'])[^>]*\bcontent\s*=\s*["']Robot Framework\b""",
+    re.I,
+)
+_ROBOT_XML_GENERATOR = re.compile(r"<robot\b[^>]*\bgenerator=[\"']Robot(?: Framework)?\s", re.I)
+_ROBOT_OUTPUT_NAMES = {"log.html", "report.html", "output.xml", "rerun.xml", "rerun2.xml"}
+_ROBOT_OUTPUT_MARKERS = {
+    ".html": _ROBOT_HTML_GENERATOR,
+    ".htm": _ROBOT_HTML_GENERATOR,
+    ".xml": _ROBOT_XML_GENERATOR,
+}
 _SQL_BACKUP_RE = re.compile(
     r"^(?:backup|dump)(?:[_.-].*)?\.sql$"
     r"|.*\.(?:bak|backup|dump)\.sql$"
@@ -451,15 +462,17 @@ def _is_large_or_minified_bundle(
     return False
 
 
-def _is_robot_report(fp: str, name: str) -> bool:
-    if name not in {"log.html", "report.html"}:
+def is_robot_artifact(fp: str | Path) -> bool:
+    """Identify generated Robot output from a bounded header probe."""
+    marker = _ROBOT_OUTPUT_MARKERS.get(os.path.splitext(fp)[1].lower())
+    if marker is None:
         return False
     try:
         with open(fp, "rb") as f:
             head = f.read(_MINIFIED_PROBE_BYTES).decode("utf-8", errors="replace")
     except OSError:
         return False
-    return _ROBOT_GENERATOR.search(head) is not None
+    return marker.search(head) is not None
 
 
 def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
@@ -512,11 +525,13 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
                     continue
             if name.endswith(_IGNORED_TEMP_SUFFIXES) or name.endswith("~"):
                 continue
+            abs_fp = entry.path
+            if name.lower() in _ROBOT_OUTPUT_NAMES and is_robot_artifact(abs_fp):
+                continue
             try:
                 fsize = entry.stat(follow_symlinks=False).st_size
             except OSError:
                 fsize = None
-            abs_fp = entry.path
             if _is_large_or_minified_bundle(abs_fp, name, max_bytes, size=fsize):
                 if max_bytes > 0 and fsize is not None and fsize > max_bytes:
                     out.skipped_oversized.append(rel)
@@ -530,9 +545,10 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
                     out.py_test_files.append(abs_fp)
                 else:
                     out.py_files.append(abs_fp)
+            elif name.endswith(ROBOT_EXTS):
+                out.robot_files.append(abs_fp)
             elif name.endswith((*HTML_EXTS, ".vue")):
-                if not _is_robot_report(abs_fp, name):
-                    out.html_files.append(abs_fp)
+                out.html_files.append(abs_fp)
             elif name.endswith(JSP_EXTS):
                 out.jsp_files.append(abs_fp)
             elif name.endswith(TS_EXTS):

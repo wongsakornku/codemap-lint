@@ -15,4 +15,6 @@ HTML_EXTS: tuple[str, ...] = (".html", ".htm", ".jinja", ".jinja2", ".gohtml", "
 JSP_EXTS: tuple[str, ...] = (".jsp", ".jspx")
 JVM_EXTS: tuple[str, ...] = (".java", ".kt")
 
+ROBOT_EXTS: tuple[str, ...] = (".robot", ".resource")
+
 HTTP_VERBS: frozenset[str] = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})

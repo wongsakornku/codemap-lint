@@ -8,7 +8,7 @@ Save tokens before reading large files or directories. Returns symbols and exact
 
 Pass a directory (e.g. `--outline src` or `--outline .`) for a project-wide outline (test files are skipped when app files exist, and `--limit` / `--all` control how many files are shown). Add `--detail structure` (default), `--detail signatures` (omits constants, adds callable signatures), or `--detail docs` (adds signatures plus the first docstring/comment summary line).
 
-For `.sql` files, the outline shows tables, indexes, views, triggers, and `ALTER TABLE` statements.
+For `.sql` files, the outline shows tables, indexes, views, triggers, and `ALTER TABLE` statements. Robot Framework suites and resources participate in directory outlines and show imports, test cases, tasks, and user keywords. Signature and docs views include keyword arguments and documentation.
 
 ```bash
 codemap-lint --outline app/routes.py
@@ -23,7 +23,7 @@ codemap-lint --outline src --detail docs --limit 20
 40-62   method  OrderService.validate
 ```
 
-When no symbols are extracted, text output says `(no symbols found)`. For file extensions without a dedicated parser, the outline also identifies the JavaScript fallback. JSON identifies that fallback with `parser_fallback`.
+When no symbols are extracted, text output says `(no symbols found)`. For file extensions without a dedicated parser, the outline also identifies the JavaScript fallback. JSON identifies that fallback with `parser_fallback`. When an explicitly selected HTML or XML file has a Robot Framework output signature, the outline skips it and JSON reports `skipped` as `generated_robot_output`.
 
 ## `--find <query>` and `--trace <start>`
 
@@ -40,6 +40,18 @@ Traces a symbol, API route, DOM ID, config key, env var, or free-text string acr
 - If text output says `(no matches in scanned files)`, use `rg -n -F -- 'query' path/to/source` to search a specific directory or a file outside Codemap's scan.
 
 For an endpoint's call graph, run `codemap-lint --trace /api/orders --direction both --depth 2`. The upstream tree shows statically linked callers. The downstream tree follows named Go route handlers and calls on statically known receiver types, including fields whose types come from an imported local package. With `--json`, `chains` contains the downstream tree and `upstream_chains` contains the upstream tree for `both`. Choose `--direction downstream` (the default), `upstream`, or `both` for a tree. Use `--trace <start> --to <symbol>` for a single shortest path, without `--direction`.
+
+Robot Framework keyword searches ignore case, spaces, and underscores by default. Results under the Robot section show definitions, imports, and calls with their enclosing test, task, or keyword. Traces follow local resource imports, setup and teardown calls, common BuiltIn keyword wrappers, and keywords defined by Python files imported via a local file path. A call with multiple visible definitions is listed by search and gets no guessed trace edge.
+
+The Robot caller search limit counts source locations. A location can list multiple matching keywords, and an inherited setup or teardown lists its first owner and the number of owners as `owner_count` in JSON when more than one test or task uses it. Traces still show each statically linked owner.
+
+```bash
+codemap-lint --outline tests/checkout.robot --detail docs
+codemap-lint --find 'Submit Order' --kind definition --kind caller
+codemap-lint --trace 'Submit Order' --direction both
+```
+
+RequestsLibrary calls appear alongside other HTTP requests. Static request paths can come from literals, Robot variables, or flat string values in explicitly imported YAML variable files. A known relative or loopback destination can link to a local route. Test sessions with runtime-only origins and requests with unknown paths remain at the request location in a trace. Runtime imports, environment selection, dynamic Python keyword APIs, and custom embedded-argument patterns require runtime context. Scanning reads source files without executing suites or importing Python libraries. A resource that relies on a library or keyword imported only by its containing suite may lack a trace edge. Discovery skips Robot-generated log.html, report.html, output.xml, rerun.xml, and rerun2.xml files when it recognizes their generator signatures. For custom report filenames and screenshots, use a dedicated output directory excluded by Git or the Codemap configuration.
 
 For Java and Kotlin, `--find` shows enclosing methods, inferred receiver types, and Reactor operators in source order. `--outline` includes operator line ranges, Kotlin data classes, and suspend functions. Search Maven artifact IDs to see direct dependencies and plugin source roots from each `pom.xml`.
 

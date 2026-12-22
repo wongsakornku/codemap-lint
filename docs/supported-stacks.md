@@ -42,3 +42,7 @@ The project API prefixes control generic JavaScript URL extraction. Root-relativ
 ## Java / Kotlin / Spring Boot & WebFlux
 
 `--outline` supports `.java` and `.kt` classes, interfaces, data classes, objects, suspend functions, methods, functions, annotations, and Reactor operator line ranges. Route and wiring checks cover `@RequestMapping` / `@GetMapping` / `@PostMapping`, Spring WebFlux (`RouterFunctions.route()`, Kotlin `router {}` DSL, and JVM `::method` references) ↔ Thymeleaf (`th:action` / `th:href`) / JSP / JS `fetch()`, and `@Value("${...}")` ↔ `application.properties` / `application.yml` (including `@ConfigurationProperties` fields and literal `@PropertySource("classpath:...")` references).
+
+## Robot Framework
+
+Suite and resource files support test and keyword outlines, definition and caller search, and static traces through local resources and Python keyword libraries. RequestsLibrary calls can link to supported web routes when the destination resolves locally. See the [CLI reference](cli-reference.md) for examples and static resolution limits.
