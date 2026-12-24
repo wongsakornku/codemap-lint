@@ -163,3 +163,58 @@ class WebDomCheckTests(FakeRepoTestCase):
         self.assertNotIn("inline-legacy-ok", res["missing_dom_ids"])
         self.assertEqual(set(res["missing_dom_ids"].keys()), {"missing-a", "missing-b", "legacy-standalone"})
         self.assertEqual([loc["line"] for loc in res["missing_dom_ids"]["legacy-standalone"]], [3])
+
+    def test_typescript_generic_query_selector_dom_ids_and_cache(self) -> None:
+        import os
+        import time
+
+        self.write(
+            "index.html",
+            '<button id="ok-btn"></button><input id="union-id"><div id="nested-id"></div>\n',
+        )
+        ts_path = self.write(
+            "src/ui.ts",
+            """
+            const ok = document.querySelector<HTMLButtonElement>('#ok-btn')!;
+            const allMissing = document.querySelectorAll<HTMLElement>('#missing-all');
+            const unionEl = document.querySelector<HTMLInputElement | null>('#union-id');
+            const nestedEl = document.querySelector<Wrapper<HTMLElement>>('#nested-id');
+            const fallbackEl = document.querySelector<HTMLElement>('#ok-btn') ?? document.querySelector<HTMLElement>('#legacy-ok');
+            """,
+        )
+        cache_dir = self.root / ".cache"
+
+        # Cold run
+        engine_cold = CodeMapEngine(self.root, parse_cache=cache_dir)
+        res = engine_cold.check()
+        self.assertEqual(set(res["missing_dom_ids"].keys()), {"missing-all"})
+        found = engine_cold.find("#ok-btn", exact=True)
+        self.assertEqual(
+            [(loc["file"], loc["line"]) for loc in found["dom_ids"]["ok-btn"]],
+            [("index.html", 1), ("src/ui.ts", 1), ("src/ui.ts", 5)],
+        )
+        self.assertEqual(found["unclassified"], [])
+
+        # Warm run
+        engine_warm = CodeMapEngine(self.root, parse_cache=cache_dir)
+        self.assertEqual(set(engine_warm.check()["missing_dom_ids"].keys()), {"missing-all"})
+
+        # Aged mtime (forces stat fast path)
+        old_time = time.time() - 60
+        os.utime(ts_path, (old_time, old_time))
+        engine_aged = CodeMapEngine(self.root, parse_cache=cache_dir)
+        self.assertEqual(set(engine_aged.check()["missing_dom_ids"].keys()), {"missing-all"})
+
+        # Edited file invalidates cache
+        self.write(
+            "src/ui.ts",
+            "const missing = document.querySelector<HTMLButtonElement>('#edited-missing')!;\n",
+        )
+        engine_edited = CodeMapEngine(self.root, parse_cache=cache_dir)
+        self.assertEqual(set(engine_edited.check()["missing_dom_ids"].keys()), {"edited-missing"})
+
+        # Corrupt cache entry falls back cleanly
+        for cache_file in cache_dir.glob("*.json"):
+            cache_file.write_text("{corrupt", encoding="utf-8")
+        engine_corrupt = CodeMapEngine(self.root, parse_cache=cache_dir)
+        self.assertEqual(set(engine_corrupt.check()["missing_dom_ids"].keys()), {"edited-missing"})

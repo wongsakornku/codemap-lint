@@ -26,17 +26,105 @@ from code_map.parsers.javascript import (
 )
 from code_map.parsers.vue_sfc import vue_script_lines
 
-_HTML_LANDMARK_TAGS = frozenset({"section", "main", "header", "footer", "nav", "aside", "dialog", "template", "form"})
+_HTML_LANDMARK_TAGS = frozenset(
+    {
+        "section", "main", "header", "footer", "nav", "aside",
+        "dialog", "template", "form", "fieldset", "canvas", "table",
+        "article", "details", "menu",
+    }
+)
+_HTML_INLINE_LEAF_TAGS = frozenset(
+    {"span", "strong", "em", "b", "i", "small", "dd", "dt", "option", "label", "a", "output"}
+)
 _HTML_LANDMARK_ID_RE = re.compile(
-    r"(?:modal|dialog|tab|panel|grid|card|list|table|chart|log|header|footer|nav|sidebar|drawer|toolbar|stats|calendar|settings|history)",
+    r"(?:modal|dialog|tab|panel|grid|card|list|table|chart|log|header|footer|nav|sidebar|drawer|toolbar|stats|calendar|settings|history"
+    r"|hud|dock|bar|menu|picker|result|overlay|canvas|viewport|controls|tools|coach|notice|callout|compass|timing|scene|root|app|banner|toast|popup|popover|wrapper|container|shell)",
     re.I,
 )
-_HTML_TAG_ID_RE = re.compile(r"""<([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*\bid=["']([^"']+)["']""")
+_HTML_ID_ATTR_RE = re.compile(r"""(?<![a-zA-Z0-9_-])id\s*=\s*(?:"([^"]+)"|'([^']+)')""")
+_HTML_OPEN_TAG_RE = re.compile(r"<([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>]|$)")
+_HTML_SMALL_ID_LIMIT = 20
 _JINJA_INC_RE = re.compile(r"""\{%-?\s*(include|extends|import|from)\s+["']([^"']+)["']""")
 _GO_INCLUDE_RE = re.compile(r'\{\{-?\s*(template|block)\s+("(?:\\.|[^"\\])*"|\x60[^\x60]*\x60)')
 _GO_COMMENT_RE = re.compile(r"\{\{-?\s*/\*[\s\S]*?\*/\s*-?\}\}")
 HTML_EVENT_PAT = re.compile(r"""\bon(?:click|change|input|submit)=["']([a-zA-Z_][a-zA-Z0-9_]*)\(""")
 _EVENT_KEYWORDS = frozenset({"if", "for", "while", "switch", "return", "typeof"})
+
+
+_HTML_COMMENT_BLOCK_RE = re.compile(r"<!--[\s\S]*?-->")
+_INLINE_STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>(?P<body>[\s\S]*?)</style\s*>", re.I)
+_INLINE_SCRIPT_BLOCK_RE = re.compile(r"<script\b(?P<attrs>[^>]*)>(?P<body>[\s\S]*?)</script\s*>", re.I)
+_EXTERNAL_SCRIPT_ATTR_RE = re.compile(r"\bsrc\s*=", re.I)
+_SCRIPT_TYPE_ATTR_RE = re.compile(r"""\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))""", re.I)
+_JS_SCRIPT_TYPES = frozenset(
+    {
+        "text/javascript",
+        "application/javascript",
+        "module",
+        "text/ecmascript",
+        "application/ecmascript",
+        "text/typescript",
+        "application/typescript",
+    }
+)
+
+
+def _mask_html_blocks(
+    src: str,
+    pattern: re.Pattern[str],
+    *,
+    skip_fn: Any | None = None,
+) -> list[str]:
+    src = src.replace("\r\n", "\n").replace("\r", "\n")
+    masked = _HTML_COMMENT_BLOCK_RE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), src)
+    raw_lines = masked.split("\n")
+    out = [""] * len(raw_lines)
+    has_content = False
+    offset = line_index = 0
+    for match in pattern.finditer(masked):
+        if skip_fn is not None and skip_fn(match):
+            continue
+        body = match.group("body")
+        if not body.strip():
+            continue
+        start = match.start("body")
+        line_index += masked.count("\n", offset, start)
+        offset = start
+        column = start - masked.rfind("\n", 0, start) - 1
+        for idx, part in enumerate(body.split("\n"), line_index):
+            if part and idx < len(out):
+                if out[idx]:
+                    if len(out[idx]) < column:
+                        out[idx] += " " * (column - len(out[idx]))
+                    out[idx] = out[idx][:column] + part + out[idx][column + len(part) :]
+                else:
+                    out[idx] = (" " * column) + part
+                if part.strip():
+                    has_content = True
+            column = 0
+    return out if has_content else []
+
+
+def extract_html_style_lines(src: str) -> list[str]:
+    """Return line-aligned inline `<style>` bodies with HTML comments and markup masked."""
+    return _mask_html_blocks(src, _INLINE_STYLE_BLOCK_RE)
+
+
+def _skip_non_js_script(match: re.Match[str]) -> bool:
+    attrs = match.group("attrs")
+    if _EXTERNAL_SCRIPT_ATTR_RE.search(attrs):
+        return True
+    type_match = _SCRIPT_TYPE_ATTR_RE.search(attrs)
+    if type_match is not None:
+        script_type = (type_match.group(1) or type_match.group(2) or type_match.group(3) or "").strip().lower()
+        if script_type and script_type not in _JS_SCRIPT_TYPES:
+            return True
+    return False
+
+
+def extract_html_script_lines(src: str) -> list[str]:
+    """Return line-aligned inline JS `<script>` bodies, skipping external and non-JS scripts."""
+    return _mask_html_blocks(src, _INLINE_SCRIPT_BLOCK_RE, skip_fn=_skip_non_js_script)
 
 
 def _go_template_includes(src: str) -> Iterator[tuple[str, str, int]]:
@@ -50,42 +138,139 @@ def _go_template_includes(src: str) -> Iterator[tuple[str, str, int]]:
         yield match[1], match[2][1:-1], lineno
 
 
-def outline_html(lines: list[str], *, templ: bool = False) -> list[OutlineItem]:
+def outline_html(lines: list[str], *, templ: bool = False, detail: str = "structure") -> list[OutlineItem]:
     """Extract <style>/<script> blocks, Jinja2 includes/extends, landmark DOM ids, and inline JS defs."""
     items: list[OutlineItem] = []
+    dom_candidates: list[tuple[str, str, int]] = []
     n = len(lines)
     i = 0
+    in_comment = False
+    tag_name = ""
+    tag_buf: list[str] = []
+    tag_quote: str | None = None
+
+    def _scan_tag_text(text: str, lineno: int) -> None:
+        nonlocal tag_name, tag_quote
+        pos = 0
+        length = len(text)
+        while pos < length:
+            if tag_name:
+                ch = text[pos]
+                if tag_quote is not None:
+                    tag_buf.append(ch)
+                    if ch == tag_quote:
+                        tag_quote = None
+                    pos += 1
+                    continue
+                if ch in ('"', "'"):
+                    tag_quote = ch
+                    tag_buf.append(ch)
+                    pos += 1
+                    continue
+                if ch == ">":
+                    raw_attrs = "".join(tag_buf)
+                    tag_buf.clear()
+                    # Resolve line containing id="..." within the possibly multi-line opening tag.
+                    id_match = _HTML_ID_ATTR_RE.search(raw_attrs)
+                    if id_match:
+                        dom_id = id_match.group(1) or id_match.group(2)
+                        id_line = lineno - raw_attrs.count("\n", id_match.start())
+                        dom_candidates.append((tag_name, dom_id, id_line))
+                    tag_name = ""
+                    pos += 1
+                    continue
+                tag_buf.append(ch)
+                pos += 1
+                continue
+            lt = text.find("<", pos)
+            if lt < 0:
+                break
+            m = _HTML_OPEN_TAG_RE.match(text, lt)
+            if m:
+                tag_name = m.group(1).lower()
+                tag_buf.clear()
+                tag_quote = None
+                pos = m.end()
+            else:
+                pos = lt + 1
+
     while i < n:
-        low = lines[i].lower()
-        if "<style" in low:
-            start = i + 1
-            j = i
-            while j < n and "</style>" not in lines[j].lower():
-                j += 1
-            end = min(j + 1, n)
-            items.append(OutlineItem("style", "<style>", start, end))
-            i = j + 1
-            continue
-        if "<script" in low and "</script>" not in low:
-            start = i + 1
-            j = i + 1
-            while j < n and "</script>" not in lines[j].lower():
-                j += 1
-            end = min(j + 1, n)
-            items.append(OutlineItem("script", "<script>", start, end))
-            for k in range(i + 1, j):
-                name = js_def(lines[k])
-                if name:
-                    bend = js_block_end(lines, k, max_idx=j)
-                    items.append(OutlineItem("fn", name, k + 1, bend))
-            i = j + 1
-            continue
-        for kind, target in _JINJA_INC_RE.findall(lines[i]):
+        line = lines[i]
+        low = line.lower()
+        if not in_comment and not tag_name:
+            if "<style" in low and "<!--" not in low.split("<style", 1)[0]:
+                start = i + 1
+                j = i
+                while j < n and "</style>" not in lines[j].lower():
+                    j += 1
+                end = min(j + 1, n)
+                items.append(OutlineItem("style", "<style>", start, end))
+                i = j + 1
+                continue
+            if "<script" in low and "</script>" not in low and "<!--" not in low.split("<script", 1)[0]:
+                start = i + 1
+                j = i + 1
+                while j < n and "</script>" not in lines[j].lower():
+                    j += 1
+                end = min(j + 1, n)
+                items.append(OutlineItem("script", "<script>", start, end))
+                for k in range(i + 1, j):
+                    name = js_def(lines[k])
+                    if name:
+                        bend = js_block_end(lines, k, max_idx=j)
+                        items.append(OutlineItem("fn", name, k + 1, bend))
+                i = j + 1
+                continue
+
+        # Strip HTML comments while preserving line tracking across multi-line comments.
+        pos = 0
+        visible_parts: list[str] = []
+        while pos < len(line):
+            if in_comment:
+                end_c = line.find("-->", pos)
+                if end_c < 0:
+                    pos = len(line)
+                    break
+                in_comment = False
+                pos = end_c + 3
+                continue
+            start_c = line.find("<!--", pos)
+            if start_c < 0:
+                visible_parts.append(line[pos:])
+                break
+            visible_parts.append(line[pos:start_c])
+            in_comment = True
+            pos = start_c + 4
+        visible = "".join(visible_parts)
+
+        for kind, target in _JINJA_INC_RE.findall(visible):
             items.append(OutlineItem(kind, target, i + 1, i + 1))
-        for tag, dom_id in _HTML_TAG_ID_RE.findall(lines[i]):
-            if tag.lower() in _HTML_LANDMARK_TAGS or _HTML_LANDMARK_ID_RE.search(dom_id):
-                items.append(OutlineItem("dom", f"#{dom_id}", i + 1, i + 1))
+
+        # Ignore inline <script>...</script> / <style>...</style> bodies on a single line.
+        vis_low = visible.lower()
+        if not tag_name and ("<script" in vis_low or "<style" in vis_low):
+            scan_visible = re.sub(
+                r"<(script|style)\b[^>]*>.*?</\1>",
+                "",
+                visible,
+                flags=re.I,
+            )
+        else:
+            scan_visible = visible
+        if tag_name:
+            tag_buf.append("\n")
+        _scan_tag_text(scan_visible, i + 1)
         i += 1
+
+    include_all_ids = detail == "docs" or len(dom_candidates) <= _HTML_SMALL_ID_LIMIT
+    for tag_lower, dom_id, id_lineno in dom_candidates:
+        if (
+            include_all_ids
+            or tag_lower in _HTML_LANDMARK_TAGS
+            or (tag_lower not in _HTML_INLINE_LEAF_TAGS and _HTML_LANDMARK_ID_RE.search(dom_id))
+        ):
+            items.append(OutlineItem("dom", f"#{dom_id}", id_lineno, id_lineno))
+
     src = "\n".join(lines)
     items.extend(OutlineItem(kind, target, line, line) for kind, target, line in _go_template_includes(src))
     if templ:

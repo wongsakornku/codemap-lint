@@ -802,3 +802,27 @@ class CLITests(FakeRepoTestCase):
         self.write(".codemap.toml", "")
         marked = run_home()
         self.assertEqual(marked.returncode, 0, marked.stderr)
+
+    def test_cli_find_path_flag_and_validation(self) -> None:
+        self.write("index.html", '<div class="shot-dock"></div>\n')
+        self.write("src/style.css", ".shot-dock { display: flex; }\n")
+        self.write("src2/extra.css", ".shot-dock { display: block; }\n")
+        self.write("plan.md", "shot-dock notes\n")
+
+        scoped = self._run_cli("--find", "shot-dock", "--path", "src", "--path", "index.html", "--json")
+        self.assertEqual(scoped.returncode, 0, scoped.stderr)
+        data = json.loads(scoped.stdout)
+        self.assertEqual({h["file"] for h in data["text"]}, {"index.html", "src/style.css"})
+        self.assertNotIn("other", data)
+
+        bad_text = self._run_cli("--path", "src")
+        self.assertEqual(bad_text.returncode, 2)
+        self.assertIn("--path requires --find", bad_text.stderr)
+
+        bad_json = self._run_cli("--path", "src", "--json")
+        self.assertEqual(bad_json.returncode, 2)
+        self.assertIn("--path requires --find", json.loads(bad_json.stdout)["error"])
+
+        bad_update = self._run_cli("update", "--path", "src")
+        self.assertEqual(bad_update.returncode, 2)
+        self.assertIn("update takes no other options", bad_update.stderr)

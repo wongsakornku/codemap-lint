@@ -8,7 +8,7 @@ from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from code_map.core.models import OutlineItem
 from code_map.discovery import rel_path
@@ -183,14 +183,21 @@ def _file_sql(rel: str, text: str) -> Iterator[SqlSnippet]:
             yield SqlSnippet(rel, first, last, kind, "sql", "file", False, sql)
 
 
-def _inline_tokens(rel: str, lang: str, source: GoSource | JSSource) -> Iterator[SqlSnippet]:
+def _inline_tokens(rel: str, lang: str, source: GoSource | JSSource | Any) -> Iterator[SqlSnippet]:
     for index, token in enumerate(source.tokens):
-        if not token.text or token.text[0] not in ("'", '"', "`"):
+        if not token.text:
             continue
-        literal = token.string() if lang == "go" else token.literal(template=True)
+        first_ch = token.text[0]
+        if first_ch not in ("'", '"', "`") and not (
+            lang == "rust" and first_ch in ("r", "b", "c") and ('"' in token.text[:4])
+        ):
+            continue
+        literal = token.string() if lang in ("go", "rust") else token.literal(template=True)
         if literal and (kind := _classify(literal)):
             if lang == "go":
                 dynamic = any(match[0] != "%%" for match in _GO_FORMAT.finditer(literal))
+            elif lang == "rust":
+                dynamic = "{" in literal and "}" in literal
             else:
                 dynamic = token.text.startswith("`") and "${" in token.text
             dynamic |= "+" in (source.text(index - 1), source.text(index + 1))
@@ -268,6 +275,9 @@ def iter_sql(discovered: DiscoveredFiles, root: Path, cache: FileCache) -> Itera
     for path in discovered.go_files:
         if _SQL_SIGNAL_RE.search(cache.read_text(path)):
             yield from _inline_tokens(rel_path(path, root), "go", cache.read_go(path))
+    for path in discovered.rust_files:
+        if _SQL_SIGNAL_RE.search(cache.read_text(path)):
+            yield from _inline_tokens(rel_path(path, root), "rust", cache.read_rust(path))
     for lang, paths in (("js", discovered.js_non_vendor_files), ("ts", discovered.ts_files)):
         for path in paths:
             if _SQL_SIGNAL_RE.search(cache.read_text(path)):

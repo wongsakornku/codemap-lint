@@ -343,3 +343,16 @@ class DiscoveryTests(FakeRepoTestCase):
             (fake_home / ".codemap.toml").unlink()
             (fake_home / ".git").mkdir()
             self.assertIsNone(unsafe_auto_root_reason(fake_home))
+
+    def test_discovers_non_lockfile_json_and_skips_lockfiles_and_minified_json(self) -> None:
+        self.write("package.json", '{"name": "demo"}\n')
+        self.write("src/levels.json", '{"name": "Pine Hollow"}\n')
+        self.write("package-lock.json", '{"lockfileVersion": 3}\n')
+        self.write("npm-shrinkwrap.json", '{"lockfileVersion": 3}\n')
+        self.write("data/large.min.json", '{"a":1}\n')
+        # >16 KB single-line JSON dump (>2000-char line)
+        self.write("data/dump.json", '{"items":[' + ",".join('{"k":"val"}' for _ in range(2000)) + "]}\n")
+
+        disc = discover_files(self.root, load_config(self.root))
+        other_rels = {rel_path(p, self.root) for p in disc.other_files}
+        self.assertEqual(other_rels, {"package.json", "src/levels.json"})

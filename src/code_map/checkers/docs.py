@@ -57,6 +57,8 @@ def _doc_corpus(discovered: DiscoveredFiles, cache: FileCache, root: Path) -> tu
         + discovered.java_test_files
         + discovered.go_files
         + discovered.go_test_files
+        + discovered.rust_files
+        + discovered.rust_test_files
         + discovered.spring_config_files
         + discovered.css_files
         + [fp for fp in discovered.other_files if not fp.endswith(".md")]
@@ -73,6 +75,8 @@ def _doc_corpus(discovered: DiscoveredFiles, cache: FileCache, root: Path) -> tu
         + discovered.ts_test_files
         + discovered.go_files
         + discovered.go_test_files
+        + discovered.rust_files
+        + discovered.rust_test_files
         + discovered.java_files
         + discovered.java_test_files
         + discovered.shell_files

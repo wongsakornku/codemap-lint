@@ -477,3 +477,136 @@ class FindTests(FakeRepoTestCase):
         traced = engine.trace("/api/items", to="helperFilter", max_depth=4)
         self.assertTrue(traced["found"])
         self.assertEqual([edge["to"] for edge in traced["path"]], ["GET", "listItemsWithMeta", "helperFilter"])
+
+    def test_find_includes_css_id_selectors_and_class_text(self) -> None:
+        self.write("index.html", '<div id="panel-id" class="shot-dock"></div>\n')
+        self.write(
+            "src/style.css",
+            """
+            #panel-id { color: #abcdef; }
+            @media (min-width: 600px) {
+              #panel-id { padding: 4px; }
+            }
+            #unused-id { display: none; }
+            .shot-dock { position: relative; }
+            a[href="#panel-id"] { color: #fff; }
+            """,
+        )
+        self.write("src/style.min.css", ".shot-dock{display:block}\n")
+        engine = CodeMapEngine(self.root)
+
+        check_res = engine.check()
+        self.assertEqual(check_res["missing_dom_ids"], {})
+
+        for query in ("#panel-id", "panel-id"):
+            with self.subTest(query=query):
+                res = engine.find(query, exact=True)
+                self.assertEqual(
+                    [(loc["file"], loc["line"]) for loc in res["dom_ids"]["panel-id"]],
+                    [("index.html", 1), ("src/style.css", 1), ("src/style.css", 3)],
+                )
+                self.assertFalse(any(u["file"] == "src/style.css" and u["line"] in (1, 3) for u in res["unclassified"]))
+
+        hex_res = engine.find("#abcdef", exact=True)
+        self.assertEqual(hex_res["dom_ids"], {})
+
+        class_res = engine.find("shot-dock")
+        class_files = {hit["file"] for hit in class_res["text"]}
+        self.assertEqual(class_files, {"index.html", "src/style.css"})
+        class_text_res = engine.find("shot-dock", kinds=("text",))
+        self.assertEqual({hit["file"] for hit in class_text_res["text"]}, {"index.html", "src/style.css"})
+
+    def test_find_json_and_path_scoping_without_clobbering_cache(self) -> None:
+        self.write("index.html", "<h1>Pine Hollow</h1>\n")
+        self.write("src/levels.json", '{"name": "Pine Hollow"}\n')
+        self.write("src/a.ts", "export const title = 'Pine Hollow';\n")
+        self.write("src2/other.ts", "export const other = 'Pine Hollow';\n")
+        self.write("plan.md", "Notes about Pine Hollow\n")
+        self.write("package-lock.json", '{"name": "Pine Hollow"}\n')
+        cache_dir = self.root / ".cache"
+
+        engine = CodeMapEngine(self.root, parse_cache=cache_dir)
+        all_hits = engine.find("Pine Hollow", kinds=("text",))
+        self.assertEqual(
+            {hit["file"] for hit in all_hits["other"]},
+            {"plan.md", "src/levels.json"},
+        )
+
+        # Path boundary: "src" must exclude "src2/" and "plan.md"
+        src_hits = engine.find("Pine Hollow", paths=["src"])
+        self.assertEqual({hit["file"] for hit in src_hits["other"]}, {"src/levels.json"})
+        self.assertEqual({hit["file"] for hit in src_hits["text"]}, {"src/a.ts"})
+
+        # Leading ./, trailing /, and absolute path inside root
+        multi_hits = engine.find(
+            "Pine Hollow",
+            paths=["./src/a.ts", str(self.root / "index.html"), "src/missing/"],
+        )
+        self.assertEqual({hit["file"] for hit in multi_hits["text"]}, {"index.html", "src/a.ts"})
+        self.assertEqual(multi_hits["other"], [])
+
+        # Confirm scoped find did not overwrite full-repo facts cache entry
+        full_again = engine.find("Pine Hollow", kinds=("text",))
+        self.assertEqual(
+            {hit["file"] for hit in full_again["other"]},
+            {"plan.md", "src/levels.json"},
+        )
+        # No facts cache file should have been written for scoped query
+        self.assertEqual(list(cache_dir.glob("facts-*.json")), [])
+
+    def test_find_includes_inline_style_id_selectors(self) -> None:
+        self.write(
+            "index.html",
+            """
+            <style>
+              #rageBar { height: 12px; color: #ffb02e; }
+              #unused-style { display: none; }
+            </style>
+            <!-- <style>#ghostBar { color: red; }</style> -->
+            <div id="rageBar"></div>
+            """,
+        )
+        self.write(
+            "Widget.vue",
+            """
+            <template><div id="rageBar"></div></template>
+            <style scoped>
+              #rageBar { margin: 0; }
+            </style>
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        self.assertEqual(engine.check()["missing_dom_ids"], {})
+
+        for query in ("#rageBar", "rageBar"):
+            with self.subTest(query=query):
+                res = engine.find(query, exact=True)
+                self.assertEqual(
+                    [(loc["file"], loc["line"]) for loc in res["dom_ids"]["rageBar"]],
+                    [("Widget.vue", 1), ("index.html", 6), ("Widget.vue", 3), ("index.html", 2)],
+                )
+                self.assertEqual(res["unclassified"], [])
+
+        self.assertEqual(engine.find("#ffb02e", exact=True)["dom_ids"], {})
+        self.assertEqual(engine.find("#ghostBar", exact=True)["dom_ids"], {})
+
+    def test_find_path_normpath_and_crlf_inline_style(self) -> None:
+        self.write("src/a.ts", "export const marker = 'Pine Hollow';\n")
+        self.write("src/b.ts", "export const other = 'Pine Hollow';\n")
+        crlf_path = self.root / "crlf.html"
+        crlf_path.write_bytes(
+            b"<html>\r\n<style>\r\n#crlfBox { color: #fff; }\r\n</style>\r\n<div id=\"crlfBox\"></div>\r\n</html>\r\n"
+        )
+        engine = CodeMapEngine(self.root)
+
+        for scoped_path in ("src//a.ts", "src/sub/../a.ts"):
+            with self.subTest(path=scoped_path):
+                res = engine.find("Pine Hollow", paths=[scoped_path])
+                self.assertEqual({h["file"] for h in res["text"]}, {"src/a.ts"})
+
+        crlf_res = engine.find("#crlfBox", exact=True)
+        self.assertEqual(
+            sorted((loc["file"], loc["line"]) for loc in crlf_res["dom_ids"]["crlfBox"]),
+            [("crlf.html", 3), ("crlf.html", 5)],
+        )
+        self.assertEqual(crlf_res["unclassified"], [])

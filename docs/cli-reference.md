@@ -4,7 +4,7 @@ Detailed flags, edge cases, JSON fields, installation notes, and benchmarking fo
 
 ## `--outline <path>`
 
-Save tokens before reading large files or directories. Returns symbols and exact line ranges for Python (FastAPI/Flask route badges + constants), Next.js TS/React (`component`, `hook`, `fn`, `interface`, `type`, `route.ts` verb badges), Vue (`.vue` `<script>` blocks), Java/Kotlin/Spring Boot (`class`, `interface`, `object`, `method`, `fn`, `@RestController`, `@RequestMapping`/`@GetMapping` badges), Go (types, structs, interfaces, functions, and receiver methods), HTML and templates (script blocks, template references, and landmark IDs), and JavaScript.
+Save tokens before reading large files or directories. Returns symbols and exact line ranges for Python (FastAPI/Flask route badges + constants), Next.js TS/React (`component`, `hook`, `fn`, `interface`, `type`, `route.ts` verb badges), Vue (`.vue` `<script>` blocks), Java/Kotlin/Spring Boot (`class`, `interface`, `object`, `method`, `fn`, `@RestController`, `@RequestMapping`/`@GetMapping` badges), Go (types, structs, interfaces, functions, and receiver methods), HTML and templates (script blocks, template references, multi-line opening tags, and landmark IDs, or every DOM ID with `--detail docs`), CSS (section comments, block at-rules such as `@media` and `@keyframes`, and selectors with line ranges), and JavaScript.
 
 Pass a directory (e.g. `--outline src` or `--outline .`) for a project-wide outline (test files are skipped when app files exist, and `--limit` / `--all` control how many files are shown). Add `--detail structure` (default), `--detail signatures` (omits constants, adds callable signatures), or `--detail docs` (adds signatures plus the first docstring/comment summary line).
 
@@ -27,9 +27,10 @@ When no symbols are extracted, text output says `(no symbols found)`. For file e
 
 ## `--find <query>` and `--trace <start>`
 
-Traces a symbol, API route, DOM ID, config key, env var, or free-text string across backend code, JS/TS, HTML and Go templates, `.env.example`, shell scripts, tests, and docs. The `[unclassified]` section can surface text that the parsers did not classify.
+Traces a symbol, API route, DOM ID, config key, env var, or free-text string across backend code, JS/TS, HTML and Go templates, CSS (`#id` selectors in `dom_ids`, classes and text in text matches), non-lockfile `.json` files, `.env.example`, shell scripts, tests, and docs. The `[unclassified]` section can surface text that the parsers did not classify.
 
 - Filter results with `--kind definition`, `--kind caller`, `--kind route`, or `--kind text`. Repeat the flag to combine sections, e.g. `codemap-lint --find '/api/users/[id]' --kind route --kind caller`. When every query is an API path and only `--kind route` is selected, the search skips caller and symbol analysis.
+- Scope results to specific files or directory prefixes with repeatable `--path <PATH>`, e.g. `codemap-lint --find shot-dock --path src --path index.html`. Directory prefixes match on path boundaries (so `--path src` excludes sibling directories sharing the same prefix, like src2).
 - For repeated scans of a project, pass `--parse-cache .cache/codemap-lint` to reuse Go and JS/TS tokens, Python wrapper signatures and HTTP call sites, and cached `LayerFacts`. On POSIX, token and `LayerFacts` entries check file size, modification time, change time, device and inode. Sources within the timestamp race window and sources on other platforms are verified with SHA-256. Tokens built from text already loaded for the current scan and Python analysis entries verify that text snapshot. Cached Python call sites are resolved against the current wrapper signatures. `LayerFacts` are saved only after their initial input snapshot is checked again. Cache writes are atomic without per-file fsync overhead. The first run can take longer. Each run still discovers current files and validates cache entries against the current inputs. Keep the cache local and remove its directory to reclaim space.
 - Use `--exact` for whole-word matching and `-s` / `--case-sensitive` for short or uppercase identifiers (e.g. `PORT`).
 - Search for the full name of a JavaScript or TypeScript function or service method to see the API requests extracted inside it. Use `--kind definition --kind caller` to focus on connections, then search for the API path to see matching routes.
@@ -92,7 +93,7 @@ For requests owned by another repo, declare exact signatures in `[external_api]`
 - **Unmapped requests.** Finds URLs in fetch, Axios, HTMX, Thymeleaf, and JSP that have no matching route in a supported framework.
 - **HTTP method mismatches:** `fetch('/api/orders', { method: 'DELETE' })` against a `GET`/`POST`-only route.
 - **Missing event handlers:** `onclick` / `onchange` / `oninput` / `onsubmit` calling undefined JS functions.
-- **Missing DOM IDs.** Checks JS ID lookups and HTMX `hx-target` values that use a single ID selector.
+- **Missing DOM IDs.** Checks JS/TS ID lookups (including TypeScript generic `querySelector<T>('#id')` and `querySelectorAll<T>('#id')`) and HTMX `hx-target` values that use a single ID selector.
 - **Env and config contracts.** Checks `.env.example` against environment reads in Python, JS/TS (including Hono bindings), Go, and Java/Kotlin. Spring `@Value` keys are checked against `application.properties` and flattened `application.yml` keys, including a gitignored `application*.yml`. `@ConfigurationProperties` fields count as readers of those keys. Absolute fetch URLs, including `localhost`, keep their origin in the finding. TanStack Start `createFileRoute` server handlers are routes.
 
   Spring config checks skip commented-out `@Value` reads and include discovered `.properties` files under `src/main/resources` referenced by literal `@PropertySource("classpath:...")` paths.

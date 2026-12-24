@@ -77,6 +77,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--all", action="store_true", help="Lift result limits (alias for --limit 0)")
     ap.add_argument("--kind", action="append", choices=("definition", "caller", "route", "text"),
                     help="Show only this kind of --find result (repeatable)")
+    ap.add_argument(
+        "--path",
+        action="append",
+        metavar="PATH",
+        help="Limit --find results to a file or directory prefix (repeatable)",
+    )
     ap.add_argument("--exact", action="store_true", help="Match whole-word / exact symbol names in --find")
     ap.add_argument("-s", "--case-sensitive", action="store_true", help="Case-sensitive matching in --find and --sql")
     ap.add_argument("--strict", action="store_true", help="Exit 1 on info findings as well as errors in --check")
@@ -112,6 +118,7 @@ def _update_mixed(args: argparse.Namespace) -> bool:
         args.hotspots,
         args.check_docs is not None,
         args.kind,
+        args.path,
         args.exact,
         args.case_sensitive,
         args.strict,
@@ -139,7 +146,7 @@ def _select_kinds(result: dict[str, Any], kinds: list[str]) -> dict[str, Any]:
     if "text" in kinds:
         keys.update(("text", "other", "unclassified", "unclassified_total"))
     selected = {k: v for k, v in result.items() if k in keys}
-    for lang in ("js", "python", "java", "go", "robot"):
+    for lang in ("js", "python", "java", "go", "rust", "robot"):
         symbols = result.get(lang, {})
         for kind, key in (("definition", "definitions"), ("caller", "calls")):
             if kind in kinds and symbols.get(key):
@@ -162,6 +169,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.kind and not args.find:
         return _input_error("--kind requires --find", args.as_json)
+    if args.path and not args.find:
+        return _input_error("--path requires --find", args.as_json)
     if args.detail and not args.outline:
         return _input_error("--detail requires --outline", args.as_json)
     if args.limit is not None and args.limit < 0:
@@ -322,6 +331,7 @@ def _find_or_check(engine: CodeMapEngine, args: argparse.Namespace, limit: int) 
             exact=args.exact,
             case_sensitive=args.case_sensitive,
             kinds=args.kind,
+            paths=args.path,
         )
         if args.kind:
             results = [_select_kinds(r, args.kind) for r in results]

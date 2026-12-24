@@ -363,6 +363,8 @@ class DiscoveredFiles:
     java_test_files: list[str] = field(default_factory=list)
     go_files: list[str] = field(default_factory=list)
     go_test_files: list[str] = field(default_factory=list)
+    rust_files: list[str] = field(default_factory=list)
+    rust_test_files: list[str] = field(default_factory=list)
     jsp_files: list[str] = field(default_factory=list)
     spring_config_files: list[str] = field(default_factory=list)
     css_files: list[str] = field(default_factory=list)
@@ -380,4 +382,4 @@ class DiscoveredFiles:
 
     @property
     def all_test_files(self) -> list[str]:
-        return self.py_test_files + self.ts_test_files + self.java_test_files + self.go_test_files
+        return self.py_test_files + self.ts_test_files + self.java_test_files + self.go_test_files + self.rust_test_files

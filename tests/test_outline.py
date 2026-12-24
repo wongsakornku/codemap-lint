@@ -315,3 +315,134 @@ class OutlineTests(FakeRepoTestCase):
 
         js_items = {it["name"]: it for it in engine.outline("util.js", detail="docs")["items"]}
         self.assertNotIn("doc", js_items["helper"])
+
+    def test_outline_html_multiline_tags_landmarks_comments_and_docs_detail(self) -> None:
+        self.write(
+            "small.html",
+            """
+            <main>
+              <canvas
+                id="course-canvas"
+                aria-label="a > b"
+              ></canvas>
+              <span id="tiny-label">ok</span>
+              <!-- <div id="hidden-panel"></div> -->
+            </main>
+            """,
+        )
+        items_small = CodeMapEngine(self.root).outline("small.html")["items"]
+        by_name_small = {it["name"]: it for it in items_small}
+        self.assertEqual(by_name_small["#course-canvas"]["lines"], "3")
+        self.assertIn("#tiny-label", by_name_small)
+        self.assertNotIn("#hidden-panel", by_name_small)
+
+        extra_divs = "\n".join(f'  <div id="item-{i}"></div>' for i in range(22))
+        self.write(
+            "large.html",
+            f"""
+            <section id="hole-result">
+              <span id="result-badge"></span>
+              <div id="shot-hud"></div>
+              <fieldset id="physics-tools"></fieldset>
+              <button id="plain-btn"></button>
+            {extra_divs}
+            </section>
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+        struct_names = {it["name"] for it in engine.outline("large.html")["items"]}
+        self.assertTrue({"#hole-result", "#shot-hud", "#physics-tools"} <= struct_names)
+        self.assertNotIn("#result-badge", struct_names)
+        self.assertNotIn("#plain-btn", struct_names)
+
+        docs_names = {it["name"] for it in engine.outline("large.html", detail="docs")["items"]}
+        self.assertTrue({"#result-badge", "#plain-btn", "#item-0"} <= docs_names)
+
+    def test_outline_css_sections_at_rules_and_selectors(self) -> None:
+        many_classes = "\n".join(f".cls-{i} {{ color: #fff; }}" for i in range(28))
+        self.write(
+            "src/style.css",
+            f"""
+            /* Top Layout */
+            /* stylelint-disable no-descending-specificity */
+            :root {{
+              --accent: #d8f28c;
+            }}
+            #shot-timing-stop {{
+              color: #fff;
+            }}
+            #shot-timing-stop:hover:not(:disabled) {{
+              color: #000;
+            }}
+            @keyframes callout-pop {{
+              from {{ opacity: 0; }}
+              to {{ opacity: 1; }}
+            }}
+            @media (max-width: 720px) {{
+              #shot-hud {{
+                padding: 8px;
+              }}
+            }}
+            {many_classes}
+            """,
+        )
+        self.write("src/small.css", ".card { padding: 4px; }\n.badge { color: #fff; }\n")
+        engine = CodeMapEngine(self.root)
+
+        struct = engine.outline("src/style.css")
+        self.assertNotIn("parser_fallback", struct)
+        struct_pairs = [(it["kind"], it["name"]) for it in struct["items"]]
+        self.assertIn(("section", "Top Layout"), struct_pairs)
+        self.assertNotIn(("section", "stylelint-disable no-descending-specificity"), struct_pairs)
+        self.assertIn(("selector", ":root"), struct_pairs)
+        self.assertIn(("selector", "#shot-timing-stop"), struct_pairs)
+        self.assertNotIn(("selector", "#shot-timing-stop:hover:not(:disabled)"), struct_pairs)
+        self.assertIn(("at-rule", "@keyframes callout-pop"), struct_pairs)
+        self.assertNotIn(("selector", "from"), struct_pairs)
+        self.assertIn(("at-rule", "@media (max-width: 720px)"), struct_pairs)
+        self.assertIn(("selector", "#shot-hud"), struct_pairs)
+        self.assertNotIn(("selector", ".cls-0"), struct_pairs)
+
+        sigs = engine.outline("src/style.css", detail="signatures")
+        self.assertFalse(any(it["kind"] == "section" for it in sigs["items"]))
+
+        docs = engine.outline("src/style.css", detail="docs")
+        docs_names = {it["name"] for it in docs["items"]}
+        self.assertIn("#shot-timing-stop:hover:not(:disabled)", docs_names)
+        self.assertIn(".cls-0", docs_names)
+
+        small = engine.outline("src/small.css")
+        self.assertNotIn("parser_fallback", small)
+        self.assertEqual([it["name"] for it in small["items"]], [".card", ".badge"])
+
+    def test_outline_html_ignores_data_id_and_css_preserves_quotes_and_multiline_comments(self) -> None:
+        self.write(
+            "data_id.html",
+            """
+            <main>
+              <div data-id="wrong" id="right"></div>
+              <button data-id="123"></button>
+            </main>
+            """,
+        )
+        html_names = {it["name"] for it in CodeMapEngine(self.root).outline("data_id.html")["items"]}
+        self.assertIn("#right", html_names)
+        self.assertNotIn("#wrong", html_names)
+        self.assertNotIn("#123", html_names)
+
+        self.write(
+            "attr.css",
+            """
+            /*
+             * Section Title
+             * details
+             */
+            button[data-camera="reset"] { color: #fff; }
+            a[href="#quoted-only"] { color: #000; }
+            """,
+        )
+        css_items = CodeMapEngine(self.root).outline("attr.css")["items"]
+        css_pairs = [(it["kind"], it["name"]) for it in css_items]
+        self.assertIn(("section", "Section Title"), css_pairs)
+        self.assertIn(("selector", 'button[data-camera="reset"]'), css_pairs)
+        self.assertIn(("selector", 'a[href="#quoted-only"]'), css_pairs)

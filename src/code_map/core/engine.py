@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import re
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -65,7 +67,7 @@ INFO_KEYS: tuple[str, ...] = (
 )
 
 _DOTTED_PAT = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.([A-Za-z_]\w*)")
-_FILE_EXTS = frozenset({"py", "js", "mjs", "ts", "tsx", "html", "htm", "css", "md", "json", "sh", "sql", "txt", "toml", "db", "env", "go", "gohtml", "tmpl", "templ", "vue"})
+_FILE_EXTS = frozenset({"py", "js", "mjs", "ts", "tsx", "html", "htm", "css", "md", "json", "sh", "sql", "txt", "toml", "db", "env", "go", "gohtml", "tmpl", "templ", "vue", "rs"})
 _IDENT_QUERY_PAT = re.compile(r"[A-Za-z0-9_./:#$-]+")
 
 OUTLINE_DETAILS: tuple[str, ...] = ("structure", "signatures", "docs")
@@ -171,6 +173,9 @@ def _extract_cstyle_doc(lines: list[str], start_line: int) -> str:
         if not stripped:
             return ""
         if stripped.startswith("@"):
+            idx -= 1
+            continue
+        if stripped.startswith("#["):
             idx -= 1
             continue
         break
@@ -300,10 +305,80 @@ def _filter_discovered_for_sql(discovered: DiscoveredFiles, changed_rels: set[st
     return DiscoveredFiles(
         other_files=_keep(discovered.other_files),
         go_files=_keep(discovered.go_files),
+        rust_files=_keep(discovered.rust_files),
         js_non_vendor_files=_keep(discovered.js_non_vendor_files),
         ts_files=_keep(discovered.ts_files),
         py_files=_keep(discovered.py_files),
         java_files=_keep(discovered.java_files),
+    )
+
+
+def _normalize_path_filters(paths: Sequence[str] | None, root: Path) -> tuple[str, ...]:
+    """Normalize repeatable --path entries into root-relative POSIX prefixes."""
+    if not paths:
+        return ()
+    root_resolved = root.resolve()
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        entry = raw.strip()
+        if not entry:
+            continue
+        p = Path(entry)
+        norm = rel_path(p.resolve(), root_resolved) if p.is_absolute() else entry.replace("\\", "/")
+        norm = posixpath.normpath(norm)
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.rstrip("/")
+        if not norm or norm == ".":
+            return ()
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return tuple(out)
+
+
+def _matches_path_filters(rel: str, prefixes: tuple[str, ...]) -> bool:
+    return not prefixes or any(rel == pref or rel.startswith(pref + "/") for pref in prefixes)
+
+
+def _filter_discovered_by_paths(
+    discovered: DiscoveredFiles,
+    root: Path,
+    prefixes: tuple[str, ...],
+) -> DiscoveredFiles:
+    if not prefixes:
+        return discovered
+
+    def _keep(paths: list[str]) -> list[str]:
+        return [fp for fp in paths if _matches_path_filters(rel_path(fp, root), prefixes)]
+
+    return DiscoveredFiles(
+        py_files=_keep(discovered.py_files),
+        py_test_files=_keep(discovered.py_test_files),
+        html_files=_keep(discovered.html_files),
+        js_files=_keep(discovered.js_files),
+        js_non_vendor_files=_keep(discovered.js_non_vendor_files),
+        ts_files=_keep(discovered.ts_files),
+        ts_test_files=_keep(discovered.ts_test_files),
+        java_files=_keep(discovered.java_files),
+        java_test_files=_keep(discovered.java_test_files),
+        go_files=_keep(discovered.go_files),
+        go_test_files=_keep(discovered.go_test_files),
+        rust_files=_keep(discovered.rust_files),
+        rust_test_files=_keep(discovered.rust_test_files),
+        jsp_files=_keep(discovered.jsp_files),
+        spring_config_files=_keep(discovered.spring_config_files),
+        css_files=_keep(discovered.css_files),
+        env_files=_keep(discovered.env_files),
+        shell_files=_keep(discovered.shell_files),
+        doc_files=_keep(discovered.doc_files),
+        robot_files=_keep(discovered.robot_files),
+        other_files=_keep(discovered.other_files),
+        all_files=_keep(discovered.all_files),
+        skipped_oversized=[
+            rel for rel in discovered.skipped_oversized if _matches_path_filters(rel, prefixes)
+        ],
     )
 
 
@@ -362,7 +437,7 @@ def _has_structured(res: dict[str, Any]) -> bool:
         )
     ):
         return True
-    return any(v for sec in ("js", "python", "java", "go", "robot") for k, v in (res.get(sec) or {}).items() if k != "truncated")
+    return any(v for sec in ("js", "python", "java", "go", "rust", "robot") for k, v in (res.get(sec) or {}).items() if k != "truncated")
 
 
 class CodeMapEngine:
@@ -384,6 +459,7 @@ class CodeMapEngine:
             from code_map.frameworks.go_web import GoWebAdapter
             from code_map.frameworks.nextjs import NextJSAdapter
             from code_map.frameworks.node_web import NodeWebAdapter
+            from code_map.frameworks.rust_web import RustWebAdapter
             from code_map.frameworks.spring import SpringBootAdapter
             from code_map.frameworks.tanstack import TanStackStartAdapter
             from code_map.frameworks.vite import ViteAdapter
@@ -395,6 +471,7 @@ class CodeMapEngine:
                 SpringBootAdapter(),
                 NodeWebAdapter(),
                 GoWebAdapter(),
+                RustWebAdapter(),
                 ViteAdapter(),
                 TanStackStartAdapter(),
             )
@@ -428,6 +505,10 @@ class CodeMapEngine:
             from code_map.frameworks.go_web import GoWebAdapter
 
             adapters.append(GoWebAdapter())
+        if discovered.rust_files:
+            from code_map.frameworks.rust_web import RustWebAdapter
+
+            adapters.append(RustWebAdapter())
         return tuple(adapters)
 
     def _discover(self) -> DiscoveredFiles:
@@ -465,6 +546,7 @@ class CodeMapEngine:
         *,
         mode: str = "check",
         needles: set[str] | None = None,
+        allow_facts_cache: bool = True,
     ) -> LayerFacts:
         from code_map.core.plugins import discover_framework_adapters
 
@@ -472,6 +554,7 @@ class CodeMapEngine:
         can_cache = (
             self.cache._parse_cache is not None
             and needles is None
+            and allow_facts_cache
             and self._framework_adapters is None
             and not ext_adapters
             and not plugin_diags
@@ -645,6 +728,7 @@ class CodeMapEngine:
             js_non_vendor = discovered.js_non_vendor_files
             ts_files = discovered.ts_files
             go_files = discovered.go_files
+            rust_files = discovered.rust_files
             env_files = discovered.env_files
             shell_files = discovered.shell_files
             html_targets = html_and_jsp
@@ -686,6 +770,7 @@ class CodeMapEngine:
                     if fp not in go_matches and Path(fp).parent in go_dirs
                     and any(name in self.cache.read_text(fp) for name in ("Getenv", "LookupEnv"))
                 )
+                rust_files = [fp for fp in rust_files if _has_needle(fp)]
                 env_files = [fp for fp in env_files if _has_needle(fp)]
                 shell_files = [fp for fp in shell_files if _has_needle(fp)]
                 html_targets = [fp for fp in html_targets if _has_needle(fp)]
@@ -743,6 +828,10 @@ class CodeMapEngine:
                 from code_map.parsers.go_lang import extract_go_facts
 
                 _merge_guarded("go", extract_go_facts, go_files, self.root, self.cache)
+            if rust_files:
+                from code_map.parsers.rust_lang import extract_rust_facts
+
+                _merge_guarded("rust", extract_rust_facts, rust_files, self.root, self.cache)
             if mode == "find":
                 pom_files = [fp for fp in discovered.all_files if Path(fp).name == "pom.xml"]
                 if pom_files:
@@ -869,7 +958,7 @@ class CodeMapEngine:
         elif rel.endswith(HTML_EXTS + JSP_EXTS):
             from code_map.parsers.html_templates import outline_html
 
-            items = outline_html(lines, templ=rel.endswith(".templ"))
+            items = outline_html(lines, templ=rel.endswith(".templ"), detail=detail)
         elif rel.endswith(TS_EXTS):
             from code_map.frameworks.nextjs import nextjs_route_path
             from code_map.frameworks.node_web import (
@@ -906,10 +995,18 @@ class CodeMapEngine:
             from code_map.parsers.go_lang import outline_go
 
             items = outline_go(lines)
+        elif rel.endswith(".rs"):
+            from code_map.parsers.rust_lang import outline_rust
+
+            items = outline_rust(lines)
         elif rel.endswith(".sql"):
             from code_map.parsers.sql import outline_sql
 
             items = outline_sql(self.cache.read_text(str(abs_path)))
+        elif rel.endswith(".css"):
+            from code_map.parsers.css import outline_css
+
+            items = outline_css(lines, detail=detail)
         else:
             from code_map.frameworks.nextjs import nextjs_route_path
             from code_map.frameworks.node_web import (
@@ -932,7 +1029,7 @@ class CodeMapEngine:
                     items.extend(outline_node_routes(rel, src, self.cache.read_js(str(abs_path))))
                     items.sort(key=lambda item: item.start_line)
             parser_fallback = not rpath and not rel.endswith(JS_EXTS)
-        if not rel.endswith(ROBOT_EXTS):
+        if not rel.endswith(ROBOT_EXTS) and not rel.endswith(".css"):
             items = _apply_outline_detail(items, lines, detail, is_python=is_python)
         return {
             "file": rel,
@@ -971,6 +1068,7 @@ class CodeMapEngine:
                 + discovered.js_non_vendor_files
                 + discovered.ts_files
                 + discovered.go_files
+                + discovered.rust_files
                 + discovered.java_files
                 + discovered.html_files
                 + discovered.jsp_files
@@ -1545,6 +1643,7 @@ class CodeMapEngine:
                 "ts": len(discovered.ts_files),
                 "ts_tests": len(discovered.ts_test_files),
                 "go": len(discovered.go_files),
+                "rust": len(discovered.rust_files),
                 "java_kotlin": len(discovered.java_files),
                 "html": len(discovered.html_files),
                 "jsp": len(discovered.jsp_files),
@@ -1644,9 +1743,12 @@ class CodeMapEngine:
         exact: bool = False,
         case_sensitive: bool = False,
         kinds: list[str] | tuple[str, ...] | None = None,
+        paths: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Trace a query across backend, frontend, settings, env, tests, and docs."""
-        return self.find_many([query], limit=limit, exact=exact, case_sensitive=case_sensitive, kinds=kinds)[0]
+        return self.find_many(
+            [query], limit=limit, exact=exact, case_sensitive=case_sensitive, kinds=kinds, paths=paths,
+        )[0]
 
     def find_many(
         self,
@@ -1655,6 +1757,7 @@ class CodeMapEngine:
         exact: bool = False,
         case_sensitive: bool = False,
         kinds: list[str] | tuple[str, ...] | None = None,
+        paths: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Trace multiple queries sharing discovery, file cache, and extracted facts."""
         self.cache.clear()
@@ -1666,10 +1769,16 @@ class CodeMapEngine:
         static_settings: set[str] | None = None
         if has_valid:
             discovered = self._discover()
+            path_filters = _normalize_path_filters(paths, self.root)
+            if path_filters:
+                discovered = _filter_discovered_by_paths(discovered, self.root, path_filters)
             needles, has_slash = self._query_needles(queries)
             routes_only = kinds and set(kinds) == {"route"} and all(q.startswith("/") for q in queries)
             facts = self._collect_facts(
-                discovered, mode="routes" if routes_only else "find", needles=None if has_slash else needles,
+                discovered,
+                mode="routes" if routes_only else "find",
+                needles=None if has_slash else needles,
+                allow_facts_cache=not path_filters,
             )
             if self.config.settings.sources and not routes_only:
                 from code_map.parsers.python_ast import extract_static_setting_keys
@@ -1818,6 +1927,11 @@ class CodeMapEngine:
             for fp in searchable_web_files
             if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.lowercase_text(fp))
         ]
+        css_files = [
+            fp
+            for fp in discovered.css_files
+            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.lowercase_text(fp))
+        ]
         if dotted and (discovered.java_files or discovered.java_test_files):
             from code_map.parsers.java_spring import jvm_dotted_call_pattern
 
@@ -1848,6 +1962,11 @@ class CodeMapEngine:
         go_files = [
             fp
             for fp in discovered.go_files
+            if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.lowercase_text(fp))
+        ]
+        rust_files = [
+            fp
+            for fp in discovered.rust_files
             if (needle in self.cache.read_text(fp) if case_sensitive else needle in self.cache.lowercase_text(fp))
         ]
 
@@ -1992,6 +2111,49 @@ class CodeMapEngine:
                     if sig not in seen_dom:
                         seen_dom.add(sig)
                         dom_ids[el_id].append(loc.to_dict())
+        if css_files:
+            from code_map.parsers.css import extract_css_id_selectors
+
+            added_dom_key = False
+            for fp in css_files:
+                rel = rel_path(fp, self.root)
+                for el_id, lineno in extract_css_id_selectors(self.cache.read_lines(fp)):
+                    if not _match(f"#{el_id}" if query.startswith("#") else el_id):
+                        continue
+                    sig = (el_id, rel, lineno)
+                    if sig not in seen_dom:
+                        if el_id not in dom_ids:
+                            added_dom_key = True
+                        seen_dom.add(sig)
+                        dom_ids[el_id].append({"file": rel, "line": lineno})
+            if added_dom_key:
+                dom_ids = defaultdict(list, sorted(dom_ids.items(), key=lambda kv: (_rank(kv[0]), kv[0])))
+        html_style_files = [
+            fp
+            for fp in web_files
+            if fp.endswith((*HTML_EXTS, *JSP_EXTS, ".vue")) and "<style" in self.cache.lowercase_text(fp)
+        ]
+        if html_style_files:
+            from code_map.parsers.css import extract_css_id_selectors
+            from code_map.parsers.html_templates import extract_html_style_lines
+
+            added_dom_key = False
+            for fp in html_style_files:
+                style_lines = extract_html_style_lines(self.cache.read_text(fp))
+                if not style_lines:
+                    continue
+                rel = rel_path(fp, self.root)
+                for el_id, lineno in extract_css_id_selectors(style_lines):
+                    if not _match(f"#{el_id}" if query.startswith("#") else el_id):
+                        continue
+                    sig = (el_id, rel, lineno)
+                    if sig not in seen_dom:
+                        if el_id not in dom_ids:
+                            added_dom_key = True
+                        seen_dom.add(sig)
+                        dom_ids[el_id].append({"file": rel, "line": lineno})
+            if added_dom_key:
+                dom_ids = defaultdict(list, sorted(dom_ids.items(), key=lambda kv: (_rank(kv[0]), kv[0])))
 
         includes = [
             inc
@@ -2111,6 +2273,15 @@ class CodeMapEngine:
             )
         else:
             go_res = {"definitions": [], "calls": [], "imports": [], "truncated": {}}
+        if rust_files:
+            from code_map.parsers.rust_lang import find_rust_symbols
+
+            rust_res = find_rust_symbols(
+                query, rust_files, self.root, self.cache, limit,
+                exact=exact, case_sensitive=case_sensitive, covered_locs=covered_all,
+            )
+        else:
+            rust_res = {"definitions": [], "calls": [], "imports": [], "truncated": {}}
         robot_res: dict[str, Any] = {}
         if discovered.robot_files and (kinds is None or set(kinds) & {"definition", "caller"}):
             from code_map.parsers.robot import find_robot_symbols
@@ -2123,7 +2294,7 @@ class CodeMapEngine:
         if need_text_layers:
             test_files = discovered.all_test_files
             if any("receiver" in call for call in java_res["calls"]):
-                test_files = discovered.py_test_files + discovered.ts_test_files + discovered.go_test_files
+                test_files = discovered.py_test_files + discovered.ts_test_files + discovered.go_test_files + discovered.rust_test_files
             tests_list, tests_total = self._scan_tests(
                 needle,
                 test_files,
@@ -2159,6 +2330,7 @@ class CodeMapEngine:
         truncated.update(py_res.get("truncated") or {})
         truncated.update(java_res.get("truncated") or {})
         truncated.update(go_res.get("truncated") or {})
+        truncated.update(rust_res.get("truncated") or {})
         truncated.update(robot_res.pop("truncated", {}))
 
         res: dict[str, Any] = {
@@ -2178,6 +2350,7 @@ class CodeMapEngine:
             "python": py_res,
             "java": java_res,
             "go": go_res,
+            "rust": rust_res,
             **({"robot": robot_res} if robot_res else {}),
             "tests": tests_list,
             "env": env_hits,
@@ -2190,7 +2363,7 @@ class CodeMapEngine:
         res["text"] = (
             self._scan_text(
                 needle,
-                py_files + web_files + java_files + go_files + discovered.robot_files,
+                py_files + web_files + css_files + java_files + go_files + rust_files + discovered.robot_files,
                 limit=limit,
                 text_pat=text_pat,
                 case_sensitive=case_sensitive,
@@ -2233,7 +2406,7 @@ class CodeMapEngine:
             covered_all.update(_iter_locs(res))
             unc: list[dict[str, Any]] = []
             unc_total = 0
-            for fp in py_files + web_files + java_files + go_files + discovered.robot_files:
+            for fp in py_files + web_files + css_files + java_files + go_files + rust_files + discovered.robot_files:
                 rel = rel_path(fp, self.root)
                 for lineno, line in enumerate(self.cache.read_lines(fp), 1):
                     if (rel, lineno) in covered_all:

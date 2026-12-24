@@ -354,3 +354,43 @@ class TraceAndExtensionsTests(FakeRepoTestCase):
         traced = CodeMapEngine(self.root).trace("/api/state", to="loadStore", max_depth=3)
         self.assertTrue(traced["found"])
         self.assertEqual(traced["path"][-1]["to"], "loadStore")
+
+    def test_trace_inline_html_and_vue_scripts(self) -> None:
+        self.write(
+            "game.html",
+            """
+            <script src="three.min.js">function extFn() { return 1; }</script>
+            <script type="application/json">{"fn": "function jsonFn() {}"}</script>
+            <script>
+              function helperLeaf() { return 1; }
+              function stepFrame() { return helperLeaf(); }
+              function loopMain() { return stepFrame(); }
+            </script>
+            """,
+        )
+        self.write(
+            "Panel.vue",
+            """
+            <template><div id="panel"></div></template>
+            <script setup lang="ts">
+              function formatVal(): string { return "ok"; }
+              function renderPanel(): string { return formatVal(); }
+            </script>
+            """,
+        )
+        engine = CodeMapEngine(self.root)
+
+        both = engine.trace("stepFrame", direction="both", max_depth=2)
+        self.assertEqual(both["chains"][0]["children"][0]["label"], "helperLeaf")
+        self.assertEqual(both["upstream_chains"][0]["children"][0]["label"], "loopMain")
+
+        shortest = engine.trace("loopMain", to="helperLeaf", max_depth=4)
+        self.assertTrue(shortest["found"])
+        self.assertEqual([e["to"] for e in shortest["path"]], ["stepFrame", "helperLeaf"])
+
+        vue_trace = engine.trace("renderPanel", to="formatVal", max_depth=2)
+        self.assertTrue(vue_trace["found"])
+        self.assertEqual([e["to"] for e in vue_trace["path"]], ["formatVal"])
+
+        self.assertIn("error", engine.trace("extFn"))
+        self.assertIn("error", engine.trace("jsonFn"))

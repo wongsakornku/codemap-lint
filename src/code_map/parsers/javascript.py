@@ -96,7 +96,9 @@ def iter_dom_defs(line: str) -> Iterator[str]:
         yield from DOM_DEF_PATS[2].findall(line)
 DOM_REF_PATS = (
     re.compile(r"""getElementById\(\s*["']([a-zA-Z][a-zA-Z0-9_-]*)["']\s*\)"""),
-    re.compile(r"""querySelector(?:All)?\(\s*["']#([a-zA-Z][a-zA-Z0-9_-]*)(?:["']\s*\)|[\s>+~.:,\[])"""),
+    re.compile(
+        r"""querySelector(?:All)?(?:\s*<(?:[^<>()\n]|<[^<>()\n]*>)+>)?\s*\(\s*["']#([a-zA-Z][a-zA-Z0-9_-]*)(?:["']\s*\)|[\s>+~.:,\[])"""
+    ),
     re.compile(r"""(?<![\w$])(?:\$|jQuery)\(\s*["']#([a-zA-Z][a-zA-Z0-9_-]*)(?:["']\s*\)|[\s>+~.:,\[])"""),
 )
 

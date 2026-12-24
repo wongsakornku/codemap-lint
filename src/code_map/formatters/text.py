@@ -243,7 +243,7 @@ def format_find(res: dict[str, Any], limit: int = DEFAULT_OUTPUT_LIMIT) -> str:
         for st in py["strings"]:
             lines.append(f"  {st['file']}:{st['line']}: {st['name']!r}")
 
-    for language in ("java", "go", "robot"):
+    for language in ("java", "go", "rust", "robot"):
         symbols = res.get(language) or {}
         if symbols.get("contexts"):
             contexts = symbols["contexts"]

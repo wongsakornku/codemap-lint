@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from code_map.parsers.js_source import JSSource
     from code_map.parsers.robot import RobotSource
     from code_map.parsers.robot_wiring import RobotProject
+    from code_map.parsers.rust_lang import RustSource
 
 _RACY_WINDOW_NS = 100_000_000  # 100 ms guard for same-tick edits
 _POSIX_CHANGE_TIME = os.name == "posix"
@@ -440,6 +441,7 @@ class FileCache:
         self._lines: dict[str, list[str]] = {}
         self._ast: dict[str, Optional[ast.AST]] = {}
         self._go: dict[str, GoSource] = {}
+        self._rust: dict[str, RustSource] = {}
         self._robot: dict[str, RobotSource] = {}
         self._robot_project: tuple[DiscoveredFiles, Path, RobotProject] | None = None
         self._js: dict[str, JSSource] = {}
@@ -455,6 +457,7 @@ class FileCache:
         self._ast.clear()
         self._js_spans.clear()
         self._go.clear()
+        self._rust.clear()
         self._robot.clear()
         self._robot_project = None
         self._js.clear()
@@ -533,6 +536,13 @@ class FileCache:
         if fp not in self._go:
             self._go[fp] = GoSource(self.read_text(fp)) if self._parse_cache is None else self._cached_go(fp)
         return self._go[fp]
+
+    def read_rust(self, fp: str) -> RustSource:
+        from code_map.parsers.rust_lang import RustSource
+
+        if fp not in self._rust:
+            self._rust[fp] = RustSource(self.read_text(fp))
+        return self._rust[fp]
 
     def _cached_go(self, fp: str) -> GoSource:
         from code_map.parsers.go_lang import GoSource, GoToken

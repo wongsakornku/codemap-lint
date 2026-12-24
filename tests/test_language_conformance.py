@@ -15,7 +15,7 @@ from tests.helpers import FakeRepoTestCase
 
 # All extensions natively dispatched by CodeMapEngine._outline_file (no parser_fallback).
 REGISTERED_EXTENSIONS: frozenset[str] = frozenset(
-    (*JS_EXTS, *TS_EXTS, *HTML_EXTS, *JSP_EXTS, *JVM_EXTS, ".py", ".go", ".vue", ".sql")
+    (*JS_EXTS, *TS_EXTS, *HTML_EXTS, *JSP_EXTS, *JVM_EXTS, ".py", ".go", ".vue", ".sql", ".css")
 )
 
 
@@ -235,6 +235,20 @@ CONFORMANCE_CASES: dict[str, LanguageConformanceCase] = {
         outline_file="migrations/001_init.sql",
         expected_outline_names=("items",),
         expected_sql_lang="sql",
+    ),
+    "css": LanguageConformanceCase(
+        extensions=(".css",),
+        files={
+            "src/style.css": (
+                "/* Layout */\n"
+                "#items-panel {\n"
+                "    color: #fff;\n"
+                "}\n"
+            ),
+        },
+        outline_file="src/style.css",
+        expected_outline_names=("Layout", "#items-panel"),
+        expected_sql_lang=None,
     ),
 }
 

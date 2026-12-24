@@ -113,6 +113,7 @@ _LOCKFILE_NAMES: frozenset[str] = frozenset(
         "pnpm-lock.yaml",
         "yarn.lock",
         "package-lock.json",
+        "npm-shrinkwrap.json",
         "uv.lock",
         "poetry.lock",
         "Cargo.lock",
@@ -426,6 +427,15 @@ def _is_vendor_js(rel: str) -> bool:
     )
 
 
+def _is_test_rust(rel: str, name: str) -> bool:
+    return (
+        rel.startswith("tests/")
+        or "/tests/" in rel
+        or name.endswith("_test.rs")
+        or name.endswith("_tests.rs")
+    )
+
+
 def _is_other_text(rel: str) -> bool:
     name = rel.rsplit("/", 1)[-1]
     if name in _LOCKFILE_NAMES:
@@ -434,7 +444,9 @@ def _is_other_text(rel: str) -> bool:
         return True
     if rel.endswith(".sql") and _SQL_BACKUP_RE.match(name):
         return False
-    return rel.endswith((".md", ".sh", ".toml", ".yml", ".yaml", ".txt", ".properties", ".sql"))
+    if name.endswith(".min.json"):
+        return False
+    return rel.endswith((".md", ".sh", ".toml", ".yml", ".yaml", ".txt", ".properties", ".sql", ".json"))
 
 
 def _is_large_or_minified_bundle(
@@ -451,7 +463,7 @@ def _is_large_or_minified_bundle(
             return False
     if max_bytes > 0 and size > max_bytes:
         return True
-    if fname.endswith((*JS_EXTS, ".html", ".htm", ".css")) and size >= _MINIFIED_CHECK_MIN_BYTES:
+    if fname.endswith((*JS_EXTS, ".html", ".htm", ".css", ".json")) and size >= _MINIFIED_CHECK_MIN_BYTES:
         try:
             with open(abs_fp, "rb") as f:
                 sample = f.read(_MINIFIED_PROBE_BYTES).decode("utf-8", errors="replace")
@@ -574,6 +586,11 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
                     out.go_test_files.append(abs_fp)
                 else:
                     out.go_files.append(abs_fp)
+            elif name.endswith(".rs"):
+                if _is_test_rust(rel, name):
+                    out.rust_test_files.append(abs_fp)
+                else:
+                    out.rust_files.append(abs_fp)
             elif name.endswith(JVM_EXTS):
                 if _is_test_java(rel, name):
                     out.java_test_files.append(abs_fp)
