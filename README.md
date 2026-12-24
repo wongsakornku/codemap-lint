@@ -139,7 +139,7 @@ Coverage: complete
 
 ## When to use it
 
-`codemap-lint` is built for repos where you want fast, zero-build code navigation (`--outline`, `--find`, `--trace`, `--diff`) and static checks over string-based wiring—whether that is a polyglot web app, REST/HTMX templates, a backend-only service (Python, Go, Java/Kotlin), or Robot Framework test suites.
+`codemap-lint` is built for repos where you want fast, zero-build code navigation (`--outline`, `--find`, `--trace`, `--diff`) and static checks over string-based wiring—whether that is a polyglot web app, REST/HTMX templates, a backend-only service (Python, Go, Rust, Java/Kotlin), or Robot Framework test suites.
 
 If your project is a pure TypeScript monorepo with end-to-end tRPC, GraphQL, or OpenAPI codegen, your type system already covers most API request/route checks. `codemap-lint` is not a replacement for compile-time schemas, though it can still help with edges outside that contract (raw `fetch` calls, webhooks, env/config reads, SQL inventory, doc checks, and zero-build impact traces).
 
@@ -149,10 +149,11 @@ If your project is a pure TypeScript monorepo with end-to-end tRPC, GraphQL, or 
 - **Node.js & Next.js:** Express, Fastify, Hono, Vite middleware/proxy, TanStack Start, Next.js App & Pages APIs
 - **Vue:** Inline `<script>` outline, search, API calls, and DOM IDs
 - **Go:** Gin, Echo, Chi, Fiber, Go 1.22 `net/http`
+- **Rust:** Axum, Actix-web, and Rocket routes, outlines, symbol search, call-graph traces, env var reads, and inline SQL
 - **Java / Kotlin:** Spring Boot, Spring WebFlux, Thymeleaf, JSP, `@Value` / `@ConfigurationProperties`
-- **HTMX / HTML:** Root-relative request checks in HTML, Go templates, and `templ`
+- **HTMX / HTML:** Root-relative request checks in HTML, Go templates, and `templ`; CSS and inline `<style>` `#id` indexing/outlines; inline `<script>` call-graph traces
 - **Robot Framework:** Test and keyword outlines, definition/caller search, local resource & Python keyword library traces, and RequestsLibrary route links
-- **SQL & Config:** `.sql` DDL/statements, `.env.example`, `application.properties`, `application.yml`, `*.sh`
+- **SQL & Config:** `.sql` DDL/statements, non-minified `.json`, `.env.example`, `application.properties`, `application.yml`, `*.sh`
 
 See [Supported Stacks](docs/supported-stacks.md) for framework-specific behavior and examples.
 
@@ -188,7 +189,7 @@ See [AI Agent Templates](docs/agent-templates.md) for navigation and documentati
 | Command | Use it to |
 | --- | --- |
 | `--check` | Find broken requests, HTTP method mismatches, missing DOM IDs or handlers, and env/config issues. |
-| `--find /api/orders` | Find route definitions and references across layers. |
+| `--find /api/orders` | Find route definitions and references across layers (optional repeatable `--path <dir>` scoping). |
 | `--trace /api/orders --direction both` | Follow static connections around an endpoint. |
 | `--diff HEAD~1 --strict` | Map git changes to affected routes and callers, and fail on scoped wiring errors. |
 | `--outline <path>` | See symbols and line ranges before opening a file or directory. |
