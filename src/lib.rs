@@ -1,0 +1,15 @@
+pub mod cache;
+pub mod checkers;
+pub mod cli;
+pub mod config;
+pub mod constants;
+pub mod discovery;
+mod diff_scope;
+pub mod engine;
+pub mod formatters;
+pub mod frameworks;
+pub mod graph;
+pub mod hotspots;
+mod mcp;
+pub mod models;
+pub mod parsers;

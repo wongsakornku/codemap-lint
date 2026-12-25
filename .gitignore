@@ -16,3 +16,6 @@ plan/
 /presentation/
 /install-pypi.sh
 /install-local.sh
+/target/
+**/*.rs.bk
+.codemap-cache/

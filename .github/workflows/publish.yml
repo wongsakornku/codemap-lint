@@ -3,78 +3,194 @@ name: Publish to PyPI
 on:
   release:
     types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
+  verify:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-
     steps:
       - uses: actions/checkout@v4
-
-      - uses: astral-sh/setup-uv@v5
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
 
-      - name: Verify release tag matches package version
+      - name: Verify release tag matches package versions
+        if: github.event_name == 'release'
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          PYTHONPATH=src python - <<'PY'
+          python - <<'PY'
+          import ast
           import os
           import tomllib
           from pathlib import Path
 
-          import code_map
-
           raw_tag = os.environ["TAG_NAME"]
           tag_version = raw_tag.removeprefix("v")
+          cargo_version = tomllib.loads(
+              Path("Cargo.toml").read_text(encoding="utf-8")
+          )["package"]["version"]
           pyproject_version = tomllib.loads(
               Path("pyproject.toml").read_text(encoding="utf-8")
           )["project"]["version"]
-          init_version = code_map.__version__
+          init_ast = ast.parse(Path("python/code_map/__init__.py").read_text(encoding="utf-8"))
+          init_version = None
+          for node in init_ast.body:
+              if (
+                  isinstance(node, ast.Assign)
+                  and len(node.targets) == 1
+                  and isinstance(node.targets[0], ast.Name)
+                  and node.targets[0].id == "__version__"
+                  and isinstance(node.value, ast.Constant)
+                  and isinstance(node.value.value, str)
+              ):
+                  init_version = node.value.value
+                  break
 
-          if not (tag_version == pyproject_version == init_version):
+          if not (tag_version == cargo_version == pyproject_version == init_version):
               raise SystemExit(
                   f"Version mismatch: tag={raw_tag!r}, "
+                  f"Cargo.toml={cargo_version!r}, "
                   f"pyproject.toml={pyproject_version!r}, "
-                  f"__init__.py={init_version!r}"
+                  f"python/code_map/__init__.py={init_version!r}"
               )
           print(f"Verified version {init_version}")
           PY
 
-      - name: Run unit tests and self-checks
+      - name: Run Rust tests, clippy, and self-checks
         run: |
-          PYTHONPATH=src python -m unittest discover -s tests -v
-          PYTHONPATH=src python -m code_map --check
-          PYTHONPATH=src python -m code_map --check-docs
+          cargo test --locked
+          cargo clippy --all-targets --locked
+          cargo run --release --locked -- --check
+          cargo run --release --locked -- --check-docs
 
-      - name: Build distributions
-        run: uv build
-
-      - name: Upload distribution artifacts
-        uses: actions/upload-artifact@v4
+  linux:
+    needs: [verify]
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      matrix:
+        platform:
+          - runner: ubuntu-22.04
+            target: x86_64
+          - runner: ubuntu-22.04-arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          name: dist
-          path: dist/
+          python-version: "3.13"
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist
+          manylinux: auto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.platform.target }}
+          path: dist
+          if-no-files-found: error
+
+  musllinux:
+    needs: [verify]
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      matrix:
+        platform:
+          - runner: ubuntu-22.04
+            target: x86_64
+          - runner: ubuntu-22.04-arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist
+          manylinux: musllinux_1_2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-musllinux-${{ matrix.platform.target }}
+          path: dist
+          if-no-files-found: error
+
+  macos:
+    needs: [verify]
+    runs-on: macos-15
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.target }}
+          path: dist
+          if-no-files-found: error
+
+  windows:
+    needs: [verify]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x64
+          args: --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-x64
+          path: dist
+          if-no-files-found: error
+
+  sdist:
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-sdist
+          path: dist
           if-no-files-found: error
 
   publish:
-    needs: build
+    if: github.event_name == 'release'
+    needs: [linux, musllinux, macos, windows, sdist]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write
-
     steps:
       - name: Download distribution artifacts
         uses: actions/download-artifact@v4
         with:
-          name: dist
-          path: dist/
-
+          path: dist
+          merge-multiple: true
       - name: Publish package to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

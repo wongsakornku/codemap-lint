@@ -173,25 +173,29 @@ codemap-lint --check --diff HEAD~1 --full
 
 ## Installation Notes
 
-> **Agent Sandbox tip:** When an AI coding agent runs inside a restricted sandbox where directories outside the active workspace aren't mounted, install non-editably (`pip install /path/to/codemap-lint` or `pip install git+https://github.com/wongsakornku/codemap-lint.git`) instead of `pip install -e ...` so `codemap-lint` works immediately inside any project environment.
+`codemap-lint` is published to PyPI as prebuilt native Rust wheels (`maturin`, `bindings = "bin"`) with zero Python runtime dependencies.
 
-**Standalone `zipapp` for Node.js, Go, and Java projects:**
+- **Run without installing:** `uvx codemap-lint --check`
+- **Install from PyPI:** `pip install codemap-lint`, `pipx install codemap-lint`, or `uv tool install codemap-lint`
+- **Run via Python module:** `python -m code_map --check` (thin shim delegating to the native `codemap-lint` executable)
+- **Built-in MCP server:** `codemap-lint mcp` (stdio JSON-RPC server)
+- **Build from a local checkout:**
 
 ```bash
-git clone https://github.com/wongsakornku/codemap-lint.git
-mkdir -p ~/.local/bin
-python3 -m zipapp codemap-lint/src -p "/usr/bin/env python3" -m "code_map.cli:run" -c -o ~/.local/bin/codemap-lint
-chmod +x ~/.local/bin/codemap-lint
+cargo install --path .
+# or install into a Python environment via maturin:
+uv pip install .
 ```
+
+> **Agent Sandbox tip:** When an AI coding agent runs inside a restricted sandbox where directories outside the active workspace aren't mounted, install non-editably (`uv pip install /path/to/codemap-lint` or `cargo install --path /path/to/codemap-lint`) so `codemap-lint` works immediately inside any project environment.
 
 ## Performance & Benchmarking
 
-`codemap-lint` stays pure Python 3.11+ with zero external or native dependencies. It keeps scans fast using slotted dataclasses, memoized route normalization and matching, fast-path JS/TS/Go lexers, and SQL keyword pre-filtering.
+`codemap-lint` runs as a compiled native Rust binary with parallel Go/Rust parsing, fast-path JS/TS/Go lexers, SQL keyword pre-filtering, and an optional disk `--parse-cache`.
 
 Run the built-in synthetic benchmark (300 files, 1,500 routes and fetch calls):
 
 ```bash
-PYTHONPATH=src python3 scripts/benchmark.py --runs 5 --json
+cargo build --release
+python3 scripts/benchmark.py --runs 5 --json
 ```
-
-Typical results are ~77–88 ms warm `--check` and ~116–126 ms cold `--check`.

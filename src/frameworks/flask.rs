@@ -1,0 +1,183 @@
+use regex::Regex;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use rustpython_parser::ast::{Expr, Stmt};
+
+use crate::cache::FileCache;
+use crate::discovery::rel_path;
+use crate::frameworks::common::{build_module_map, join_route_path, normalize_api_path, route_service_for};
+use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef};
+use crate::parsers::py_ast::{
+    call_name, call_owner, collect_py_imports, const_str, constructor_receivers, ident, iter_func_defs, kw_str, methods_kw, walk_calls,
+};
+
+const FLASK_VERBS: &[&str] = &["get", "post", "put", "delete", "patch"];
+
+fn flask_dec_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)@\s*[\w.]+\.(?:route|get|post|put|delete|patch)\s*\(").unwrap())
+}
+
+pub fn flask_route_label_from_decorators(decorators: &[Expr]) -> String {
+    for dec in decorators {
+        if let Expr::Call(call) = dec {
+            if let Expr::Attribute(attr) = call.func.as_ref() {
+                let verb = ident(&attr.attr).to_ascii_lowercase();
+                let path = call.args.first().and_then(const_str).or_else(|| kw_str(call, "rule"));
+                if verb == "route" {
+                    if let Some(p) = path {
+                        return format!("{} {p}", methods_kw(call, "GET"));
+                    }
+                }
+                if FLASK_VERBS.contains(&verb.as_str()) {
+                    if let Some(p) = path {
+                        return format!("{} {p}", verb.to_ascii_uppercase());
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+pub struct FlaskAdapter;
+
+impl FlaskAdapter {
+    pub fn name(&self) -> &'static str { "flask" }
+
+    pub fn detect(&self, files: &DiscoveredFiles, cache: &mut FileCache) -> bool {
+        files.py_files.iter().any(|fp| {
+            let txt = cache.text_ref(fp);
+            txt.contains("Flask(") || txt.contains("Blueprint(") || txt.contains("from flask") || txt.contains("import flask")
+        })
+    }
+
+    pub fn extract_facts(&self, files: &DiscoveredFiles, root: &Path, cache: &mut FileCache, config: &ProjectConfig) -> LayerFacts {
+        let mut facts = LayerFacts::default();
+        if !self.detect(files, cache) {
+            return facts;
+        }
+        let mut file_bps: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let module_to_rel = build_module_map(&files.py_files, root);
+
+        for fp in &files.py_files {
+            if !cache.text_ref(fp).contains("Blueprint") {
+                continue;
+            }
+            let rel = rel_path(fp, root);
+            let Some(module) = cache.parse_ast(fp) else { continue };
+            let mut bps = HashMap::new();
+            for stmt in &module.suite {
+                let Stmt::Assign(a) = stmt else { continue };
+                if let Expr::Call(call) = a.value.as_ref() {
+                    if call_name(&call.func) == "Blueprint" {
+                        let pref = kw_str(call, "url_prefix").unwrap_or("").trim_end_matches('/').to_string();
+                        for t in &a.targets {
+                            if let Expr::Name(n) = t {
+                                bps.insert(ident(&n.id).to_string(), pref.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if !bps.is_empty() {
+                file_bps.insert(rel, bps);
+            }
+        }
+
+        let mut reg_prefixes: HashMap<(String, String), Vec<String>> = HashMap::new();
+        for fp in &files.py_files {
+            if !cache.text_ref(fp).contains("register_blueprint") {
+                continue;
+            }
+            let rel = rel_path(fp, root);
+            let Some(module) = cache.parse_ast(fp) else { continue };
+            let (imports, mod_aliases) = collect_py_imports(&module.suite, &rel, &module_to_rel);
+            let mut calls = Vec::new();
+            walk_calls(&module.suite, &mut calls);
+            for call in calls {
+                if call_name(&call.func) != "register_blueprint" || call.args.is_empty() {
+                    continue;
+                }
+                let Some(reg_pref) = kw_str(call, "url_prefix") else { continue };
+                let reg_pref = reg_pref.trim_end_matches('/').to_string();
+                match &call.args[0] {
+                    Expr::Name(n) => {
+                        if let Some((trel, rsym)) = imports.get(ident(&n.id)) {
+                            reg_prefixes.entry((trel.clone(), rsym.clone())).or_default().push(reg_pref);
+                        } else if file_bps.get(&rel).is_some_and(|b| b.contains_key(ident(&n.id))) {
+                            reg_prefixes.entry((rel.clone(), ident(&n.id).to_string())).or_default().push(reg_pref);
+                        }
+                    }
+                    Expr::Attribute(a) => {
+                        if let Expr::Name(n) = a.value.as_ref() {
+                            if let Some(trel) = mod_aliases.get(ident(&n.id)) {
+                                reg_prefixes.entry((trel.clone(), ident(&a.attr).to_string())).or_default().push(reg_pref);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for fp in &files.py_files {
+            let should_parse = {
+                let txt = cache.text_ref(fp);
+                if (txt.contains("APIRouter") || txt.contains("FastAPI")) && !txt.contains("Blueprint") && !txt.contains("Flask") {
+                    false
+                } else {
+                    flask_dec_re().is_match(txt)
+                }
+            };
+            if !should_parse {
+                continue;
+            }
+            let rel = rel_path(fp, root);
+            let svc = route_service_for(&rel, config);
+            let Some(module) = cache.parse_ast(fp) else { continue };
+            let bps = file_bps.get(&rel).cloned().unwrap_or_default();
+            let fastapi_owners = constructor_receivers(&module.suite, &["FastAPI", "APIRouter"]);
+            for stmt in iter_func_defs(&module.suite) {
+                let (name, lineno, decorators) = match stmt {
+                    Stmt::FunctionDef(f) => (ident(&f.name).to_string(), module.line_of(f.range), f.decorator_list.as_slice()),
+                    Stmt::AsyncFunctionDef(f) => (ident(&f.name).to_string(), module.line_of(f.range), f.decorator_list.as_slice()),
+                    _ => continue,
+                };
+                for dec in decorators {
+                    let Expr::Call(call) = dec else { continue };
+                    if !matches!(call.func.as_ref(), Expr::Attribute(_)) {
+                        continue;
+                    }
+                    let attr = call_name(&call.func).to_ascii_lowercase();
+                    if attr != "route" && !FLASK_VERBS.contains(&attr.as_str()) {
+                        continue;
+                    }
+                    let raw_path = call.args.first().and_then(const_str).or_else(|| kw_str(call, "rule"));
+                    let Some(raw_path) = raw_path else { continue };
+                    let method = if attr == "route" { methods_kw(call, "GET") } else { attr.to_ascii_uppercase() };
+                    let owner = call_owner(&call.func).to_string();
+                    if fastapi_owners.contains(&owner) {
+                        continue;
+                    }
+                    let prefixes = if bps.contains_key(&owner) {
+                        reg_prefixes.get(&(rel.clone(), owner.clone())).cloned().unwrap_or_else(|| vec![bps[&owner].clone()])
+                    } else {
+                        vec![String::new()]
+                    };
+                    for pref in prefixes {
+                        let full_path = join_route_path(&pref, raw_path);
+                        let mut route = RouteDef::new(method.clone(), full_path.clone(), normalize_api_path(&full_path), rel.clone(), module.line_of(call.range));
+                        route.service = svc.clone();
+                        route.handler = name.clone();
+                        route.handler_line = lineno;
+                        facts.routes.push(route);
+                    }
+                }
+            }
+        }
+        facts
+    }
+}

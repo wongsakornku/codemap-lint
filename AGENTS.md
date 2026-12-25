@@ -2,40 +2,55 @@
 
 ## Project
 
-`codemap-lint` is a zero-dependency, pure-Python 3.11+ cross-layer code map and wiring linter (`dependencies = []`, no Rust or native extensions).
+`codemap-lint` (`v0.2.0`) is a Rust (Edition 2024) cross-layer code map and wiring linter distributed on PyPI as prebuilt native wheels via `maturin` (`bindings = "bin"`), with a thin Python shim (`python/code_map/`) so `python -m code_map` delegates to the native `codemap-lint` binary. It keeps zero Python runtime dependencies (`dependencies = []`).
 
-- CLI: `src/code_map/cli.py` (run checkout with `PYTHONPATH=src python -m code_map`)
-- Engine: `src/code_map/core/engine.py`
-- Key tests & bench: `tests/test_cli.py`, `tests/test_perf_regressions.py`, `scripts/benchmark.py`
+- CLI & entry point: `src/main.rs`, `src/cli.rs`
+- Engine: `src/engine.rs`
+- Python shim: `python/code_map/__init__.py`, `python/code_map/__main__.py`
+- Integration tests & bench: `tests/cli.rs`, `scripts/benchmark.py`
 - Detailed CLI flags & JSON fields: `docs/cli-reference.md` (don't duplicate here; check it or `--help` when needed)
+
+## Module Map
+
+- `src/main.rs`: Minimal entry point delegating to `codemap_lint::cli::main()`.
+- `src/cli.rs`: Argument parsing (`clap` derive) and command dispatch.
+- `src/mcp.rs`: Local `stdio` MCP server (`codemap-lint mcp`) exposing CLI tools over JSON-RPC.
+- `src/engine.rs`: Core `CodeMapEngine` orchestrating discovery, fact collection, queries, tracing, SQL extraction, and checks.
+- `src/discovery.rs`: Workspace file discovery and nested git repo detection.
+- `src/config.rs` / `src/constants.rs` / `src/models.rs`: Configuration loading, shared constants (`VERSION`), and core data models (`DiscoveredFiles`, `LayerFacts`, `ProjectConfig`).
+- `src/cache.rs`: File parse cache (`.codemap-cache/`).
+- `src/parsers/`: Language and format parsers (`python`, `py_ast`, `javascript`, `js_source`, `typescript`, `vue_sfc`, `go_lang`, `rust_lang`, `java_spring`, `html_templates`, `css`, `env_shell`, `sql`, `robot`, `common`).
+- `src/frameworks/`: Framework adapters extracting routes/wiring (`fastapi`, `flask`, `nextjs`, `node_web`, `tanstack`, `vite`, `go_web`, `rust_web`, `spring`, `common`).
+- `src/checkers.rs`: Cross-layer wiring checks, config/env checks, and doc checks.
+- `src/graph.rs` / `src/hotspots.rs` / `src/diff_scope.rs`: Call graph tracing, git change hotspots, and `--diff` scoping.
+- `src/formatters.rs`: Text and JSON output formatting.
 
 ## Low-Token Workflow
 
 - **Known symbol or error (single layer):** run `rg -n` (or `grep -rn` if `rg` is missing) scoped to a directory/file, then read only the matching line range. Note `.rgignore` keeps `research/` searchable.
-- **Unfamiliar or large file:** run `--outline <path>` before reading full source. Add `--full` for line ranges or `--full --detail docs` for doc summaries.
-- **Cross-layer routes, callers, or blast radius:** use `--find <query>` (optional repeatable `--path <dir-or-file>` scoping; covers CSS / inline `<style>` `#id` selectors, non-minified `.json`, and Rust `.rs`), `--trace <path> --direction both --depth 2` (Python, JS/TS, inline `<script>` / Vue, Go, Rust, and Robot), or `--diff [REF]`. Open reported locations to confirm chains.
+- **Unfamiliar or large file:** run `codemap-lint --outline <path>` before reading full source. Add `--full` for line ranges or `--full --detail docs` for doc summaries.
+- **Cross-layer routes, callers, or blast radius:** use `--find <query>` (optional repeatable `--path <dir-or-file>` scoping), `--trace <path> --direction both --depth 2`, or `--diff [REF]`. Open reported locations to confirm chains.
 - **In-progress changes:** start with `git diff --stat`, then `git diff -U2 -- <path>`.
-- **Keep output small:** prefer `--kind definition`, `--kind caller`, `--kind route`, or `--trace` over `--find ... --all` (which pulls in docs/comments via `[unclassified]`/`[other]`). Use `--limit N`, `-q`, or `jq` on `--json`, and run `--sql`, `--find`, `--trace`, and `--check` separately (`--sql` overrides the others).
+- **Keep output small:** prefer `--kind definition`, `--kind caller`, `--kind route`, or `--trace` over `--find ... --all`. Use `--limit N`, `-q`, or `jq` on `--json`, and run `--sql`, `--find`, `--trace`, and `--check` separately (`--sql` overrides the others).
 - **Large repeated scans:** pass `--parse-cache DIR` in a private local directory to reuse parsed facts.
-- **Tests:** iterate on the touched test file with `-f` (fail-fast) and `-k` first (e.g., `PYTHONPATH=src python -m unittest tests/test_cli.py -f`), then run the full suite once at the end.
 
 ## Verification
 
-If the gitignored installer scripts are present, use `./install-local.sh --python python3.15` for a checkout install or `./install-pypi.sh --python python3.15` for a PyPI install.
-
 ```bash
-PYTHONPATH=src python -m unittest discover -s tests
-ruff check src tests
-PYTHONPATH=src python -m code_map --check-docs
-PYTHONPATH=src python scripts/benchmark.py --runs 5 --json
+cargo test
+cargo clippy --all-targets
+cargo run --release -- --check
+cargo run --release -- --check-docs
+ruff check python scripts
+uvx maturin build --release --out dist
+python3 scripts/benchmark.py --runs 5 --json
 ```
 
 ## Invariants
 
-- Preserve existing CLI exit codes and JSON fields when changing shared options.
-- Keep `slots=True` on dataclasses in `src/code_map/core/models.py` and `src/code_map/core/graph.py`.
-- Keep `RouteMatcher` two-direction wildcard walks separate in `src/code_map/frameworks/common.py`.
-- Run `scripts/benchmark.py` and `tests/test_perf_regressions.py` when editing hot parsers or matchers.
-- When changing tokenization, Python analysis caching, or `LayerFacts`, test cold, warm, aged-mtime, edited, and corrupt `--parse-cache` entries.
-- For behavior shared with `codemap-rs`, compare output on equivalent fixtures.
-
+- Preserve existing CLI flags, exit codes (e.g., `--check` exits `1` on findings), and JSON output structure.
+- Keep `Cargo.toml` (`package.version`), `pyproject.toml` (`project.version`), and `python/code_map/__init__.py` (`__version__`) in sync.
+- Do not add `[project.scripts]` to `pyproject.toml` — `maturin` `bindings = "bin"` installs the native `codemap-lint` executable directly into `.data/scripts/`.
+- Keep `dependencies = []` (zero Python runtime dependencies).
+- Run `cargo test` and `cargo clippy --all-targets` before finishing changes, and `scripts/benchmark.py` when editing hot parsers or matchers.
+- When changing tokenization, parse caching, or `LayerFacts`, test cold, warm, edited, and corrupt `--parse-cache` entries.

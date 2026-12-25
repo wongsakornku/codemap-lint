@@ -20,7 +20,7 @@ Run this from your repo root with [uv](https://docs.astral.sh/uv/) installed.
 uvx codemap-lint --check
 ```
 
-You can also install with `python -m pip install codemap-lint` and run `codemap-lint --check`. The linter uses the Python 3.11+ standard library and works without a project build or an index. See [Installation Notes](docs/cli-reference.md#installation-notes) for checkout installs and standalone builds.
+You can also install with `python -m pip install codemap-lint` (or `pipx install codemap-lint`) and run `codemap-lint --check` or `python -m code_map --check`. `codemap-lint` ships as prebuilt native Rust wheels on PyPI with zero Python runtime dependencies and works without a project build or index. It also includes a built-in stdio MCP server (`codemap-lint mcp`). See [Installation Notes](docs/cli-reference.md#installation-notes) for local builds from source.
 
 ## Where is this route defined?
 
@@ -195,6 +195,7 @@ See [AI Agent Templates](docs/agent-templates.md) for navigation and documentati
 | `--outline <path>` | See structural signatures and cross-layer hooks before opening a file or directory. |
 | `--check-docs` | Find stale references in agent instructions and project docs. |
 | `--sql orders` | Inventory matching SQL in migrations and source strings. |
+| `mcp` | Run the built-in stdio MCP server exposing analysis tools over JSON-RPC. |
 
 Add `--full` to `--outline` for line ranges or to `--check` for coverage and informational findings. See the [CLI Reference](docs/cli-reference.md) for flags, JSON output, coverage, and benchmarks.
 

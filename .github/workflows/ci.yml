@@ -7,31 +7,55 @@ on:
     branches: [main]
 
 jobs:
-  lint:
+  rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Run Rust tests
+        run: cargo test --locked
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --locked
+
+      - name: Run codemap-lint self-checks
+        run: |
+          cargo run --release --locked -- --check
+          cargo run --release --locked -- --check-docs
+
+  python-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
       - uses: astral-sh/ruff-action@v3
         with:
-          args: check .
+          args: check python scripts
 
-  test:
+  wheel-smoke:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.15"]
-
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.13"
 
-      - name: Run unit tests
-        run: PYTHONPATH=src python -m unittest discover -s tests -v
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          args: --release --out dist
 
-      - name: Run codemap-lint self-checks
+      - name: Smoke-test installed wheel
+        shell: bash
         run: |
-          PYTHONPATH=src python -m code_map --check
-          PYTHONPATH=src python -m code_map --check-docs
+          python -m venv .smoke-venv
+          .smoke-venv/bin/pip install dist/*.whl
+          EXPECTED="$(python - <<'PY'
+          import tomllib
+          from pathlib import Path
+          print("codemap-lint " + tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])
+          PY
+          )"
+          test "$(.smoke-venv/bin/codemap-lint --version)" = "$EXPECTED"
+          test "$(.smoke-venv/bin/python -m code_map --version)" = "$EXPECTED"
