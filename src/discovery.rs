@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use regex::{Regex, RegexSet};
 use std::collections::HashSet;
 use std::fs;
@@ -48,6 +49,10 @@ fn js_ts_test_re() -> &'static Regex {
 fn spring_cfg_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^application(?:-[\w.-]+)?\.(?:properties|ya?ml)$").unwrap())
+}
+
+fn is_spring_config(name: &str) -> bool {
+    name.starts_with("application") && spring_cfg_re().is_match(name)
 }
 
 fn is_robot_html(head: &str) -> bool {
@@ -320,18 +325,23 @@ impl CompiledIgnoreLayer {
             path_rel
         };
         let mut best: Option<usize> = None;
-        for idx in self.full_set.matches(sub) {
-            if !self.rules[idx].dir_only || is_dir {
-                best = Some(best.map_or(idx, |b| b.max(idx)));
+        if self.full_set.is_match(sub) {
+            for idx in self.full_set.matches(sub) {
+                if !self.rules[idx].dir_only || is_dir {
+                    best = Some(best.map_or(idx, |b| b.max(idx)));
+                }
             }
         }
         if let Some(pos) = sub.rfind('/')
             && let Some(ref u_set) = self.unanchored_set
         {
-            for u_idx in u_set.matches(&sub[pos + 1..]) {
-                let idx = self.unanchored_indices[u_idx];
-                if !self.rules[idx].dir_only || is_dir {
-                    best = Some(best.map_or(idx, |b| b.max(idx)));
+            let base = &sub[pos + 1..];
+            if u_set.is_match(base) {
+                for u_idx in u_set.matches(base) {
+                    let idx = self.unanchored_indices[u_idx];
+                    if !self.rules[idx].dir_only || is_dir {
+                        best = Some(best.map_or(idx, |b| b.max(idx)));
+                    }
                 }
             }
         }
@@ -447,10 +457,7 @@ impl GitIgnoreMatcher {
             .collect()
     }
 
-    pub(crate) fn load_dir(&mut self, dir_path: &Path, dir_rel: &str) -> Option<Arc<CompiledIgnoreLayer>> {
-        if let Some(cached) = self.layers_by_dir.get(dir_rel) {
-            return cached.clone();
-        }
+    pub(crate) fn read_dir_layer(&self, dir_path: &Path, dir_rel: &str) -> Option<Arc<CompiledIgnoreLayer>> {
         let mut raw_lines = Vec::new();
         if dir_rel.is_empty() {
             if let Some(exclude_path) = git_info_exclude_path(dir_path) {
@@ -461,7 +468,14 @@ impl GitIgnoreMatcher {
         if self.allows_source(&ignore_path) {
             raw_lines.extend(Self::read_ignore_lines(&ignore_path));
         }
-        let layer = CompiledIgnoreLayer::from_lines(raw_lines, dir_rel).map(Arc::new);
+        CompiledIgnoreLayer::from_lines(raw_lines, dir_rel).map(Arc::new)
+    }
+
+    pub(crate) fn load_dir(&mut self, dir_path: &Path, dir_rel: &str) -> Option<Arc<CompiledIgnoreLayer>> {
+        if let Some(cached) = self.layers_by_dir.get(dir_rel) {
+            return cached.clone();
+        }
+        let layer = self.read_dir_layer(dir_path, dir_rel);
         self.layers_by_dir.insert(dir_rel.to_string(), layer.clone());
         if let Some(ref l) = layer {
             self.layers.push(Arc::clone(l));
@@ -662,42 +676,66 @@ pub(crate) fn canonical_within_root(path: &Path, root: &Path) -> Option<PathBuf>
     path.canonicalize().ok().filter(|path| path.starts_with(root))
 }
 
+fn needs_file_size(fname: &str, max_bytes: u64) -> bool {
+    max_bytes > 0
+        || has_ext(fname, JS_EXTS)
+        || fname.ends_with(".html")
+        || fname.ends_with(".htm")
+        || fname.ends_with(".css")
+        || fname.ends_with(".json")
+}
+
+struct DirScan {
+    files: Vec<(String, String, bool)>,
+    skipped_oversized: Vec<String>,
+    children: Vec<DirScan>,
+}
+
 pub(crate) fn discover_files_with_source_root(root: &Path, config: &ProjectConfig, source_root: Option<&Path>) -> DiscoveredFiles {
-    let mut matcher = GitIgnoreMatcher::with_source_root(root, &config.exclude, source_root);
+    let matcher = GitIgnoreMatcher::with_source_root(root, &config.exclude, source_root);
     let mut out = DiscoveredFiles::default();
     let max_bytes = config.max_file_bytes;
-    let root_layers: Vec<Arc<CompiledIgnoreLayer>> = matcher.load_dir(root, "").into_iter().collect();
-    walk(root, "", &root_layers, &mut matcher, &mut out, max_bytes);
+    let root_layers: Vec<Arc<CompiledIgnoreLayer>> = matcher.layers.clone();
+    let scan = walk_dir(root, "", &root_layers, &matcher, max_bytes);
+    flatten_dir_scan(scan, &mut out);
     out
 }
 
-fn walk(
+fn walk_dir(
     dir_path: &Path,
     cur_rel: &str,
     active_layers: &[Arc<CompiledIgnoreLayer>],
-    matcher: &mut GitIgnoreMatcher,
-    out: &mut DiscoveredFiles,
+    matcher: &GitIgnoreMatcher,
     max_bytes: u64,
-) {
+) -> DirScan {
     let Ok(entries) = fs::read_dir(dir_path) else {
-        return;
+        return DirScan {
+            files: Vec::new(),
+            skipped_oversized: Vec::new(),
+            children: Vec::new(),
+        };
     };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    let has_gitignore = !cur_rel.is_empty() && entries.iter().any(|e| e.file_name() == ".gitignore");
+    let mut entries: Vec<(std::ffi::OsString, fs::DirEntry)> = entries
+        .flatten()
+        .map(|e| (e.file_name(), e))
+        .collect();
+    let has_gitignore = !cur_rel.is_empty() && entries.iter().any(|(n, _)| n == ".gitignore");
     let mut owned_layers: Option<Vec<Arc<CompiledIgnoreLayer>>> = None;
     if has_gitignore {
-        if let Some(local) = matcher.load_dir(dir_path, cur_rel) {
+        if let Some(local) = matcher.read_dir_layer(dir_path, cur_rel) {
             let mut combined = active_layers.to_vec();
             combined.push(local);
             owned_layers = Some(combined);
         }
     }
     let layers: &[Arc<CompiledIgnoreLayer>] = owned_layers.as_deref().unwrap_or(active_layers);
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let mut files = Vec::new();
+    let mut skipped_oversized = Vec::new();
     let mut sub_dirs = Vec::new();
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().to_string();
+    for (file_name, entry) in entries {
+        let name = file_name.to_string_lossy().to_string();
         let path = entry.path();
         let ft = entry.file_type().ok();
         let is_symlink = ft.as_ref().is_some_and(|t| t.is_symlink());
@@ -732,31 +770,57 @@ fn walk(
             continue;
         }
         if matcher.is_ignored(&rel, false, Some(layers), true) {
-            if !spring_cfg_re().is_match(&name) || matcher.is_excluded(&rel, false) {
+            if !is_spring_config(&name) || matcher.is_excluded(&rel, false) {
                 continue;
             }
         }
         if IGNORED_TEMP_SUFFIXES.iter().any(|s| name.ends_with(s)) || name.ends_with('~') {
             continue;
         }
-        let fsize = if is_symlink {
-            fs::metadata(&path).ok().map(|m| m.len())
-        } else {
-            entry.metadata().ok().map(|m| m.len())
-        };
         let abs_fp = path.to_string_lossy().to_string();
-        if is_large_or_minified_bundle(&abs_fp, &name, max_bytes, fsize) {
-            if max_bytes > 0 && fsize.is_some_and(|s| s > max_bytes) {
-                out.skipped_oversized.push(rel);
+        if needs_file_size(&name, max_bytes) {
+            let fsize = if is_symlink {
+                fs::metadata(&path).ok().map(|m| m.len())
+            } else {
+                entry.metadata().ok().map(|m| m.len())
+            };
+            if is_large_or_minified_bundle(&abs_fp, &name, max_bytes, fsize) {
+                if max_bytes > 0 && fsize.is_some_and(|s| s > max_bytes) {
+                    skipped_oversized.push(rel);
+                }
+                continue;
             }
-            continue;
         }
         let robot_report = (has_ext(&name, HTML_EXTS) || name.ends_with(".vue")) && is_robot_report(&abs_fp, &name);
-        classify_file(out, &abs_fp, &rel, robot_report);
+        files.push((abs_fp, rel, robot_report));
     }
 
-    for (sub_path, sub_rel) in sub_dirs {
-        walk(&sub_path, &sub_rel, layers, matcher, out, max_bytes);
+    let children = if sub_dirs.len() >= 2 {
+        sub_dirs
+            .into_par_iter()
+            .map(|(sub_path, sub_rel)| walk_dir(&sub_path, &sub_rel, layers, matcher, max_bytes))
+            .collect()
+    } else {
+        sub_dirs
+            .into_iter()
+            .map(|(sub_path, sub_rel)| walk_dir(&sub_path, &sub_rel, layers, matcher, max_bytes))
+            .collect()
+    };
+
+    DirScan {
+        files,
+        skipped_oversized,
+        children,
+    }
+}
+
+fn flatten_dir_scan(scan: DirScan, out: &mut DiscoveredFiles) {
+    for (abs_fp, rel, robot_report) in scan.files {
+        classify_file(out, &abs_fp, &rel, robot_report);
+    }
+    out.skipped_oversized.extend(scan.skipped_oversized);
+    for child in scan.children {
+        flatten_dir_scan(child, out);
     }
 }
 
@@ -823,7 +887,7 @@ pub(crate) fn classify_file(out: &mut DiscoveredFiles, abs_fp: &str, rel: &str, 
         } else {
             out.java_files.push(abs_fp.to_owned());
         }
-    } else if spring_cfg_re().is_match(name) {
+    } else if is_spring_config(name) {
         out.spring_config_files.push(abs_fp.to_owned());
     } else if name.ends_with(".css") && !name.ends_with(".min.css") {
         out.css_files.push(abs_fp.to_owned());
@@ -874,6 +938,86 @@ mod tests {
         let min_body = "x".repeat(20 * 1024);
         fs::write(&minified, &min_body).unwrap();
         assert!(is_large_or_minified_bundle(minified.to_str().unwrap(), "minified.json", 0, None));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_discovery_respects_gitignore_layers_spring_bypass_and_determinism() {
+        let dir = std::env::temp_dir().join(format!("codemap-lint-par-disc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in [
+            "a",
+            "b",
+            "c",
+            "gen",
+            ".worktrees/wt1",
+            ".claude/worktrees/wt2",
+        ] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        fs::write(
+            dir.join(".gitignore"),
+            "*.log\ngen/\napplication-local.yml\napplication-secret.yml\n",
+        )
+        .unwrap();
+        fs::write(dir.join("a/main.py"), "print('a')\n").unwrap();
+        fs::write(dir.join("a/debug.log"), "ignored log\n").unwrap();
+        fs::write(dir.join("a/application-local.yml"), "k: v\n").unwrap();
+        fs::write(dir.join("a/application-secret.yml"), "secret: 1\n").unwrap();
+        fs::write(dir.join("b/.gitignore"), "!keep.log\nignored.py\n").unwrap();
+        fs::write(dir.join("b/keep.log"), "kept\n").unwrap();
+        fs::write(dir.join("b/ignored.py"), "x = 1\n").unwrap();
+        fs::write(dir.join("b/ok.py"), "x = 2\n").unwrap();
+        fs::write(dir.join("c/big.txt"), "x".repeat(200)).unwrap();
+        fs::write(dir.join("c/small.py"), "x = 3\n").unwrap();
+        fs::write(dir.join("gen/generated.py"), "g = 1\n").unwrap();
+        fs::write(dir.join(".worktrees/wt1/wt.py"), "w = 1\n").unwrap();
+        fs::write(dir.join(".claude/worktrees/wt2/wt.py"), "w = 2\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("c/small.py"), dir.join("a/link_small.py")).unwrap();
+            std::os::unix::fs::symlink(dir.join("b"), dir.join("c/link_b")).unwrap();
+        }
+
+        let cfg = ProjectConfig {
+            exclude: vec!["a/application-secret.yml".to_string()],
+            max_file_bytes: 100,
+            ..ProjectConfig::default()
+        };
+
+        let first = discover_files(&dir, &cfg);
+        let rels = |files: &[String]| -> Vec<String> {
+            files.iter().map(|p| rel_path(p, &dir)).collect()
+        };
+        let first_all = rels(&first.all_files);
+        let first_py = rels(&first.py_files);
+        let first_spring = rels(&first.spring_config_files);
+
+        for _ in 0..4 {
+            let run = discover_files(&dir, &cfg);
+            assert_eq!(rels(&run.all_files), first_all);
+            assert_eq!(rels(&run.py_files), first_py);
+            assert_eq!(rels(&run.spring_config_files), first_spring);
+            assert_eq!(run.skipped_oversized, first.skipped_oversized);
+        }
+
+        assert!(first_all.contains(&"b/keep.log".to_string()));
+        assert!(!first_all.contains(&"a/debug.log".to_string()));
+        assert!(!first_all.contains(&"gen/generated.py".to_string()));
+        assert!(!first_all.contains(&"b/ignored.py".to_string()));
+        assert!(!first_all.contains(&".worktrees/wt1/wt.py".to_string()));
+        assert!(!first_all.contains(&".claude/worktrees/wt2/wt.py".to_string()));
+        assert!(first_spring.contains(&"a/application-local.yml".to_string()));
+        assert!(!first_spring.contains(&"a/application-secret.yml".to_string()));
+        assert_eq!(first.skipped_oversized, vec!["c/big.txt".to_string()]);
+
+        #[cfg(unix)]
+        {
+            assert!(first_py.contains(&"a/link_small.py".to_string()));
+            assert!(!first_all.iter().any(|r| r.starts_with("c/link_b/")));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
