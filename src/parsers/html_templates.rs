@@ -13,7 +13,7 @@ use crate::models::{ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig};
 use crate::parsers::go_lang::{is_go_identifier, GoSource};
 use crate::parsers::javascript::{
     dom_def_pats, dom_ref_pats, extract_api_calls_pure, extract_api_calls_with_patterns, extract_js_env_reads,
-    js_block_end_ex, js_def, ApiRequestPatterns,
+    js_block_end_ex, js_def, ApiRequestPatterns, ApiScanOptions,
 };
 use crate::parsers::vue_sfc::vue_script_lines;
 
@@ -973,11 +973,7 @@ pub fn extract_html_facts(
                     fp,
                     cache,
                     &api_patterns,
-                    true,
-                    false,
-                    None,
-                    None,
-                    None,
+                    ApiScanOptions { is_js_file: true, ..Default::default() },
                 );
                 let mut seen_calls: HashSet<(String, usize, String, Option<String>)> = line_facts
                     .api_calls

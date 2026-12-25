@@ -13,7 +13,7 @@ use crate::frameworks::common::normalize_api_path;
 use crate::frameworks::fastapi::fastapi_route_label_from_decorators;
 use crate::frameworks::flask::flask_route_label_from_decorators;
 use crate::models::{ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig, RouteDef};
-use crate::parsers::common::{cap_outline_text, cap_results, collapse_ws, enclosing_fn, exact_text_pattern, sub_limit};
+use crate::parsers::common::{cap_outline_text, cap_results, collapse_ws, enclosing_fn, exact_text_pattern, sub_limit, SymbolQuery};
 use crate::parsers::py_ast::{call_name, const_str, ident, is_const_name, visit_nested_func_defs, walk_calls, walk_calls_in_scope, PyModule};
 
 fn env_read() -> &'static Regex {
@@ -383,20 +383,6 @@ pub(crate) fn outline_python_items(
 
 type RouteLabelFn<'a> = dyn Fn(&[String], usize) -> String + 'a;
 type StrCandidate = ((usize, usize), usize, String, Vec<String>);
-type DictKeyFn<'a> = dyn FnMut(
-    &str,
-    (usize, usize),
-    usize,
-    &str,
-    &str,
-    &str,
-    bool,
-    bool,
-    &HashSet<String>,
-    &mut HashSet<(String, usize, String)>,
-    &mut Vec<Value>,
-    &mut HashSet<(usize, usize)>,
-) + 'a;
 
 pub fn outline_python(abs_path: &str, cache: &mut FileCache, _route_label_fn: Option<&RouteLabelFn<'_>>) -> Vec<OutlineItem> {
     outline_python_with_detail(abs_path, cache, "structure")
@@ -475,16 +461,14 @@ fn joined_sql(expr: &ast::ExprJoinedStr) -> bool {
 }
 
 pub fn find_python_symbols(
-    query: &str,
+    search: SymbolQuery<'_>,
     files: &[String],
     root: &Path,
     cache: &mut FileCache,
-    limit: usize,
     exclude_dict_keys: &HashSet<String>,
-    exact: bool,
-    case_sensitive: bool,
     covered_locs: &mut HashSet<(String, usize)>,
 ) -> Value {
+    let SymbolQuery { query, limit, exact, case_sensitive } = search;
     let q = query.to_lowercase();
     let text_pat = if exact { Some(exact_text_pattern(query, case_sensitive)) } else { None };
     static IS_WORD_RE: OnceLock<Regex> = OnceLock::new();
@@ -521,7 +505,6 @@ pub fn find_python_symbols(
     for fp in files {
         let Some(module) = cache.parse_ast(fp) else { continue };
         let rel = rel_path(fp, root);
-        let src_lines = cache.shared_lines(fp);
         let mut const_def_lines = HashSet::new();
         for top in &module.suite {
             let mut targets = Vec::new();
@@ -555,27 +538,36 @@ pub fn find_python_symbols(
         let mut consumed: HashSet<(usize, usize)> = HashSet::new();
         let mut str_candidates: Vec<StrCandidate> = Vec::new();
 
-        fn dkey(
-            kv: &str,
-            rkey: (usize, usize),
-            lineno: usize,
-            rel: &str,
-            query: &str,
-            query_lower: &str,
-            exact: bool,
-            case_sensitive: bool,
-            excl: &HashSet<String>,
-            seen: &mut HashSet<(String, usize, String)>,
-            dict_keys: &mut Vec<Value>,
-            consumed: &mut HashSet<(usize, usize)>,
-        ) {
-            consumed.insert(rkey);
-            if match_name(kv, query, query_lower, exact, case_sensitive) && !excl.contains(kv) && seen.insert((rel.to_string(), lineno, kv.to_string())) {
-                dict_keys.push(json!({"name": kv, "file": rel, "line": lineno}));
-            }
+        {
+            let mut ctx = PyFindCtx {
+                query,
+                query_lower: &q,
+                exact,
+                case_sensitive,
+                rel: &rel,
+                word_pat: word_pat.as_ref(),
+                excl: exclude_dict_keys,
+                const_def_lines: &const_def_lines,
+                defs: &mut defs,
+                calls: &mut calls,
+                args: &mut args,
+                const_refs: &mut const_refs,
+                raw_attrs: &mut raw_attrs,
+                call_attr_locs: &mut call_attr_locs,
+                dict_keys: &mut dict_keys,
+                seen_defs: &mut seen_defs,
+                seen_calls: &mut seen_calls,
+                seen_consts: &mut seen_consts,
+                seen_dkeys: &mut seen_dkeys,
+                imports: &mut imports,
+                seen_imports: &mut seen_imports,
+                sql_refs: &mut sql_refs,
+                seen_sql: &mut seen_sql,
+                consumed: &mut consumed,
+                str_candidates: &mut str_candidates,
+            };
+            ctx.walk_stmts(&module, &module.suite, "");
         }
-
-        walk_find(&module, &module.suite, "", query, &q, exact, case_sensitive, &rel, &src_lines, word_pat.as_ref(), exclude_dict_keys, &const_def_lines, &mut defs, &mut calls, &mut args, &mut const_refs, &mut raw_attrs, &mut call_attr_locs, &mut dict_keys, &mut seen_defs, &mut seen_calls, &mut seen_consts, &mut seen_dkeys, &mut imports, &mut seen_imports, &mut sql_refs, &mut seen_sql, &mut consumed, &mut str_candidates, &mut dkey);
 
         for (rkey, lineno, display, parts) in str_candidates {
             if consumed.contains(&rkey) {
@@ -628,200 +620,313 @@ fn range_key(range: ast::text_size::TextRange) -> (usize, usize) {
     (usize::from(range.start()), usize::from(range.end()))
 }
 
-fn scan_sql_range(
-    module: &PyModule,
-    range: ast::text_size::TextRange,
-    rel: &str,
-    query: &str,
-    query_lower: &str,
+struct PyFindCtx<'a> {
+    query: &'a str,
+    query_lower: &'a str,
     exact: bool,
     case_sensitive: bool,
-    seen_sql: &mut HashSet<(String, usize, String)>,
-    sql_refs: &mut Vec<Value>,
-) {
-    let start = usize::from(range.start());
-    let end = usize::from(range.end());
-    let Some(slice) = module.source.get(start..end) else { return };
-    let start_line = module.line_of(range);
-    static WORD_RE: OnceLock<Regex> = OnceLock::new();
-    let word_re = WORD_RE.get_or_init(|| Regex::new(r"\w+").unwrap());
-    for (idx, line_text) in slice.split('\n').enumerate() {
-        let lineno = start_line + idx;
-        for m in word_re.find_iter(line_text) {
-            if match_name(m.as_str(), query, query_lower, exact, case_sensitive)
-                && seen_sql.insert((rel.to_string(), lineno, m.as_str().to_string()))
-            {
-                sql_refs.push(json!({"name": m.as_str(), "file": rel, "line": lineno}));
+    rel: &'a str,
+    word_pat: Option<&'a Regex>,
+    excl: &'a HashSet<String>,
+    const_def_lines: &'a HashSet<(usize, String)>,
+    defs: &'a mut Vec<Value>,
+    calls: &'a mut Vec<Value>,
+    args: &'a mut Vec<Value>,
+    const_refs: &'a mut Vec<Value>,
+    raw_attrs: &'a mut Vec<(String, usize)>,
+    call_attr_locs: &'a mut HashSet<(String, usize, String)>,
+    dict_keys: &'a mut Vec<Value>,
+    seen_defs: &'a mut HashSet<(String, usize, String)>,
+    seen_calls: &'a mut HashSet<(String, usize, String)>,
+    seen_consts: &'a mut HashSet<(String, usize, String)>,
+    seen_dkeys: &'a mut HashSet<(String, usize, String)>,
+    imports: &'a mut Vec<Value>,
+    seen_imports: &'a mut HashSet<(String, usize, String)>,
+    sql_refs: &'a mut Vec<Value>,
+    seen_sql: &'a mut HashSet<(String, usize, String)>,
+    consumed: &'a mut HashSet<(usize, usize)>,
+    str_candidates: &'a mut Vec<StrCandidate>,
+}
+
+impl PyFindCtx<'_> {
+    fn match_name(&self, name: &str) -> bool {
+        match_name(name, self.query, self.query_lower, self.exact, self.case_sensitive)
+    }
+
+    fn record_dkey(&mut self, kv: &str, rkey: (usize, usize), lineno: usize) {
+        self.consumed.insert(rkey);
+        if self.match_name(kv) && !self.excl.contains(kv) && self.seen_dkeys.insert((self.rel.to_string(), lineno, kv.to_string())) {
+            self.dict_keys.push(json!({"name": kv, "file": self.rel, "line": lineno}));
+        }
+    }
+
+    fn scan_sql_range(&mut self, module: &PyModule, range: ast::text_size::TextRange) {
+        let start = usize::from(range.start());
+        let end = usize::from(range.end());
+        let Some(slice) = module.source.get(start..end) else { return };
+        let start_line = module.line_of(range);
+        static WORD_RE: OnceLock<Regex> = OnceLock::new();
+        let word_re = WORD_RE.get_or_init(|| Regex::new(r"\w+").unwrap());
+        for (idx, line_text) in slice.split('\n').enumerate() {
+            let lineno = start_line + idx;
+            for m in word_re.find_iter(line_text) {
+                if self.match_name(m.as_str())
+                    && self.seen_sql.insert((self.rel.to_string(), lineno, m.as_str().to_string()))
+                {
+                    self.sql_refs.push(json!({"name": m.as_str(), "file": self.rel, "line": lineno}));
+                }
             }
         }
     }
-}
 
-fn walk_find(
-    module: &PyModule,
-    stmts: &[Stmt],
-    cls_ctx: &str,
-    query: &str,
-    query_lower: &str,
-    exact: bool,
-    case_sensitive: bool,
-    rel: &str,
-    src_lines: &[String],
-    word_pat: Option<&Regex>,
-    excl: &HashSet<String>,
-    const_def_lines: &HashSet<(usize, String)>,
-    defs: &mut Vec<Value>,
-    calls: &mut Vec<Value>,
-    args: &mut Vec<Value>,
-    const_refs: &mut Vec<Value>,
-    raw_attrs: &mut Vec<(String, usize)>,
-    call_attr_locs: &mut HashSet<(String, usize, String)>,
-    dict_keys: &mut Vec<Value>,
-    seen_defs: &mut HashSet<(String, usize, String)>,
-    seen_calls: &mut HashSet<(String, usize, String)>,
-    seen_consts: &mut HashSet<(String, usize, String)>,
-    seen_dkeys: &mut HashSet<(String, usize, String)>,
-    imports: &mut Vec<Value>,
-    seen_imports: &mut HashSet<(String, usize, String)>,
-    sql_refs: &mut Vec<Value>,
-    seen_sql: &mut HashSet<(String, usize, String)>,
-    consumed: &mut HashSet<(usize, usize)>,
-    str_candidates: &mut Vec<StrCandidate>,
-    dkey: &mut DictKeyFn<'_>,
-) {
-    if let Some(first) = stmts.first()
-        && let Stmt::Expr(e) = first
-            && const_str(&e.value).is_some() {
-                consumed.insert(range_key(e.value.range()));
-            }
-    for stmt in stmts {
-        match stmt {
-            Stmt::FunctionDef(f) => {
-                let raw = ident(&f.name);
-                let full = if cls_ctx.is_empty() { raw.to_string() } else { format!("{cls_ctx}.{raw}") };
-                if match_name(raw, query, query_lower, exact, case_sensitive) || match_name(&full, query, query_lower, exact, case_sensitive) {
-                    let line = module.line_of(f.range);
-                    if seen_defs.insert((rel.to_string(), line, full.clone())) {
-                        defs.push(json!({"name": full, "kind": "FunctionDef", "file": rel, "line": line}));
+    fn walk_stmts(&mut self, module: &PyModule, stmts: &[Stmt], cls_ctx: &str) {
+        if let Some(first) = stmts.first()
+            && let Stmt::Expr(e) = first
+                && const_str(&e.value).is_some() {
+                    self.consumed.insert(range_key(e.value.range()));
+                }
+        for stmt in stmts {
+            match stmt {
+                Stmt::FunctionDef(f) => {
+                    let raw = ident(&f.name);
+                    let full = if cls_ctx.is_empty() { raw.to_string() } else { format!("{cls_ctx}.{raw}") };
+                    if self.match_name(raw) || self.match_name(&full) {
+                        let line = module.line_of(f.range);
+                        if self.seen_defs.insert((self.rel.to_string(), line, full.clone())) {
+                            self.defs.push(json!({"name": full, "kind": "FunctionDef", "file": self.rel, "line": line}));
+                        }
+                    }
+                    for d in &f.decorator_list {
+                        self.walk_expr(module, d);
+                    }
+                    for a in f.args.posonlyargs.iter().chain(f.args.args.iter()).chain(f.args.kwonlyargs.iter()) {
+                        if self.match_name(ident(&a.def.arg)) {
+                            self.args.push(json!({"name": ident(&a.def.arg), "file": self.rel, "line": module.line_of(a.def.range), "kind": "param"}));
+                        }
+                    }
+                    self.walk_stmts(module, &f.body, "");
+                }
+                Stmt::AsyncFunctionDef(f) => {
+                    let raw = ident(&f.name);
+                    let full = if cls_ctx.is_empty() { raw.to_string() } else { format!("{cls_ctx}.{raw}") };
+                    if self.match_name(raw) || self.match_name(&full) {
+                        let line = module.line_of(f.range);
+                        if self.seen_defs.insert((self.rel.to_string(), line, full.clone())) {
+                            self.defs.push(json!({"name": full, "kind": "AsyncFunctionDef", "file": self.rel, "line": line}));
+                        }
+                    }
+                    for d in &f.decorator_list {
+                        self.walk_expr(module, d);
+                    }
+                    for a in f.args.posonlyargs.iter().chain(f.args.args.iter()).chain(f.args.kwonlyargs.iter()) {
+                        if self.match_name(ident(&a.def.arg)) {
+                            self.args.push(json!({"name": ident(&a.def.arg), "file": self.rel, "line": module.line_of(a.def.range), "kind": "param"}));
+                        }
+                    }
+                    self.walk_stmts(module, &f.body, "");
+                }
+                Stmt::ClassDef(c) => {
+                    let full = if cls_ctx.is_empty() { ident(&c.name).to_string() } else { format!("{cls_ctx}.{}", ident(&c.name)) };
+                    if self.match_name(ident(&c.name)) || self.match_name(&full) {
+                        let line = module.line_of(c.range);
+                        if self.seen_defs.insert((self.rel.to_string(), line, full.clone())) {
+                            self.defs.push(json!({"name": full, "kind": "ClassDef", "file": self.rel, "line": line}));
+                        }
+                    }
+                    for d in &c.decorator_list {
+                        self.walk_expr(module, d);
+                    }
+                    self.walk_stmts(module, &c.body, &full);
+                }
+                Stmt::Import(node) => {
+                    for alias in &node.names {
+                        let short = ident(&alias.name).rsplit('.').next().unwrap_or("");
+                        let short_match = if self.case_sensitive {
+                            short == self.query
+                        } else if self.query.is_ascii() && short.is_ascii() {
+                            short.eq_ignore_ascii_case(self.query)
+                        } else {
+                            short.to_lowercase() == self.query_lower
+                        };
+                        let matched = self.match_name(ident(&alias.name))
+                            || (self.exact && short_match)
+                            || alias.asname.as_ref().is_some_and(|a| self.match_name(ident(a)));
+                        if matched {
+                            let line = module.line_of(node.range);
+                            if self.seen_imports.insert((self.rel.to_string(), line, ident(&alias.name).to_string())) {
+                                self.imports.push(json!({"name": ident(&alias.name), "file": self.rel, "line": line}));
+                            }
+                        }
                     }
                 }
-                for d in &f.decorator_list {
-                    walk_expr_find(module, d, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                }
-                for a in f.args.posonlyargs.iter().chain(f.args.args.iter()).chain(f.args.kwonlyargs.iter()) {
-                    if match_name(ident(&a.def.arg), query, query_lower, exact, case_sensitive) {
-                        args.push(json!({"name": ident(&a.def.arg), "file": rel, "line": module.line_of(a.def.range), "kind": "param"}));
-                    }
-                }
-                walk_find(module, &f.body, "", query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-            }
-            Stmt::AsyncFunctionDef(f) => {
-                let raw = ident(&f.name);
-                let full = if cls_ctx.is_empty() { raw.to_string() } else { format!("{cls_ctx}.{raw}") };
-                if match_name(raw, query, query_lower, exact, case_sensitive) || match_name(&full, query, query_lower, exact, case_sensitive) {
-                    let line = module.line_of(f.range);
-                    if seen_defs.insert((rel.to_string(), line, full.clone())) {
-                        defs.push(json!({"name": full, "kind": "AsyncFunctionDef", "file": rel, "line": line}));
-                    }
-                }
-                for d in &f.decorator_list {
-                    walk_expr_find(module, d, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                }
-                for a in f.args.posonlyargs.iter().chain(f.args.args.iter()).chain(f.args.kwonlyargs.iter()) {
-                    if match_name(ident(&a.def.arg), query, query_lower, exact, case_sensitive) {
-                        args.push(json!({"name": ident(&a.def.arg), "file": rel, "line": module.line_of(a.def.range), "kind": "param"}));
-                    }
-                }
-                walk_find(module, &f.body, "", query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-            }
-            Stmt::ClassDef(c) => {
-                let full = if cls_ctx.is_empty() { ident(&c.name).to_string() } else { format!("{cls_ctx}.{}", ident(&c.name)) };
-                if match_name(ident(&c.name), query, query_lower, exact, case_sensitive) || match_name(&full, query, query_lower, exact, case_sensitive) {
-                    let line = module.line_of(c.range);
-                    if seen_defs.insert((rel.to_string(), line, full.clone())) {
-                        defs.push(json!({"name": full, "kind": "ClassDef", "file": rel, "line": line}));
-                    }
-                }
-                for d in &c.decorator_list {
-                    walk_expr_find(module, d, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                }
-                walk_find(module, &c.body, &full, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-            }
-            Stmt::Import(node) => {
-                for alias in &node.names {
-                    let short = ident(&alias.name).rsplit('.').next().unwrap_or("");
-                    let short_match = if case_sensitive {
-                        short == query
-                    } else if query.is_ascii() && short.is_ascii() {
-                        short.eq_ignore_ascii_case(query)
+                Stmt::ImportFrom(node) => {
+                    let module_name = node.module.as_ref().map(ident).unwrap_or("");
+                    let matched_names: Vec<&str> = node.names.iter().filter(|a| self.match_name(ident(&a.name)) || a.asname.as_ref().is_some_and(|n| self.match_name(ident(n)))).map(|a| ident(&a.name)).collect();
+                    let short_mod = module_name.rsplit('.').next().unwrap_or("");
+                    let mod_short = if self.case_sensitive {
+                        short_mod == self.query
+                    } else if self.query.is_ascii() && short_mod.is_ascii() {
+                        short_mod.eq_ignore_ascii_case(self.query)
                     } else {
-                        short.to_lowercase() == query_lower
+                        short_mod.to_lowercase() == self.query_lower
                     };
-                    let matched = match_name(ident(&alias.name), query, query_lower, exact, case_sensitive)
-                        || (exact && short_match)
-                        || alias.asname.as_ref().is_some_and(|a| match_name(ident(a), query, query_lower, exact, case_sensitive));
-                    if matched {
+                    let mod_hit = !module_name.is_empty() && (self.match_name(module_name) || (self.exact && mod_short));
+                    if mod_hit || !matched_names.is_empty() {
+                        let label = if mod_hit { module_name.to_string() } else { format!("{module_name}.{}", matched_names.join(",")) };
                         let line = module.line_of(node.range);
-                        if seen_imports.insert((rel.to_string(), line, ident(&alias.name).to_string())) {
-                            imports.push(json!({"name": ident(&alias.name), "file": rel, "line": line}));
+                        if self.seen_imports.insert((self.rel.to_string(), line, label.clone())) {
+                            self.imports.push(json!({"name": label, "file": self.rel, "line": line}));
                         }
                     }
                 }
+                _ => {
+                    walk_stmt_exprs(stmt, &mut |expr| {
+                        self.walk_expr(module, expr);
+                    });
+                    match stmt {
+                        Stmt::For(s) => {
+                            self.walk_stmts(module, &s.body, cls_ctx);
+                            self.walk_stmts(module, &s.orelse, cls_ctx);
+                        }
+                        Stmt::AsyncFor(s) => {
+                            self.walk_stmts(module, &s.body, cls_ctx);
+                            self.walk_stmts(module, &s.orelse, cls_ctx);
+                        }
+                        Stmt::If(s) => {
+                            self.walk_stmts(module, &s.body, cls_ctx);
+                            self.walk_stmts(module, &s.orelse, cls_ctx);
+                        }
+                        Stmt::While(s) => {
+                            self.walk_stmts(module, &s.body, cls_ctx);
+                            self.walk_stmts(module, &s.orelse, cls_ctx);
+                        }
+                        Stmt::With(s) => self.walk_stmts(module, &s.body, cls_ctx),
+                        Stmt::AsyncWith(s) => self.walk_stmts(module, &s.body, cls_ctx),
+                        Stmt::Try(s) => {
+                            self.walk_stmts(module, &s.body, cls_ctx);
+                            for h in &s.handlers {
+                                let ast::ExceptHandler::ExceptHandler(h) = h;
+                                self.walk_stmts(module, &h.body, cls_ctx);
+                            }
+                            self.walk_stmts(module, &s.orelse, cls_ctx);
+                            self.walk_stmts(module, &s.finalbody, cls_ctx);
+                        }
+                        _ => {}
+                    }
+                }
             }
-            Stmt::ImportFrom(node) => {
-                let module_name = node.module.as_ref().map(ident).unwrap_or("");
-                let matched_names: Vec<&str> = node.names.iter().filter(|a| match_name(ident(&a.name), query, query_lower, exact, case_sensitive) || a.asname.as_ref().is_some_and(|n| match_name(ident(n), query, query_lower, exact, case_sensitive))).map(|a| ident(&a.name)).collect();
-                let short_mod = module_name.rsplit('.').next().unwrap_or("");
-                let mod_short = if case_sensitive {
-                    short_mod == query
-                } else if query.is_ascii() && short_mod.is_ascii() {
-                    short_mod.eq_ignore_ascii_case(query)
+        }
+    }
+
+    fn walk_expr(&mut self, module: &PyModule, expr: &Expr) {
+        match expr {
+            Expr::Call(c) => {
+                let line = module.line_of(c.range);
+                let cname = call_name(&c.func).to_string();
+                if matches!(c.func.as_ref(), Expr::Name(_)) && ["getattr", "hasattr", "setattr", "delattr"].contains(&cname.as_str())
+                    && c.args.len() >= 2
+                        && let Some(v) = const_str(&c.args[1])
+                            && self.match_name(v) {
+                                self.consumed.insert(range_key(c.args[1].range()));
+                                self.raw_attrs.push((v.to_string(), line));
+                            }
+                if let Expr::Attribute(a) = c.func.as_ref() {
+                    self.call_attr_locs.insert((self.rel.to_string(), line, ident(&a.attr).to_string()));
+                    if ["get", "pop", "setdefault"].contains(&ident(&a.attr))
+                        && let Some(arg0) = c.args.first()
+                            && let Some(v) = const_str(arg0) {
+                                self.record_dkey(v, range_key(arg0.range()), line);
+                            }
+                }
+                if !cname.is_empty() && self.match_name(&cname) && self.seen_calls.insert((self.rel.to_string(), line, cname.clone())) {
+                    self.calls.push(json!({"name": cname, "file": self.rel, "line": line}));
+                }
+                for kw in &c.keywords {
+                    if let Some(arg) = &kw.arg
+                        && self.match_name(ident(arg)) {
+                            self.args.push(json!({"name": ident(arg), "file": self.rel, "line": module.line_of(kw.range), "kind": "kw"}));
+                        }
+                }
+                self.walk_expr(module, &c.func);
+                for a in &c.args { self.walk_expr(module, a); }
+                for kw in &c.keywords { self.walk_expr(module, &kw.value); }
+            }
+            Expr::Name(n) => {
+                if ident(&n.id).len() >= 3 && is_const_name(ident(&n.id)) && self.match_name(ident(&n.id)) {
+                    let line = module.line_of(n.range);
+                    if !self.const_def_lines.contains(&(line, ident(&n.id).to_string())) && self.seen_consts.insert((self.rel.to_string(), line, ident(&n.id).to_string())) {
+                        self.const_refs.push(json!({"name": ident(&n.id), "file": self.rel, "line": line}));
+                    }
+                }
+            }
+            Expr::Attribute(a) => {
+                let attr_name = ident(&a.attr);
+                if self.match_name(attr_name) {
+                    let line = module.line_of(a.range);
+                    if attr_name.len() >= 3 && is_const_name(attr_name) && a.ctx == ast::ExprContext::Load {
+                        if self.seen_consts.insert((self.rel.to_string(), line, attr_name.to_string())) {
+                            self.const_refs.push(json!({"name": attr_name, "file": self.rel, "line": line}));
+                        }
+                    } else {
+                        self.raw_attrs.push((attr_name.to_string(), line));
+                    }
+                }
+                self.walk_expr(module, &a.value);
+            }
+            Expr::Dict(d) => {
+                for k in d.keys.iter().flatten() {
+                    if let Some(v) = const_str(k) {
+                        self.record_dkey(v, range_key(k.range()), module.line_of(k.range()));
+                    }
+                }
+                for v in &d.values { self.walk_expr(module, v); }
+            }
+            Expr::Subscript(s) => {
+                if let Some(v) = const_str(&s.slice) {
+                    self.record_dkey(v, range_key(s.slice.range()), module.line_of(s.range));
+                }
+                self.walk_expr(module, &s.value);
+                self.walk_expr(module, &s.slice);
+            }
+            Expr::Constant(c) => {
+                if let Constant::Str(val) = &c.value {
+                    let line = module.line_of(c.range);
+                    let rkey = range_key(c.range);
+                    if self.word_pat.is_some() && is_sql_text_const(val) {
+                        self.consumed.insert(rkey);
+                        self.scan_sql_range(module, c.range);
+                    } else {
+                        self.str_candidates.push((rkey, line, val.clone(), vec![val.clone()]));
+                    }
+                }
+            }
+            Expr::JoinedStr(j) => {
+                let line = module.line_of(j.range);
+                let rkey = range_key(j.range);
+                if self.word_pat.is_some() && joined_sql(j) {
+                    self.consumed.insert(rkey);
+                    self.scan_sql_range(module, j.range);
                 } else {
-                    short_mod.to_lowercase() == query_lower
-                };
-                let mod_hit = !module_name.is_empty() && (match_name(module_name, query, query_lower, exact, case_sensitive) || (exact && mod_short));
-                if mod_hit || !matched_names.is_empty() {
-                    let label = if mod_hit { module_name.to_string() } else { format!("{module_name}.{}", matched_names.join(",")) };
-                    let line = module.line_of(node.range);
-                    if seen_imports.insert((rel.to_string(), line, label.clone())) {
-                        imports.push(json!({"name": label, "file": rel, "line": line}));
+                    let text = j.values.iter().map(|v| const_str(v).unwrap_or("{}")).collect::<String>();
+                    let parts: Vec<String> = j.values.iter().filter_map(const_str).map(|s| s.to_string()).collect();
+                    self.str_candidates.push((rkey, line, text, parts));
+                }
+                for v in &j.values {
+                    if const_str(v).is_none() {
+                        self.walk_expr(module, v);
                     }
                 }
             }
-            _ => {
-                walk_stmt_exprs(stmt, &mut |expr| {
-                    walk_expr_find(module, expr, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                });
-                match stmt {
-                    Stmt::For(s) => {
-                        walk_find(module, &s.body, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                        walk_find(module, &s.orelse, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
+            Expr::Compare(c) => {
+                if let Some(v) = const_str(&c.left)
+                    && c.ops.iter().any(|o| matches!(o, ast::CmpOp::In | ast::CmpOp::NotIn)) {
+                        self.record_dkey(v, range_key(c.left.range()), module.line_of(c.range));
                     }
-                    Stmt::AsyncFor(s) => {
-                        walk_find(module, &s.body, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                        walk_find(module, &s.orelse, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                    }
-                    Stmt::If(s) => {
-                        walk_find(module, &s.body, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                        walk_find(module, &s.orelse, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                    }
-                    Stmt::While(s) => {
-                        walk_find(module, &s.body, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                        walk_find(module, &s.orelse, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                    }
-                    Stmt::With(s) => walk_find(module, &s.body, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey),
-                    Stmt::AsyncWith(s) => walk_find(module, &s.body, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey),
-                    Stmt::Try(s) => {
-                        walk_find(module, &s.body, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                        for h in &s.handlers {
-                            let ast::ExceptHandler::ExceptHandler(h) = h;
-                            walk_find(module, &h.body, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                        }
-                        walk_find(module, &s.orelse, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                        walk_find(module, &s.finalbody, cls_ctx, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, defs, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_defs, seen_calls, seen_consts, seen_dkeys, imports, seen_imports, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                    }
-                    _ => {}
-                }
+                self.walk_expr(module, &c.left);
+                for x in &c.comparators { self.walk_expr(module, x); }
+            }
+            other => {
+                visit_children(other, &mut |child| self.walk_expr(module, child));
             }
         }
     }
@@ -852,146 +957,6 @@ fn walk_stmt_exprs(stmt: &Stmt, f: &mut dyn FnMut(&Expr)) {
         Stmt::AsyncWith(s) => { for i in &s.items { f(&i.context_expr); } }
         _ => {}
     }
-}
-
-fn walk_expr_find(
-    module: &PyModule,
-    expr: &Expr,
-    query: &str,
-    query_lower: &str,
-    exact: bool,
-    case_sensitive: bool,
-    rel: &str,
-    src_lines: &[String],
-    word_pat: Option<&Regex>,
-    excl: &HashSet<String>,
-    const_def_lines: &HashSet<(usize, String)>,
-    calls: &mut Vec<Value>,
-    args: &mut Vec<Value>,
-    const_refs: &mut Vec<Value>,
-    raw_attrs: &mut Vec<(String, usize)>,
-    call_attr_locs: &mut HashSet<(String, usize, String)>,
-    dict_keys: &mut Vec<Value>,
-    seen_calls: &mut HashSet<(String, usize, String)>,
-    seen_consts: &mut HashSet<(String, usize, String)>,
-    seen_dkeys: &mut HashSet<(String, usize, String)>,
-    sql_refs: &mut Vec<Value>,
-    seen_sql: &mut HashSet<(String, usize, String)>,
-    consumed: &mut HashSet<(usize, usize)>,
-    str_candidates: &mut Vec<StrCandidate>,
-    dkey: &mut DictKeyFn<'_>,
-) {
-    match expr {
-        Expr::Call(c) => {
-            let line = module.line_of(c.range);
-            let cname = call_name(&c.func).to_string();
-            if matches!(c.func.as_ref(), Expr::Name(_)) && ["getattr", "hasattr", "setattr", "delattr"].contains(&cname.as_str())
-                && c.args.len() >= 2
-                    && let Some(v) = const_str(&c.args[1])
-                        && match_name(v, query, query_lower, exact, case_sensitive) {
-                            consumed.insert(range_key(c.args[1].range()));
-                            raw_attrs.push((v.to_string(), line));
-                        }
-            if let Expr::Attribute(a) = c.func.as_ref() {
-                call_attr_locs.insert((rel.to_string(), line, ident(&a.attr).to_string()));
-                if ["get", "pop", "setdefault"].contains(&ident(&a.attr))
-                    && let Some(arg0) = c.args.first()
-                        && let Some(v) = const_str(arg0) {
-                            dkey(v, range_key(arg0.range()), line, rel, query, query_lower, exact, case_sensitive, excl, seen_dkeys, dict_keys, consumed);
-                        }
-            }
-            if !cname.is_empty() && match_name(&cname, query, query_lower, exact, case_sensitive) && seen_calls.insert((rel.to_string(), line, cname.clone())) {
-                calls.push(json!({"name": cname, "file": rel, "line": line}));
-            }
-            for kw in &c.keywords {
-                if let Some(arg) = &kw.arg
-                    && match_name(ident(arg), query, query_lower, exact, case_sensitive) {
-                        args.push(json!({"name": ident(arg), "file": rel, "line": module.line_of(kw.range), "kind": "kw"}));
-                    }
-            }
-            walk_expr_find(module, &c.func, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey);
-            for a in &c.args { walk_expr_find(module, a, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey); }
-            for kw in &c.keywords { walk_expr_find(module, &kw.value, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey); }
-        }
-        Expr::Name(n) => {
-            if ident(&n.id).len() >= 3 && is_const_name(ident(&n.id)) && match_name(ident(&n.id), query, query_lower, exact, case_sensitive) {
-                let line = module.line_of(n.range);
-                if !const_def_lines.contains(&(line, ident(&n.id).to_string())) && seen_consts.insert((rel.to_string(), line, ident(&n.id).to_string())) {
-                    const_refs.push(json!({"name": ident(&n.id), "file": rel, "line": line}));
-                }
-            }
-        }
-        Expr::Attribute(a) => {
-            let attr_name = ident(&a.attr);
-            if match_name(attr_name, query, query_lower, exact, case_sensitive) {
-                let line = module.line_of(a.range);
-                if attr_name.len() >= 3 && is_const_name(attr_name) && a.ctx == ast::ExprContext::Load {
-                    if seen_consts.insert((rel.to_string(), line, attr_name.to_string())) {
-                        const_refs.push(json!({"name": attr_name, "file": rel, "line": line}));
-                    }
-                } else {
-                    raw_attrs.push((attr_name.to_string(), line));
-                }
-            }
-            walk_expr_find(module, &a.value, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey);
-        }
-        Expr::Dict(d) => {
-            for k in d.keys.iter().flatten() {
-                if let Some(v) = const_str(k) {
-                    dkey(v, range_key(k.range()), module.line_of(k.range()), rel, query, query_lower, exact, case_sensitive, excl, seen_dkeys, dict_keys, consumed);
-                }
-            }
-            for v in &d.values { walk_expr_find(module, v, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey); }
-        }
-        Expr::Subscript(s) => {
-            if let Some(v) = const_str(&s.slice) {
-                dkey(v, range_key(s.slice.range()), module.line_of(s.range), rel, query, query_lower, exact, case_sensitive, excl, seen_dkeys, dict_keys, consumed);
-            }
-            walk_expr_find(module, &s.value, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey);
-            walk_expr_find(module, &s.slice, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey);
-        }
-        Expr::Constant(c) => {
-            if let Constant::Str(val) = &c.value {
-                let line = module.line_of(c.range);
-                let rkey = range_key(c.range);
-                if word_pat.is_some() && is_sql_text_const(val) {
-                    consumed.insert(rkey);
-                    scan_sql_range(module, c.range, rel, query, query_lower, exact, case_sensitive, seen_sql, sql_refs);
-                } else {
-                    str_candidates.push((rkey, line, val.clone(), vec![val.clone()]));
-                }
-            }
-        }
-        Expr::JoinedStr(j) => {
-            let line = module.line_of(j.range);
-            let rkey = range_key(j.range);
-            if word_pat.is_some() && joined_sql(j) {
-                consumed.insert(rkey);
-                scan_sql_range(module, j.range, rel, query, query_lower, exact, case_sensitive, seen_sql, sql_refs);
-            } else {
-                let text = j.values.iter().map(|v| const_str(v).unwrap_or("{}")).collect::<String>();
-                let parts: Vec<String> = j.values.iter().filter_map(const_str).map(|s| s.to_string()).collect();
-                str_candidates.push((rkey, line, text, parts));
-            }
-            for v in &j.values {
-                if const_str(v).is_none() {
-                    walk_expr_find(module, v, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey);
-                }
-            }
-        }
-        Expr::Compare(c) => {
-            if let Some(v) = const_str(&c.left)
-                && c.ops.iter().any(|o| matches!(o, ast::CmpOp::In | ast::CmpOp::NotIn)) {
-                    dkey(v, range_key(c.left.range()), module.line_of(c.range), rel, query, query_lower, exact, case_sensitive, excl, seen_dkeys, dict_keys, consumed);
-                }
-            walk_expr_find(module, &c.left, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey);
-            for x in &c.comparators { walk_expr_find(module, x, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey); }
-        }
-        other => {
-            visit_children(other, &mut |child| walk_expr_find(module, child, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey));
-        }
-    }
-    let _ = src_lines;
 }
 
 fn visit_children(expr: &Expr, f: &mut dyn FnMut(&Expr)) {

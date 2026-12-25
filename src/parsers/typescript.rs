@@ -1,5 +1,4 @@
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -9,10 +8,10 @@ use crate::discovery::rel_path;
 use crate::models::{LayerFacts, Location, OutlineItem, ProjectConfig};
 use crate::parsers::javascript::{
     dom_def_pats, dom_ref_pats, extract_js_env_reads, has_js_api_signal,
-    is_class_or_obj_header, js_block_end, js_def, js_line_str_clean, strip_js_comments, AxiosClients,
-    ImportedHttpWrappers,
+    is_class_or_obj_header, js_block_end, js_def, js_line_str_clean, strip_js_comments,
+    ApiScanOptions, JsExtractContext,
 };
-use crate::parsers::js_source::{LiteralPositions, JS_CONTROL, JS_SKIP_PREFIXES};
+use crate::parsers::js_source::{JS_CONTROL, JS_SKIP_PREFIXES};
 
 fn ts_fn() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -304,17 +303,19 @@ pub fn extract_ts_facts(
     root: &Path,
     cache: &mut FileCache,
     config: &ProjectConfig,
-    mode: &str,
-    include_enclosing_fn: bool,
-    route_literals: Option<&HashMap<String, LiteralPositions>>,
-    hono_files: Option<&HashSet<String>>,
-    axios_imports: Option<&HashMap<String, AxiosClients>>,
-    http_imports: Option<&ImportedHttpWrappers>,
+    ctx: JsExtractContext<'_>,
 ) -> LayerFacts {
+    let JsExtractContext {
+        mode: _,
+        include_enclosing_fn,
+        route_literals,
+        hono_files,
+        axios_imports,
+        http_imports,
+    } = ctx;
     let mut facts = LayerFacts::default();
     let collect_defs = !config.duplicate_helpers.js.is_empty();
     let api_patterns = crate::parsers::javascript::ApiRequestPatterns::new(&config.api_prefixes);
-    let _ = mode;
     for fp in ts_files {
         let rel = rel_path(fp, root);
         let imported = axios_imports.and_then(|m| m.get(&rel));
@@ -342,11 +343,13 @@ pub fn extract_ts_facts(
                 fp,
                 cache,
                 &api_patterns,
-                true,
-                include_enclosing_fn,
-                route_literals.and_then(|m| m.get(&rel)),
-                imported,
-                wrappers,
+                ApiScanOptions {
+                    is_js_file: true,
+                    include_enclosing_fn,
+                    route_literals: route_literals.and_then(|m| m.get(&rel)),
+                    imported,
+                    http_wrappers: wrappers,
+                },
             ));
         }
         if has_dom_def || has_dom_ref {

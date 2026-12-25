@@ -9,7 +9,7 @@ use crate::constants::{has_ext, DEFAULT_API_PREFIXES, JS_EXTS, JS_TS_EXTS, TS_EX
 use crate::discovery::rel_path;
 use crate::frameworks::common::{join_url_prefix, normalize_api_path};
 use crate::models::{ApiCall, HttpWrapper, LayerFacts, Location, OutlineItem, ProjectConfig};
-use crate::parsers::common::{cap_results, enclosing_fn, sub_limit};
+use crate::parsers::common::{cap_results, enclosing_fn, sub_limit, SymbolQuery};
 use crate::parsers::js_source::{is_identifier, regex_literal_end, resolve_module, JsSource, LiteralPositions, Token, JS_CONTROL, JS_SKIP_PREFIXES};
 use crate::parsers::typescript::{match_multiline_ts_arrow, ts_def};
 use crate::parsers::vue_sfc::vue_script_lines;
@@ -1373,16 +1373,9 @@ pub(crate) fn extract_api_calls_with_patterns(
     fp: &str,
     cache: &mut FileCache,
     patterns: &ApiRequestPatterns,
-    is_js_file: bool,
-    include_enclosing_fn: bool,
-    route_literals: Option<&LiteralPositions>,
-    imported: Option<&AxiosClients>,
-    http_wrappers: Option<&HashMap<String, HttpWrapper>>,
+    options: ApiScanOptions<'_>,
 ) -> Vec<ApiCall> {
-    extract_api_calls(
-        lines, rel, fp, cache, patterns,
-        ApiScanOptions { is_js_file, include_enclosing_fn, route_literals, imported, http_wrappers },
-    )
+    extract_api_calls(lines, rel, fp, cache, patterns, options)
 }
 
 pub fn extract_api_calls_from_lines(
@@ -1391,25 +1384,28 @@ pub fn extract_api_calls_from_lines(
     fp: &str,
     cache: &mut FileCache,
     api_prefixes: &[String],
-    is_js_file: bool,
-    include_enclosing_fn: bool,
-    route_literals: Option<&LiteralPositions>,
-    imported: Option<&AxiosClients>,
-    http_wrappers: Option<&HashMap<String, HttpWrapper>>,
+    options: ApiScanOptions<'_>,
 ) -> Vec<ApiCall> {
-    extract_api_calls_with_patterns(
-        lines, rel, fp, cache, &ApiRequestPatterns::new(api_prefixes),
-        is_js_file, include_enclosing_fn, route_literals, imported, http_wrappers,
-    )
+    extract_api_calls_with_patterns(lines, rel, fp, cache, &ApiRequestPatterns::new(api_prefixes), options)
 }
 
-#[derive(Default)]
-struct ApiScanOptions<'a> {
-    is_js_file: bool,
-    include_enclosing_fn: bool,
-    route_literals: Option<&'a LiteralPositions>,
-    imported: Option<&'a AxiosClients>,
-    http_wrappers: Option<&'a HashMap<String, HttpWrapper>>,
+#[derive(Default, Clone, Copy)]
+pub struct ApiScanOptions<'a> {
+    pub is_js_file: bool,
+    pub include_enclosing_fn: bool,
+    pub route_literals: Option<&'a LiteralPositions>,
+    pub imported: Option<&'a AxiosClients>,
+    pub http_wrappers: Option<&'a HashMap<String, HttpWrapper>>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct JsExtractContext<'a> {
+    pub mode: &'a str,
+    pub include_enclosing_fn: bool,
+    pub route_literals: Option<&'a HashMap<String, LiteralPositions>>,
+    pub hono_files: Option<&'a HashSet<String>>,
+    pub axios_imports: Option<&'a HashMap<String, AxiosClients>>,
+    pub http_imports: Option<&'a ImportedHttpWrappers>,
 }
 
 fn extract_api_calls(
@@ -1658,13 +1654,16 @@ pub fn extract_js_facts(
     root: &Path,
     cache: &mut FileCache,
     config: &ProjectConfig,
-    mode: &str,
-    include_enclosing_fn: bool,
-    route_literals: Option<&HashMap<String, LiteralPositions>>,
-    hono_files: Option<&HashSet<String>>,
-    axios_imports: Option<&HashMap<String, AxiosClients>>,
-    http_imports: Option<&ImportedHttpWrappers>,
+    ctx: JsExtractContext<'_>,
 ) -> LayerFacts {
+    let JsExtractContext {
+        mode,
+        include_enclosing_fn,
+        route_literals,
+        hono_files,
+        axios_imports,
+        http_imports,
+    } = ctx;
     let mut facts = LayerFacts::default();
     let need_full = mode == "check";
     let need_find_or_check = mode == "check" || mode == "find" || mode == "trace";
@@ -1698,11 +1697,13 @@ pub fn extract_js_facts(
                 fp,
                 cache,
                 &api_patterns,
-                true,
-                include_enclosing_fn,
-                route_literals.and_then(|m| m.get(&rel)),
-                imported,
-                wrappers,
+                ApiScanOptions {
+                    is_js_file: true,
+                    include_enclosing_fn,
+                    route_literals: route_literals.and_then(|m| m.get(&rel)),
+                    imported,
+                    http_wrappers: wrappers,
+                },
             ));
         }
         for (idx, line) in lines.iter().enumerate() {
@@ -1872,17 +1873,15 @@ pub(crate) fn outline_js_hooks(
 }
 
 pub fn find_js_symbols(
-    query: &str,
+    search: SymbolQuery<'_>,
     files: &[String],
     root: &Path,
     cache: &mut FileCache,
-    limit: usize,
     exclude_keys: &HashSet<String>,
-    exact: bool,
-    case_sensitive: bool,
     covered_locs: &mut HashSet<(String, usize)>,
     api_prefixes: &[String],
 ) -> Value {
+    let SymbolQuery { query, limit, exact, case_sensitive } = search;
     let q = query.to_lowercase();
     let needle = if case_sensitive { query.to_string() } else { q.clone() };
     let match_name = |cand: &str| {

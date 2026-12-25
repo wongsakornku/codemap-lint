@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use crate::cache::FileCache;
 use crate::discovery::rel_path;
 use crate::models::{LayerFacts, Location, OutlineItem, ProjectConfig};
-use crate::parsers::common::{cap_results, exact_text_pattern};
+use crate::parsers::common::{cap_results, exact_text_pattern, SymbolQuery};
 
 const SPRING_BUILTIN_PREFIXES: &[&str] = &["spring.", "server.", "logging.", "management."];
 const SPRING_CLASS_BADGE_ANNS: &[&str] = &[
@@ -278,16 +278,12 @@ pub fn mask_jvm_comments_and_strings(line: &str, in_block_comment: bool) -> (Str
                 let next_ch = chars[i + 1];
                 code_chars.push(ch);
                 code_chars.push(next_ch);
-                for _ in 0..(ch.len_utf8() + next_ch.len_utf8()) {
-                    bracket_chars.push(' ');
-                }
+                bracket_chars.extend(std::iter::repeat_n(' ', ch.len_utf8() + next_ch.len_utf8()));
                 i += 2;
                 continue;
             }
             code_chars.push(ch);
-            for _ in 0..ch.len_utf8() {
-                bracket_chars.push(' ');
-            }
+            bracket_chars.extend(std::iter::repeat_n(' ', ch.len_utf8()));
             if (in_dq && ch == '"') || (in_sq && ch == '\'') {
                 in_dq = false;
                 in_sq = false;
@@ -1579,15 +1575,13 @@ fn joined_call(masked: &[String], line: usize) -> String {
 }
 
 pub fn find_java_symbols(
-    query: &str,
+    search: SymbolQuery<'_>,
     files: &[String],
     root: &Path,
     cache: &mut FileCache,
-    limit: usize,
-    exact: bool,
-    case_sensitive: bool,
     covered_locs: &mut HashSet<(String, usize)>,
 ) -> Value {
+    let SymbolQuery { query, limit, exact, case_sensitive } = search;
     let q = query.to_lowercase();
     let needle = if case_sensitive { query.to_string() } else { q.clone() };
     let match_name = |cand: &str| {

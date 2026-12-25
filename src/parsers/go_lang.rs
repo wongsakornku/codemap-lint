@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use crate::cache::FileCache;
 use crate::discovery::rel_path;
 use crate::models::{LayerFacts, Location, OutlineItem};
+use crate::parsers::common::SymbolQuery;
 
 fn go_comment() -> &'static str {
     r"//[^\n]*|/\*[\s\S]*?(?:\*/|\z)"
@@ -472,15 +473,13 @@ pub fn outline_go(lines: &[String]) -> Vec<OutlineItem> {
 }
 
 pub fn find_go_symbols(
-    query: &str,
+    search: SymbolQuery<'_>,
     files: &[String],
     root: &Path,
     cache: &mut FileCache,
-    limit: usize,
-    exact: bool,
-    case_sensitive: bool,
     covered: &mut HashSet<(String, usize)>,
 ) -> serde_json::Value {
+    let SymbolQuery { query, limit, exact, case_sensitive } = search;
     let needle = if case_sensitive { query.to_string() } else { query.to_lowercase() };
     let mut definitions = Vec::new();
     let mut calls = Vec::new();

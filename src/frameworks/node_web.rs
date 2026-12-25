@@ -1121,23 +1121,25 @@ pub(crate) fn outline_node_routes_with_literals(
     items
 }
 
-fn make_route(
+struct RouteSpec<'a> {
     method: String,
     path: String,
-    rel: &str,
+    rel: &'a str,
     line: usize,
     service: String,
     mount_unresolved: bool,
     handler: String,
     handler_line: usize,
     handler_end_line: usize,
-) -> RouteDef {
-    let mut route = RouteDef::new(method, path.clone(), normalize_api_path(&path), rel, line);
-    route.service = service;
-    route.mount_unresolved = mount_unresolved;
-    route.handler = handler;
-    route.handler_line = handler_line;
-    route.handler_end_line = handler_end_line;
+}
+
+fn make_route(spec: RouteSpec<'_>) -> RouteDef {
+    let mut route = RouteDef::new(spec.method, spec.path.clone(), normalize_api_path(&spec.path), spec.rel, spec.line);
+    route.service = spec.service;
+    route.mount_unresolved = spec.mount_unresolved;
+    route.handler = spec.handler;
+    route.handler_line = spec.handler_line;
+    route.handler_end_line = spec.handler_end_line;
     route
 }
 
@@ -1224,17 +1226,17 @@ impl NodeWebAdapter {
                 let service = route_service_for(rel, config);
                 let mut file_lits = LiteralPositions::new();
                 for route in extract_raw_http_routes(&js, &mut file_lits) {
-                    facts.routes.push(make_route(
-                        route.method,
-                        route.path,
+                    facts.routes.push(make_route(RouteSpec {
+                        method: route.method,
+                        path: route.path,
                         rel,
-                        route.line,
-                        service.clone(),
-                        false,
-                        route.handler,
-                        route.handler_line,
-                        route.handler_end_line,
-                    ));
+                        line: route.line,
+                        service: service.clone(),
+                        mount_unresolved: false,
+                        handler: route.handler,
+                        handler_line: route.handler_line,
+                        handler_end_line: route.handler_end_line,
+                    }));
                 }
                 if route_literals.is_some() && !file_lits.is_empty() {
                     local_positions.insert(rel.clone(), file_lits);
@@ -1398,17 +1400,17 @@ impl NodeWebAdapter {
                         } else {
                             format!("{}{local_path}", prefix.trim_end_matches('/'))
                         };
-                        facts.routes.push(make_route(
-                            route.method.clone(),
+                        facts.routes.push(make_route(RouteSpec {
+                            method: route.method.clone(),
                             path,
-                            &rel,
-                            route.line,
-                            service.clone(),
+                            rel: &rel,
+                            line: route.line,
+                            service: service.clone(),
                             mount_unresolved,
-                            route.handler.clone(),
-                            route.handler_line,
-                            route.handler_end_line,
-                        ));
+                            handler: route.handler.clone(),
+                            handler_line: route.handler_line,
+                            handler_end_line: route.handler_end_line,
+                        }));
                     }
                 }
                 if let Some(kids) = children.get(&owner) {

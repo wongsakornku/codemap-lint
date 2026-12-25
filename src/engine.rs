@@ -28,13 +28,13 @@ use crate::frameworks::vite::ViteAdapter;
 use crate::graph::{build_call_graph, shortest_path, walk_chain_in_direction};
 use crate::hotspots::{git_change_counts, git_diff_files, GitDiffOutcome};
 use crate::models::{DiscoveredFiles, LayerFacts, OutlineItem, ProjectConfig, RouteDef};
-use crate::parsers::common::{cap_outline_text, collapse_ws, exact_text_pattern};
+use crate::parsers::common::{cap_outline_text, collapse_ws, exact_text_pattern, SymbolQuery};
 use crate::parsers::css::{extract_css_id_selectors, outline_css_views};
 use crate::parsers::env_shell::extract_env_shell_facts;
 use crate::parsers::go_lang::{extract_go_facts, find_go_symbols, outline_go_source};
 use crate::parsers::html_templates::{extract_html_facts, extract_html_style_lines, outline_html_views};
 use crate::parsers::java_spring::{extract_java_facts, find_java_symbols, index_kotlin_string_constants, jvm_dotted_call_pattern, kotlin_mapping_imports, maven_entries, outline_java, spring_yaml_key_lines};
-use crate::parsers::javascript::{extract_js_facts, find_js_symbols, imported_axios_clients, imported_http_wrappers, outline_js, outline_js_hooks, ApiRequestPatterns};
+use crate::parsers::javascript::{extract_js_facts, find_js_symbols, imported_axios_clients, imported_http_wrappers, outline_js, outline_js_hooks, ApiRequestPatterns, JsExtractContext};
 use crate::parsers::python::{extract_python_facts, extract_static_setting_keys, find_python_symbols, outline_python_items};
 use crate::parsers::robot::{extract_robot_facts, find_robot_symbols, is_local_robot_request, outline_robot, robot_name};
 use crate::parsers::rust_lang::{extract_rust_facts, find_rust_symbols, outline_rust_source};
@@ -127,7 +127,7 @@ impl CodeMapEngine {
         if mode == "docs" {
             if !discovered.js_files.is_empty() {
                 let _p = crate::profile::scope("facts.js");
-                facts.merge(extract_js_facts(&discovered.js_files, &discovered.js_non_vendor_files, &html_and_jsp, &self.root, &mut self.cache, &self.config, "docs", false, None, None, None, None));
+                facts.merge(extract_js_facts(&discovered.js_files, &discovered.js_non_vendor_files, &html_and_jsp, &self.root, &mut self.cache, &self.config, JsExtractContext { mode: "docs", ..Default::default() }));
             }
             if !html_and_jsp.is_empty() {
                 let _p = crate::profile::scope("facts.html");
@@ -211,13 +211,21 @@ impl CodeMapEngine {
                 );
                 facts.merge(py_facts);
             }
+            let js_ctx = JsExtractContext {
+                mode: parser_mode,
+                include_enclosing_fn: false,
+                route_literals: Some(&route_literals),
+                hono_files: Some(&hono_files),
+                axios_imports: Some(&axios_imports),
+                http_imports: Some(&http_imports),
+            };
             if !js_files.is_empty() || (parser_mode == "check" && !html_targets.is_empty()) {
                 let _p = crate::profile::scope("facts.js");
-                facts.merge(extract_js_facts(&js_files, &js_non_vendor, &html_targets, &self.root, &mut self.cache, &self.config, parser_mode, false, Some(&route_literals), Some(&hono_files), Some(&axios_imports), Some(&http_imports)));
+                facts.merge(extract_js_facts(&js_files, &js_non_vendor, &html_targets, &self.root, &mut self.cache, &self.config, js_ctx));
             }
             if !ts_files.is_empty() {
                 let _p = crate::profile::scope("facts.ts");
-                facts.merge(extract_ts_facts(&ts_files, &self.root, &mut self.cache, &self.config, parser_mode, false, Some(&route_literals), Some(&hono_files), Some(&axios_imports), Some(&http_imports)));
+                facts.merge(extract_ts_facts(&ts_files, &self.root, &mut self.cache, &self.config, js_ctx));
             }
             if !go_files.is_empty() {
                 let _p = crate::profile::scope("facts.go");
@@ -1543,7 +1551,7 @@ impl CodeMapEngine {
             if q.trim().len() < MIN_QUERY_LEN {
                 json!({"query": q, "error": format!("query too short (min {MIN_QUERY_LEN} chars): every file would match")})
             } else {
-                let mut item = self.find_inner(q, limit, exact, case_sensitive, kinds, discovered.as_ref(), facts.as_ref());
+                let mut item = self.find_inner(SymbolQuery { query: q, limit, exact, case_sensitive }, kinds, discovered.as_ref(), facts.as_ref());
                 if let Some(ref cov) = scan_cov
                     && item.get("error").is_none() {
                         item["scan_coverage"] = cov.clone();
@@ -1553,7 +1561,8 @@ impl CodeMapEngine {
         }).collect()
     }
 
-    fn find_inner(&mut self, query: &str, limit: usize, exact: bool, case_sensitive: bool, kinds: Option<&[String]>, discovered: Option<&DiscoveredFiles>, facts: Option<&LayerFacts>) -> Value {
+    fn find_inner(&mut self, search: SymbolQuery<'_>, kinds: Option<&[String]>, discovered: Option<&DiscoveredFiles>, facts: Option<&LayerFacts>) -> Value {
+        let SymbolQuery { query, limit, exact, case_sensitive } = search;
         let q = query.to_lowercase();
         let needle = if case_sensitive { query.to_string() } else { q.clone() };
         let text_pat = if exact { Some(exact_text_pattern(query, case_sensitive)) } else { None };
@@ -1709,31 +1718,34 @@ impl CodeMapEngine {
                 if trace_routes && f.via != "ref" && f.via != "path_ref" {
                     let status_obj = if f.origin_dynamic {
                         json!({"status": "unresolved_origin"})
-                    } else if (!f.is_relative || !f.host.is_empty() || f.raw.starts_with("//")) && !(f.via == "robot" && is_local_robot_request(f)) {
-                        json!({"status": "explicit_origin"})
-                    } else if f.method.is_none() || !f.unresolved_arguments.is_empty() {
-                        json!({"status": "unresolved_request"})
-                    } else if let Some(matcher) = &route_key_matcher {
-                        let keys = matcher.match_path(&f.norm).unwrap_or_default();
-                        let mut candidates = Vec::new();
-                        let mut key_list: Vec<_> = keys.into_iter().collect();
-                        key_list.sort();
-                        for key in key_list {
-                            for route in routes_by_key.get(&key).into_iter().flatten() {
-                                if route.method.split(',').any(|m| {
-                                    let m = m.trim().to_ascii_uppercase();
-                                    f.method.as_ref().is_some_and(|fm| m == fm.to_ascii_uppercase() || m == "ANY")
-                                }) {
-                                    let mut cand = route.to_value();
-                                    cand["match"] = json!(if f.norm == key { "normalized" } else { "template" });
-                                    candidates.push(cand);
+                    } else {
+                        let has_explicit_origin = !f.is_relative || !f.host.is_empty() || f.raw.starts_with("//");
+                        if has_explicit_origin && !(f.via == "robot" && is_local_robot_request(f)) {
+                            json!({"status": "explicit_origin"})
+                        } else if f.method.is_none() || !f.unresolved_arguments.is_empty() {
+                            json!({"status": "unresolved_request"})
+                        } else if let Some(matcher) = &route_key_matcher {
+                            let keys = matcher.match_path(&f.norm).unwrap_or_default();
+                            let mut candidates = Vec::new();
+                            let mut key_list: Vec<_> = keys.into_iter().collect();
+                            key_list.sort();
+                            for key in key_list {
+                                for route in routes_by_key.get(&key).into_iter().flatten() {
+                                    if route.method.split(',').any(|m| {
+                                        let m = m.trim().to_ascii_uppercase();
+                                        f.method.as_ref().is_some_and(|fm| m == fm.to_ascii_uppercase() || m == "ANY")
+                                    }) {
+                                        let mut cand = route.to_value();
+                                        cand["match"] = json!(if f.norm == key { "normalized" } else { "template" });
+                                        candidates.push(cand);
+                                    }
                                 }
                             }
+                            let status = if candidates.len() > 1 { "ambiguous" } else if candidates.is_empty() { "no_match" } else { "matched" };
+                            json!({"status": status, "candidates": candidates})
+                        } else {
+                            json!({"status": "no_match"})
                         }
-                        let status = if candidates.len() > 1 { "ambiguous" } else if candidates.is_empty() { "no_match" } else { "matched" };
-                        json!({"status": status, "candidates": candidates})
-                    } else {
-                        json!({"status": "no_match"})
                     };
                     value["route_trace"] = status_obj;
                 }
@@ -2064,25 +2076,25 @@ impl CodeMapEngine {
             json!({"definitions": [], "calls": [], "str_refs": [], "props": [], "obj_keys": [], "truncated": {}})
         } else {
             let _p = crate::profile::scope("find.js_symbols");
-            find_js_symbols(query, &web_files, &self.root, &mut self.cache, limit, &js_exclude, exact, case_sensitive, &mut covered, &self.config.api_prefixes)
+            find_js_symbols(search, &web_files, &self.root, &mut self.cache, &js_exclude, &mut covered, &self.config.api_prefixes)
         };
         let py_res = if py_files.is_empty() {
             json!({"definitions": [], "calls": [], "attrs": [], "const_refs": [], "dict_keys": [], "args": [], "strings": [], "imports": [], "sql_refs": [], "truncated": {}})
         } else {
             let _p = crate::profile::scope("find.py_symbols");
-            find_python_symbols(query, &py_files, &self.root, &mut self.cache, limit, &py_exclude, exact, case_sensitive, &mut covered)
+            find_python_symbols(search, &py_files, &self.root, &mut self.cache, &py_exclude, &mut covered)
         };
         let java_res = if java_files.is_empty() {
             json!({"definitions": [], "calls": [], "imports": [], "contexts": [], "truncated": {}})
         } else {
             let _p = crate::profile::scope("find.java_symbols");
-            find_java_symbols(query, &java_files, &self.root, &mut self.cache, limit, exact, case_sensitive, &mut covered)
+            find_java_symbols(search, &java_files, &self.root, &mut self.cache, &mut covered)
         };
         let go_res = if go_files.is_empty() {
             json!({"definitions": [], "calls": [], "imports": [], "truncated": {}})
         } else {
             let _p = crate::profile::scope("find.go_symbols");
-            find_go_symbols(query, &go_files, &self.root, &mut self.cache, limit, exact, case_sensitive, &mut covered)
+            find_go_symbols(search, &go_files, &self.root, &mut self.cache, &mut covered)
         };
         let rust_res = if rust_files.is_empty() {
             json!({"definitions": [], "calls": [], "imports": [], "truncated": {}})
@@ -2274,7 +2286,7 @@ impl CodeMapEngine {
             let tail = caps[1].to_string();
             let structured = has_find_structured(&res);
             if tail.len() >= MIN_QUERY_LEN && !structured && !file_exts.contains(&tail.to_lowercase().as_str()) {
-                let mut sub = self.find_inner(&tail, limit, exact, case_sensitive, kinds, Some(&discovered), Some(facts));
+                let mut sub = self.find_inner(SymbolQuery { query: &tail, limit, exact, case_sensitive }, kinds, Some(&discovered), Some(facts));
                 sub["query"] = json!(query);
                 let prefix = query.rsplit_once('.').map(|(a, _)| a).unwrap_or(query);
                 sub["note"] = json!(format!("no symbol named '{query}': showing '{tail}' (filter by '{prefix}' yourself)"));

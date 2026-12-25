@@ -175,60 +175,64 @@ fn aliases_for(node: &GraphNode) -> Vec<String> {
     out
 }
 
+struct PyIndexState<'a> {
+    graph: &'a mut CallGraph,
+    loc_to_node: &'a mut HashMap<(String, usize), String>,
+    name_to_nodes: &'a mut HashMap<String, Vec<String>>,
+    file_defs: &'a mut HashMap<String, HashMap<String, String>>,
+    pending_calls: &'a mut Vec<(String, String, String, usize)>,
+}
+
 fn walk_py_scope(
     module: &PyModule,
     stmts: &[Stmt],
     rel: &str,
     cls_stack: &mut Vec<String>,
-    graph: &mut CallGraph,
-    loc_to_node: &mut HashMap<(String, usize), String>,
-    name_to_nodes: &mut HashMap<String, Vec<String>>,
-    file_defs: &mut HashMap<String, HashMap<String, String>>,
-    pending_calls: &mut Vec<(String, String, String, usize)>,
+    state: &mut PyIndexState<'_>,
 ) {
     for stmt in stmts {
         match stmt {
             Stmt::ClassDef(c) => {
                 cls_stack.push(ident(&c.name).to_string());
-                walk_py_scope(module, &c.body, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
+                walk_py_scope(module, &c.body, rel, cls_stack, state);
                 cls_stack.pop();
             }
             Stmt::FunctionDef(f) => {
-                register_py_fn(module, ident(&f.name), module.line_of(f.range), &f.body, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
+                register_py_fn(module, ident(&f.name), module.line_of(f.range), &f.body, rel, cls_stack, state);
             }
             Stmt::AsyncFunctionDef(f) => {
-                register_py_fn(module, ident(&f.name), module.line_of(f.range), &f.body, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
+                register_py_fn(module, ident(&f.name), module.line_of(f.range), &f.body, rel, cls_stack, state);
             }
             Stmt::If(s) => {
-                walk_py_scope(module, &s.body, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
-                walk_py_scope(module, &s.orelse, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
+                walk_py_scope(module, &s.body, rel, cls_stack, state);
+                walk_py_scope(module, &s.orelse, rel, cls_stack, state);
             }
             Stmt::For(s) => {
-                walk_py_scope(module, &s.body, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
-                walk_py_scope(module, &s.orelse, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
+                walk_py_scope(module, &s.body, rel, cls_stack, state);
+                walk_py_scope(module, &s.orelse, rel, cls_stack, state);
             }
             Stmt::While(s) => {
-                walk_py_scope(module, &s.body, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
-                walk_py_scope(module, &s.orelse, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
+                walk_py_scope(module, &s.body, rel, cls_stack, state);
+                walk_py_scope(module, &s.orelse, rel, cls_stack, state);
             }
             Stmt::With(s) => {
-                walk_py_scope(module, &s.body, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
+                walk_py_scope(module, &s.body, rel, cls_stack, state);
             }
             Stmt::AsyncWith(s) => {
-                walk_py_scope(module, &s.body, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
+                walk_py_scope(module, &s.body, rel, cls_stack, state);
             }
             Stmt::AsyncFor(s) => {
-                walk_py_scope(module, &s.body, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
-                walk_py_scope(module, &s.orelse, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
+                walk_py_scope(module, &s.body, rel, cls_stack, state);
+                walk_py_scope(module, &s.orelse, rel, cls_stack, state);
             }
             Stmt::Try(s) => {
-                walk_py_scope(module, &s.body, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
+                walk_py_scope(module, &s.body, rel, cls_stack, state);
                 for h in &s.handlers {
                     let ast::ExceptHandler::ExceptHandler(h) = h;
-                    walk_py_scope(module, &h.body, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
+                    walk_py_scope(module, &h.body, rel, cls_stack, state);
                 }
-                walk_py_scope(module, &s.orelse, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
-                walk_py_scope(module, &s.finalbody, rel, cls_stack, graph, loc_to_node, name_to_nodes, file_defs, pending_calls);
+                walk_py_scope(module, &s.orelse, rel, cls_stack, state);
+                walk_py_scope(module, &s.finalbody, rel, cls_stack, state);
             }
             _ => {}
         }
@@ -241,12 +245,8 @@ fn register_py_fn(
     line: usize,
     body: &[Stmt],
     rel: &str,
-    cls_stack: &mut [String],
-    graph: &mut CallGraph,
-    loc_to_node: &mut HashMap<(String, usize), String>,
-    name_to_nodes: &mut HashMap<String, Vec<String>>,
-    file_defs: &mut HashMap<String, HashMap<String, String>>,
-    pending_calls: &mut Vec<(String, String, String, usize)>,
+    cls_stack: &[String],
+    state: &mut PyIndexState<'_>,
 ) {
     let qual = if let Some(cls) = cls_stack.last() {
         format!("{cls}.{name}")
@@ -254,24 +254,24 @@ fn register_py_fn(
         name.to_string()
     };
     let nid = format!("py:{rel}:{qual}");
-    graph.add_node(GraphNode {
+    state.graph.add_node(GraphNode {
         id: nid.clone(),
         kind: "py_fn".into(),
         label: qual.clone(),
         file: rel.to_string(),
         line,
     });
-    loc_to_node.insert((rel.to_string(), line), nid.clone());
-    name_to_nodes.entry(name.to_string()).or_default().push(nid.clone());
+    state.loc_to_node.insert((rel.to_string(), line), nid.clone());
+    state.name_to_nodes.entry(name.to_string()).or_default().push(nid.clone());
     if qual != name {
-        name_to_nodes.entry(qual.clone()).or_default().push(nid.clone());
+        state.name_to_nodes.entry(qual.clone()).or_default().push(nid.clone());
     }
-    let fdefs = file_defs.entry(rel.to_string()).or_default();
+    let fdefs = state.file_defs.entry(rel.to_string()).or_default();
     fdefs.insert(name.to_string(), nid.clone());
     fdefs.insert(qual, nid.clone());
 
     for (callee_name, lineno) in py_callees(module, body) {
-        pending_calls.push((nid.clone(), rel.to_string(), callee_name, lineno));
+        state.pending_calls.push((nid.clone(), rel.to_string(), callee_name, lineno));
     }
 }
 
@@ -540,21 +540,20 @@ fn index_python(
     let mut file_defs: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut pending_calls: Vec<(String, String, String, usize)> = Vec::new();
 
-    for fp in py_files {
-        let Some(module) = cache.parse_ast(fp) else { continue };
-        let rel = rel_path(fp, root);
-        let mut cls_stack = Vec::new();
-        walk_py_scope(
-            &module,
-            &module.suite,
-            &rel,
-            &mut cls_stack,
+    {
+        let mut state = PyIndexState {
             graph,
-            &mut loc_to_node,
-            &mut name_to_nodes,
-            &mut file_defs,
-            &mut pending_calls,
-        );
+            loc_to_node: &mut loc_to_node,
+            name_to_nodes: &mut name_to_nodes,
+            file_defs: &mut file_defs,
+            pending_calls: &mut pending_calls,
+        };
+        for fp in py_files {
+            let Some(module) = cache.parse_ast(fp) else { continue };
+            let rel = rel_path(fp, root);
+            let mut cls_stack = Vec::new();
+            walk_py_scope(&module, &module.suite, &rel, &mut cls_stack, &mut state);
+        }
     }
 
     for (src_id, rel, callee_name, line) in pending_calls {

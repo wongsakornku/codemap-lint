@@ -3,6 +3,14 @@ use serde_json::Value;
 
 use crate::constants::DEFAULT_OUTPUT_LIMIT;
 
+#[derive(Clone, Copy)]
+pub struct SymbolQuery<'a> {
+    pub query: &'a str,
+    pub limit: usize,
+    pub exact: bool,
+    pub case_sensitive: bool,
+}
+
 pub fn cap_outline_text(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_string();

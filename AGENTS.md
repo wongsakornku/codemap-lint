@@ -32,7 +32,8 @@ Reuse existing shared helpers instead of duplicating them in individual modules:
 
 - `src/constants.rs`: Global constants (`VERSION`, file extensions, `HTTP_VERBS`, report keys).
 - `src/frameworks/common.rs`: Path and route helpers (`file_name`, `posix_dirname`, `normalize_api_path`, `join_url_prefix`, `join_route_path`, `route_service_for`, `RouteMatcher`).
-- `src/parsers/common.rs`: Outline/text/result helpers (`cap_outline_text`, `collapse_ws`, `enclosing_fn`, `exact_text_pattern`, `sub_limit`, `cap_results`).
+- `src/parsers/common.rs`: Outline/text/result helpers and query options (`SymbolQuery`, `cap_outline_text`, `collapse_ws`, `enclosing_fn`, `exact_text_pattern`, `sub_limit`, `cap_results`).
+- `src/parsers/javascript.rs`: Shared JS/TS extraction option structs (`ApiScanOptions`, `JsExtractContext`) used by `extract_api_calls_*`, `extract_js_facts`, and `extract_ts_facts`.
 - `src/parsers/js_source.rs`: Shared JS/TS constants (`JS_CONTROL`, `JS_SKIP_PREFIXES`) and `JsSource` methods (`text_at`, `words_are`, `words_eq_at`) — don't write local `js_text` / `js_words` / `words_eq` wrappers.
 - Use `slice.partition_point(|&v| v <= x)` directly instead of adding local `bisect_right` wrappers.
 
