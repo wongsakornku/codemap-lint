@@ -783,8 +783,13 @@ pub fn extract_sql_from_rust(rel: &str, rs: &RustSource) -> Vec<SqlSnippet> {
             continue;
         };
         let is_str_prefix = matches!(first_ch, '"' | '\'')
-            || (matches!(first_ch, 'r' | 'b' | 'c')
-                && tok.text.chars().take(4).any(|c| c == '"'));
+            || {
+                let s = tok.text.as_str();
+                let rest = s.strip_prefix('b').or_else(|| s.strip_prefix('c')).unwrap_or(s);
+                rest.strip_prefix('r')
+                    .is_some_and(|after_r| after_r.trim_start_matches('#').starts_with('"'))
+                    || (rest != s && rest.starts_with('"'))
+            };
         if !is_str_prefix {
             continue;
         }

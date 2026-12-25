@@ -294,18 +294,22 @@ fn js_block_end_cleaned(lines: &[String], start_idx: usize, cleaned: &[String]) 
         if first.contains(';') || first.contains("=>") {
             return start_idx + 1;
         }
+        let mut found_open = false;
         for idx in start_idx + 1..limit {
             if !js_def(&lines[idx]).is_empty() {
                 return start_idx + 1;
             }
             if cleaned[idx].contains('{') {
+                found_open = true;
                 break;
             }
             if cleaned[idx].contains(';') {
                 return idx + 1;
             }
         }
-        return start_idx + 1;
+        if !found_open {
+            return start_idx + 1;
+        }
     }
     let mut depth = 0i32;
     let mut seen_open = false;
@@ -406,7 +410,7 @@ impl ApiRequestPatterns {
             r#"\b[A-Za-z_$][\w$.]*\(\s*(?:[A-Za-z0-9_.$]+\s*\+\s*)?[`"']([^`"'\n]*(?:{escaped})[^`"'\n]*)[`"']"#
         )).unwrap();
         let literal = Regex::new(&format!(r#"[`"']([^`"'\n]*(?:{escaped})[^`"'\n]*)[`"']"#)).unwrap();
-        Self { prefixes: prefixes.to_vec(), call, literal }
+        Self { prefixes: prefs, call, literal }
     }
 
     pub(crate) fn for_outline(api_prefixes: &[String]) -> Self {
@@ -1244,7 +1248,7 @@ fn module_literals(js: &JsSource) -> LiteralPositions {
     let mut out = LiteralPositions::new();
     for (i, token) in js.tokens.iter().enumerate() {
         if !(token.text.starts_with("'./")
-            || token.text.starts_with("\"./\"")
+            || token.text.starts_with("\"./")
             || token.text.starts_with("'../")
             || token.text.starts_with("\"../"))
         {
@@ -1261,7 +1265,8 @@ fn module_literals(js: &JsSource) -> LiteralPositions {
 }
 
 pub fn has_js_api_signal(src: &str, api_prefixes: &[String]) -> bool {
-    api_prefixes.iter().any(|p| src.contains(p))
+    let prefs = prefixes_or_default(api_prefixes);
+    prefs.iter().any(|p| src.contains(p))
         || src.contains("axios")
         || (src.contains("class ") && src.contains("fetch") && src.contains("${this."))
 }

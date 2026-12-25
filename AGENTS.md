@@ -20,10 +20,11 @@
 - `src/config.rs` / `src/constants.rs` / `src/models.rs`: Configuration loading, shared constants (`VERSION`), and core data models (`DiscoveredFiles`, `LayerFacts`, `ProjectConfig`).
 - `src/cache.rs`: File parse cache (`.codemap-cache/`).
 - `src/parsers/`: Language and format parsers (`python`, `py_ast`, `javascript`, `js_source`, `typescript`, `vue_sfc`, `go_lang`, `rust_lang`, `java_spring`, `html_templates`, `css`, `env_shell`, `sql`, `robot`, `common`).
-- `src/frameworks/`: Framework adapters extracting routes/wiring (`fastapi`, `flask`, `nextjs`, `node_web`, `tanstack`, `vite`, `go_web`, `rust_web`, `spring`, `common`).
+- `src/frameworks/`: Framework adapters extracting routes/wiring (`fastapi`, `flask`, `django`, `nextjs`, `node_web`, `tanstack`, `sveltekit`, `trpc`, `mcp`, `vite`, `go_web`, `rust_web`, `spring`, `common`).
 - `src/checkers.rs`: Cross-layer wiring checks, config/env checks, and doc checks.
 - `src/graph.rs` / `src/hotspots.rs` / `src/diff_scope.rs`: Call graph tracing, git change hotspots, and `--diff` scoping.
 - `src/formatters.rs`: Text and JSON output formatting.
+- `src/profile.rs`: Opt-in stage profiling (`CODEMAP_PROFILE=1`, prints timing breakdown to `stderr`).
 
 ## Low-Token Workflow
 

@@ -639,7 +639,10 @@ pub fn extract_go_facts(go_files: &[String], root: &Path, cache: &mut FileCache)
         for decl in go.declarations().into_iter().filter(|decl| decl.kind == "fn") {
             let mut parameters = decl.name_index + 1;
             if go.text(parameters) == "[" {
-                parameters = go.closes[&parameters] + 1;
+                let Some(&close) = go.closes.get(&parameters) else {
+                    continue;
+                };
+                parameters = close + 1;
             }
             let Some(body) = go.function_body(parameters) else {
                 continue;

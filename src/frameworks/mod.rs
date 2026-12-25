@@ -1,10 +1,14 @@
 pub mod common;
+pub mod django;
 pub mod fastapi;
 pub mod flask;
 pub mod go_web;
+pub mod mcp;
 pub mod nextjs;
 pub mod node_web;
 pub mod rust_web;
 pub mod spring;
+pub mod sveltekit;
 pub mod tanstack;
+pub mod trpc;
 pub mod vite;

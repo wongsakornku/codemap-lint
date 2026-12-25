@@ -132,10 +132,13 @@ fn select_kinds(result: &Value, kinds: &[String]) -> Value {
             }
         }
         if let Some(trunc) = obj.get("truncated").and_then(|v| v.as_object()) {
-            let suffixes: Vec<&str> = [
-                if kinds.iter().any(|k| k == "definition") { Some("_defs") } else { None },
-                if kinds.iter().any(|k| k == "caller") { Some("_calls") } else { None },
-            ].into_iter().flatten().collect();
+            let mut suffixes: Vec<&str> = Vec::new();
+            if kinds.iter().any(|k| k == "definition") {
+                suffixes.extend(["_defs", "_definitions"]);
+            }
+            if kinds.iter().any(|k| k == "caller") {
+                suffixes.push("_calls");
+            }
             let kept: serde_json::Map<_, _> = trunc.iter().filter(|(k, _)| keys.contains(&k.as_str()) || suffixes.iter().any(|s| k.ends_with(s))).map(|(k, v)| (k.clone(), v.clone())).collect();
             selected.insert("truncated".into(), Value::Object(kept));
         }

@@ -2953,3 +2953,458 @@ fn rust_parse_cache_cold_warm_edit_corrupt_and_doctor_count() {
     fs::remove_dir_all(tmp).unwrap();
     fs::remove_dir_all(cache).unwrap();
 }
+
+#[test]
+fn django_urlpatterns_include_and_ninja_routes() {
+    let tmp = tempfile_dir("django-routes");
+    fs::create_dir_all(tmp.join("orders")).unwrap();
+    fs::write(
+        tmp.join("urls.py"),
+        "from django.urls import include, path\n\nurlpatterns = [\n    path('api/', include('orders.urls')),\n    path('health/', health_check),\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("orders/urls.py"),
+        "from django.urls import path\nfrom . import views\n\nurlpatterns = [\n    path('orders/', views.list_orders),\n    path('orders/<int:id>/', views.OrderView.as_view()),\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("orders/api.py"),
+        "from ninja import NinjaAPI, Router\n\napi = NinjaAPI()\nitems = Router()\n\n@items.get('/items')\ndef list_items(request):\n    return []\n\napi.add_router('/v2', items)\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "/api/orders", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let routes = body["routes"].as_array().unwrap();
+    assert!(routes.iter().any(|r| r["path"] == "/api/orders/" && r["handler"] == "views.list_orders"), "{body}");
+
+    let ninja_out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "/v2/items", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(ninja_out.status.success(), "{ninja_out:?}");
+    let ninja_body: serde_json::Value = serde_json::from_slice(&ninja_out.stdout).unwrap();
+    let ninja_routes = ninja_body["routes"].as_array().unwrap();
+    assert!(ninja_routes.iter().any(|r| r["method"] == "GET" && r["path"] == "/v2/items" && r["handler"] == "list_items"), "{ninja_body}");
+
+    let doc_out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--doctor", "--json"])
+        .output()
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert!(doc["detected_frameworks"].as_array().unwrap().iter().any(|v| v == "django"), "{doc}");
+
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn sveltekit_server_endpoints_and_wiring() {
+    let tmp = tempfile_dir("sveltekit-routes");
+    fs::create_dir_all(tmp.join("src/routes/(app)/api/orders/[id]")).unwrap();
+    fs::create_dir_all(tmp.join("src/lib")).unwrap();
+    fs::write(
+        tmp.join("src/routes/(app)/api/orders/[id]/+server.ts"),
+        "export async function GET() { return new Response('ok'); }\nexport const DELETE = async () => new Response('deleted');\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/lib/client.ts"),
+        "export const loadOrder = (id: string) => fetch(`/api/orders/${id}`);\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "/api/orders/42", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let routes = body["routes"].as_array().unwrap();
+    assert!(routes.iter().any(|r| r["method"] == "GET" && r["path"] == "/api/orders/{id}"), "{body}");
+    assert!(routes.iter().any(|r| r["method"] == "DELETE" && r["path"] == "/api/orders/{id}"), "{body}");
+
+    let chk = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert!(chk.status.success(), "{}", String::from_utf8_lossy(&chk.stdout));
+
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn trpc_router_procedures_and_broken_client_call() {
+    let tmp = tempfile_dir("trpc-wiring");
+    fs::create_dir_all(tmp.join("src/server")).unwrap();
+    fs::write(
+        tmp.join("src/server/router.ts"),
+        "import { initTRPC } from '@trpc/server';\nconst t = initTRPC.create();\nexport const appRouter = t.router({\n  user: t.router({\n    getById: t.procedure.query(() => ({ id: 1 })),\n    update: t.procedure.mutation(() => ({ ok: true })),\n  }),\n});\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/client.ts"),
+        "export const good = () => trpc.user.getById.useQuery();\nexport const bad = () => trpc.user.missingProc.useMutation();\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "/trpc/user.getById", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let routes = body["routes"].as_array().unwrap();
+    assert!(routes.iter().any(|r| r["method"] == "GET" && r["path"] == "/trpc/user.getById"), "{body}");
+
+    let chk = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(chk.status.code(), Some(1), "{}", String::from_utf8_lossy(&chk.stdout));
+    let chk_body: serde_json::Value = serde_json::from_slice(&chk.stdout).unwrap();
+    let issues = chk_body.to_string();
+    assert!(issues.contains("/trpc/user.missingProc"), "{chk_body}");
+
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn mcp_python_and_ts_tools_and_resources() {
+    let tmp = tempfile_dir("mcp-tools");
+    fs::write(
+        tmp.join("server.py"),
+        "from mcp.server.fastmcp import FastMCP\n\nmcp = FastMCP('demo')\n\n@mcp.tool()\ndef ping() -> str:\n    return 'pong'\n\n@mcp.tool(name='search_orders')\nasync def find_orders(q: str) -> list:\n    return []\n\n@mcp.resource('orders://{order_id}')\ndef get_order(order_id: str) -> str:\n    return order_id\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("server.ts"),
+        "import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';\nconst server = new McpServer({ name: 'demo', version: '1.0.0' });\nserver.tool('ts_lookup', () => ({ content: [] }));\nserver.registerTool('ts_register', {}, () => ({ content: [] }));\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "/mcp/", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let routes = body["routes"].as_array().unwrap();
+    assert!(routes.iter().any(|r| r["method"] == "TOOL" && r["path"] == "/mcp/tools/ping" && r["handler"] == "ping"), "{body}");
+    assert!(routes.iter().any(|r| r["method"] == "TOOL" && r["path"] == "/mcp/tools/search_orders" && r["handler"] == "find_orders"), "{body}");
+    assert!(routes.iter().any(|r| r["method"] == "RESOURCE" && r["path"] == "/mcp/resources/orders://{order_id}"), "{body}");
+    assert!(routes.iter().any(|r| r["method"] == "TOOL" && r["path"] == "/mcp/tools/ts_lookup"), "{body}");
+    assert!(routes.iter().any(|r| r["method"] == "TOOL" && r["path"] == "/mcp/tools/ts_register"), "{body}");
+
+    let doc_out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--doctor", "--json"])
+        .output()
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert!(doc["detected_frameworks"].as_array().unwrap().iter().any(|v| v == "mcp"), "{doc}");
+
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn java_utf8_literals_and_config_props_boundary_no_panic() {
+    let tmp = tempfile_dir("java-utf8-boundary");
+    fs::create_dir_all(tmp.join("src/main/java/demo")).unwrap();
+    let pad = "a".repeat(795);
+    fs::write(
+        tmp.join("src/main/java/demo/AppConfig.java"),
+        format!(
+            "package demo;\nimport org.springframework.boot.context.properties.ConfigurationProperties;\n@ConfigurationProperties(prefix = \"app\")\npublic class AppConfig {{\n    String note = \"สวัสดีภาษาไทย {pad} สวัสดี\";\n    String token = System.getenv(\"DEMO_UTF8_TOKEN\");\n}}\n"
+        ),
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let find = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "DEMO_UTF8_TOKEN", "--json"])
+        .output()
+        .unwrap();
+    assert!(find.status.success(), "{find:?}");
+    let val: serde_json::Value = serde_json::from_slice(&find.stdout).unwrap();
+    assert!(val["env"]["DEMO_UTF8_TOKEN"]["reads"].as_array().is_some_and(|a| !a.is_empty()), "{val}");
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn go_malformed_generic_no_panic() {
+    let tmp = tempfile_dir("go-malformed-generic");
+    fs::write(
+        tmp.join("main.go"),
+        "package main\nimport \"os\"\nfunc foo[(a string) {\n    _ = os.Getenv(a)\n}\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn js_double_quoted_relative_import_not_flagged_and_multiline_fn_enclosing() {
+    let tmp = tempfile_dir("js-import-and-multiline");
+    fs::create_dir_all(tmp.join("api")).unwrap();
+    fs::write(tmp.join("api/client.js"), "export function ping() { return true; }\n").unwrap();
+    fs::write(
+        tmp.join("app.js"),
+        "import api from \"./api/client\";\nfunction loadData(\n  id,\n  opts\n)\n{\n  return fetch(\"/api/items/\" + id, opts);\n}\nexport { api, loadData };\n",
+    )
+    .unwrap();
+    let chk = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&chk.stdout).unwrap();
+    let unmapped = body["unmapped_fetches"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !unmapped.iter().any(|u| u["raw"].as_str().is_some_and(|r| r.contains("./api/client"))),
+        "relative double-quoted import falsely flagged: {body}"
+    );
+    let find = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "/api/items", "--kind", "caller", "--json"])
+        .output()
+        .unwrap();
+    assert!(find.status.success(), "{find:?}");
+    let fval: serde_json::Value = serde_json::from_slice(&find.stdout).unwrap();
+    assert!(
+        fval["fetches"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|c| c["fn"] == "loadData")),
+        "{fval}"
+    );
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn empty_api_prefixes_falls_back_to_default() {
+    let tmp = tempfile_dir("empty-api-prefixes");
+    fs::write(tmp.join(".codemap.toml"), "[project]\napi_prefixes = []\n").unwrap();
+    fs::write(tmp.join("app.js"), "fetch('/api/orders');\n").unwrap();
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        val["unmapped_fetches"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|c| c["norm"] == "/api/orders")),
+        "{val}"
+    );
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn rust_raw_string_three_hashes_sql_and_services_config() {
+    let tmp = tempfile_dir("rust-sql-hashes-svc");
+    fs::create_dir_all(tmp.join("src")).unwrap();
+    fs::write(
+        tmp.join(".codemap.toml"),
+        "[[services]]\nname = \"backend\"\nroute_files = [\"src/**/*.rs\"]\n\n[[services]]\nname = \"frontend\"\nweb_files = [\"web/**\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/main.rs"),
+        "use axum::{Router, routing::get};\nasync fn users() -> &'static str {\n    let _q = r###\"SELECT id, name FROM users WHERE id = 1\"###;\n    \"ok\"\n}\nfn app() -> Router { Router::new().route(\"/api/users\", get(users)) }\n",
+    )
+    .unwrap();
+    let sql_out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--sql", "--json"])
+        .output()
+        .unwrap();
+    assert!(sql_out.status.success(), "{sql_out:?}");
+    let sql_val: serde_json::Value = serde_json::from_slice(&sql_out.stdout).unwrap();
+    assert!(
+        sql_val["items"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s["sql"].as_str().is_some_and(|q| q.contains("FROM users")))),
+        "{sql_val}"
+    );
+
+    fs::create_dir_all(tmp.join("web")).unwrap();
+    fs::write(tmp.join("web/app.js"), "fetch('/api/users');\n").unwrap();
+    let chk = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    let chk_val: serde_json::Value = serde_json::from_slice(&chk.stdout).unwrap();
+    assert!(
+        chk_val["cross_port_fetches"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c["target_server"] == "backend")),
+        "{chk_val}"
+    );
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn route_matcher_matches_leaf_segment() {
+    let tmp = tempfile_dir("route-leaf-seg");
+    fs::write(
+        tmp.join("app.js"),
+        "const express = require('express');\nconst app = express();\napp.get('/api/leaf', (req, res) => res.send('ok'));\nfetch(`/api/${kind}`);\n",
+    )
+    .unwrap();
+    let chk = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    let val: serde_json::Value = serde_json::from_slice(&chk.stdout).unwrap();
+    assert!(
+        val["unmapped_fetches"].as_array().is_none_or(|a| a.is_empty()),
+        "expected /api/${{kind}} to match /api/leaf: {val}"
+    );
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn trpc_nested_inline_router_no_root_dup_and_ignores_comments() {
+    let tmp = tempfile_dir("trpc-nested-no-dup");
+    fs::create_dir_all(tmp.join("src/server")).unwrap();
+    fs::write(
+        tmp.join("src/server/router.ts"),
+        "import { initTRPC } from '@trpc/server';\nconst t = initTRPC.create();\nexport const appRouter = t.router({\n  user: t.router({\n    getById: t.procedure.query(() => ({ id: 1 })),\n  }),\n});\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/client.ts"),
+        "// trpc.ghost.list.useQuery();\nexport const ok = () => trpc.user.getById.useQuery();\nexport const dbCall = () => api.db.query('SELECT 1');\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "/trpc/", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let paths: Vec<_> = body["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"/trpc/user.getById"), "{body}");
+    assert!(!paths.contains(&"/trpc/getById"), "spurious root route emitted: {body}");
+
+    let chk = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert!(chk.status.success(), "{}", String::from_utf8_lossy(&chk.stdout));
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn django_multilevel_include_and_augassign() {
+    let tmp = tempfile_dir("django-multilevel");
+    fs::create_dir_all(tmp.join("api/users")).unwrap();
+    fs::write(
+        tmp.join("urls.py"),
+        "from django.urls import include, path\nurlpatterns = []\nurlpatterns += [path('api/', include('api.urls'))]\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("api/urls.py"),
+        "from django.urls import include, path\nurlpatterns = [path('v1/', include('api.users.urls'))]\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("api/users/urls.py"),
+        "from django.urls import path\nurlpatterns = [path('profile/', profile_view)] + [path('settings/', settings_view)]\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "/api/v1/profile", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let routes = body["routes"].as_array().unwrap();
+    assert!(routes.iter().any(|r| r["path"] == "/api/v1/profile/"), "{body}");
+
+    let out2 = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "/api/v1/settings", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    let body2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert!(body2["routes"].as_array().unwrap().iter().any(|r| r["path"] == "/api/v1/settings/"), "{body2}");
+
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn sveltekit_rest_param_catch_all_matches_multilevel() {
+    let tmp = tempfile_dir("sveltekit-catchall");
+    fs::create_dir_all(tmp.join("src/routes/api/docs/[...rest]")).unwrap();
+    fs::create_dir_all(tmp.join("src/lib")).unwrap();
+    fs::write(
+        tmp.join("src/routes/api/docs/[...rest]/+server.ts"),
+        "export async function GET() { return new Response('doc'); }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/lib/client.ts"),
+        "export const load = () => fetch('/api/docs/a/b/c');\n",
+    )
+    .unwrap();
+    let chk = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert!(chk.status.success(), "{}", String::from_utf8_lossy(&chk.stdout));
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn mcp_python_bare_tool_decorator_without_parens() {
+    let tmp = tempfile_dir("mcp-bare-tool");
+    fs::write(
+        tmp.join("server.py"),
+        "from mcp.server.fastmcp import FastMCP\n\nmcp = FastMCP('demo')\n\n@mcp.tool\ndef bare_ping() -> str:\n    return 'pong'\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "/mcp/tools/bare_ping", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        body["routes"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|r| r["method"] == "TOOL" && r["path"] == "/mcp/tools/bare_ping")),
+        "{body}"
+    );
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn external_api_rejects_leading_space_empty_method() {
+    let tmp = tempfile_dir("external-api-empty-method");
+    fs::write(
+        tmp.join(".codemap.toml"),
+        "[external_api]\n\" /api/foo\" = \"billing\"\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "expected failure for empty method: {out:?}");
+    fs::remove_dir_all(tmp).unwrap();
+}

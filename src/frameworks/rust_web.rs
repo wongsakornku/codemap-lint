@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use crate::cache::FileCache;
 use crate::discovery::rel_path;
-use crate::frameworks::common::normalize_api_path;
+use crate::frameworks::common::{normalize_api_path, route_service_for};
 use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef};
 use crate::parsers::rust_lang::{is_rust_identifier, RustSource};
 
@@ -397,7 +397,7 @@ impl RustWebAdapter {
         files: &DiscoveredFiles,
         root: &Path,
         cache: &mut FileCache,
-        _config: &ProjectConfig,
+        config: &ProjectConfig,
     ) -> LayerFacts {
         let mut facts = LayerFacts::default();
         if files.rust_files.is_empty() {
@@ -437,7 +437,7 @@ impl RustWebAdapter {
                 return;
             }
             let mut route = RouteDef::new(method, raw_path, norm, rel, line);
-            route.service = "rust_web".into();
+            route.service = route_service_for(rel, config);
             route.handler = handler;
             facts.routes.push(route);
         };

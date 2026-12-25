@@ -279,14 +279,19 @@ pub fn mask_jvm_comments_and_strings(line: &str, in_block_comment: bool) -> (Str
         }
         if in_dq || in_sq {
             if ch == '\\' && i + 1 < n {
+                let next_ch = chars[i + 1];
                 code_chars.push(ch);
-                code_chars.push(chars[i + 1]);
-                bracket_chars.extend([' ', ' ']);
+                code_chars.push(next_ch);
+                for _ in 0..(ch.len_utf8() + next_ch.len_utf8()) {
+                    bracket_chars.push(' ');
+                }
                 i += 2;
                 continue;
             }
             code_chars.push(ch);
-            bracket_chars.push(' ');
+            for _ in 0..ch.len_utf8() {
+                bracket_chars.push(' ');
+            }
             if (in_dq && ch == '"') || (in_sq && ch == '\'') {
                 in_dq = false;
                 in_sq = false;
@@ -745,7 +750,10 @@ pub fn configuration_property_keys(lines: &[String]) -> HashSet<String> {
         if prefix.is_empty() || prefix.contains("${") {
             continue;
         }
-        let tail_end = (m.end() + 800).min(code.len());
+        let mut tail_end = (m.end() + 800).min(code.len());
+        while tail_end > m.end() && !code.is_char_boundary(tail_end) {
+            tail_end -= 1;
+        }
         let Some(declared) = class_name_re().captures(&code[m.end()..tail_end]) else { continue };
         for parts in field_paths(&declared[1], &types, &HashSet::new()) {
             keys.extend(leaf_key_forms(&prefix, &parts));

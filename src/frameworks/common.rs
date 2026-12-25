@@ -215,10 +215,8 @@ fn walk_call_covers_route(node: &TrieNode, segs: &[&str], idx: usize, found: Opt
     let mut found = found;
     let seg = segs[idx];
     if seg == "{}" {
-        for (key, child) in &node.children {
-            if key != "leaf" {
-                found = walk_call_covers_route(child, segs, idx + 1, found);
-            }
+        for child in node.children.values() {
+            found = walk_call_covers_route(child, segs, idx + 1, found);
         }
     } else if let Some(child) = node.children.get(seg) {
         found = walk_call_covers_route(child, segs, idx + 1, found);

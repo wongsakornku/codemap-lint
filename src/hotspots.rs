@@ -22,7 +22,7 @@ pub enum GitDiffOutcome {
 }
 
 pub fn git_change_counts(root: &Path, since_days: u32) -> std::collections::HashMap<String, usize> {
-    let output = run_git(root, &["log", &format!("--since={since_days}.days.ago"), "--name-only", "--pretty=format:"]);
+    let output = run_git(root, &["log", "--relative", &format!("--since={since_days}.days.ago"), "--name-only", "--pretty=format:"]);
     let Some(proc) = output else { return std::collections::HashMap::new() };
     if !proc.status.success() {
         return std::collections::HashMap::new();

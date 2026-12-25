@@ -4,7 +4,7 @@ Framework-specific parsing and wiring details for `codemap-lint`. See the [confi
 
 ## Python + Web
 
-FastAPI (`@app` / `APIRouter` / `include_router` / `add_api_route`), Flask (`Blueprint`), HTML/Jinja2, Vanilla JS, `.env.example`, and `*.sh`.
+FastAPI (`@app` / `APIRouter` / `include_router` / `add_api_route`), Flask (`Blueprint`), Django (`urlpatterns` / `include()` / Django Ninja `@api.get` / `add_router`), HTML/Jinja2, Vanilla JS, `.env.example`, and `*.sh`.
 
 FastAPI mount prefixes can come from source constants, settings class defaults, or arguments passed to a router factory. Settings are read statically from source.
 
@@ -19,6 +19,18 @@ Express routers, Fastify plugins, and Hono sub-apps with static mount prefixes. 
 CodeMap follows Express factories called with the app and Fastify autoload directories declared with a literal path relative to the registration file. Both outline formats show resolved mount prefixes.
 
 Vite `server.proxy` / `preview.proxy` prefixes can downgrade matching requests to info in frontend-only repos (alongside Next.js `rewrites()`). TanStack Start `createFileRoute` server handlers are detected as routes. Client extraction includes generic Axios calls and same-class fetch wrappers with a literal base path.
+
+## SvelteKit
+
+File-based *+server.ts* / *+server.js* endpoints under *routes/* or *src/routes/*, including route groups `(group)` and dynamic params (`[id]`, `[id=int]`, `[[opt]]`). Exported HTTP verb handlers (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`) are matched against client `fetch()` calls.
+
+## tRPC
+
+Extracts procedure definitions from `router({ ... })` / `createTRPCRouter({ ... })` as `/trpc/<namespace>.<procedure>` routes (`.query` -> `GET`, `.mutation` -> `POST`, `.subscription` -> `SUB`) and links client calls (`trpc.*` / `api.*` / `trpcClient.*` with `useQuery` / `useMutation` / `query` / `mutate`) so `--check` catches missing procedures.
+
+## MCP (Model Context Protocol)
+
+Extracts Python (`FastMCP` / `mcp` `@mcp.tool()` and `@mcp.resource()`) and TypeScript/JavaScript (`@modelcontextprotocol/sdk` `server.tool()` / `server.registerTool()` / `server.resource()` / `server.registerResource()`) definitions as `TOOL /mcp/tools/<name>` and `RESOURCE /mcp/resources/<uri>` entries for `--find` and `--outline`.
 
 ## Go
 

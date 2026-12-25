@@ -40,7 +40,7 @@ Traces a symbol, API route, DOM ID, config key, env var, or free-text string acr
 
 - Filter results with `--kind definition`, `--kind caller`, `--kind route`, or `--kind text`. Repeat the flag to combine sections, e.g. `codemap-lint --find '/api/users/[id]' --kind route --kind caller`. When every query is an API path and only `--kind route` is selected, the search skips caller and symbol analysis.
 - Scope results to specific files or directory prefixes with repeatable `--path <PATH>`, e.g. `codemap-lint --find shot-dock --path src --path index.html`. Directory prefixes match on path boundaries (so `--path src` excludes sibling directories sharing the same prefix, like src2).
-- For repeated scans of a project, pass `--parse-cache .cache/codemap-lint` to reuse Go and JS/TS tokens, Python wrapper signatures and HTTP call sites, and cached `LayerFacts`. On POSIX, token and `LayerFacts` entries check file size, modification time, change time, device and inode. Sources within the timestamp race window and sources on other platforms are verified with SHA-256. Tokens built from text already loaded for the current scan and Python analysis entries verify that text snapshot. Cached Python call sites are resolved against the current wrapper signatures. `LayerFacts` are saved only after their initial input snapshot is checked again. Cache writes are atomic without per-file fsync overhead. The first run can take longer. Each run still discovers current files and validates cache entries against the current inputs. Keep the cache local and remove its directory to reclaim space.
+- For repeated scans of a project, pass `--parse-cache .cache/codemap-lint` to reuse Go and JS/TS tokens, Python wrapper signatures and HTTP call sites, and cached `LayerFacts`. On POSIX, token and `LayerFacts` entries check file size, modification time, change time, device and inode. Sources within the timestamp race window and sources on other platforms are verified with BLAKE3. Tokens built from text already loaded for the current scan and Python analysis entries verify that text snapshot. Cached Python call sites are resolved against the current wrapper signatures. `LayerFacts` are saved only after their initial input snapshot is checked again. Cache writes are atomic without per-file fsync overhead. The first run can take longer. Each run still discovers current files and validates cache entries against the current inputs. Keep the cache local and remove its directory to reclaim space.
 - Use `--exact` for whole-word matching and `-s` / `--case-sensitive` for short or uppercase identifiers (e.g. `PORT`).
 - Search for the full name of a JavaScript or TypeScript function or service method to see the API requests extracted inside it. Use `--kind definition --kind caller` to focus on connections, then search for the API path to see matching routes.
 - Use `--root <subdir>` to scope searches to a single subproject inside a monorepo.
@@ -191,7 +191,9 @@ uv pip install .
 
 ## Performance & Benchmarking
 
-`codemap-lint` runs as a compiled native Rust binary with parallel Go/Rust parsing, fast-path JS/TS/Go lexers, SQL keyword pre-filtering, and an optional disk `--parse-cache`.
+`codemap-lint` runs as a compiled native Rust binary with parallel directory discovery and parsing (`rayon`), fast-path JS/TS/Go lexers, SIMD keyword pre-filtering (`aho-corasick` / `memchr`), BLAKE3 content hashing, and an optional disk `--parse-cache`.
+
+Set `CODEMAP_PROFILE=1` to print inclusive stage timing breakdowns to `stderr` (keeping `stdout` clean for `--json`).
 
 Run the built-in synthetic benchmark (300 files, 1,500 routes and fetch calls):
 

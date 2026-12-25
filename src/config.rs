@@ -188,7 +188,7 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
                 None => (signature.as_str(), false, signature.as_str()),
             };
             let target_s = target.as_str().unwrap_or("");
-            if (space && (!method.chars().all(|c| c.is_ascii_alphabetic()) || method != method.to_ascii_uppercase()))
+            if (space && (method.is_empty() || !method.chars().all(|c| c.is_ascii_alphabetic()) || method != method.to_ascii_uppercase()))
                 || !path.starts_with('/')
                 || path.starts_with("//")
                 || path.chars().any(|ch| ch.is_whitespace() || matches!(ch, '?' | '#' | '*'))

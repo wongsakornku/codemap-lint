@@ -1,7 +1,7 @@
 use aho_corasick::AhoCorasick;
 use rayon::prelude::*;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -950,31 +950,28 @@ pub fn extract_html_facts(
         let rel = rel_path(fp, root);
         let lines = cache.shared_lines(fp);
         if fp.ends_with(".vue") {
-            let mut file_facts = LayerFacts::default();
+            let src = cache.read_text(fp);
+            let mut line_facts = extract_single_html_facts(
+                &rel,
+                &src,
+                &lines,
+                &prefixes,
+                &api_patterns,
+                need_full,
+                need_find_or_check,
+                collect_js_defs,
+            );
             if need_find_or_check {
-                let src = cache.read_text(fp);
-                let inline_scripts = {
-                    let mut parser = HtmlParser {
-                        rel: &rel,
-                        templ: false,
-                        facts: &mut file_facts,
-                        api_prefixes: prefixes.clone(),
-                        inline_scripts: HashMap::new(),
-                    };
-                    if html_signal_ac().is_match(&src) || inline_call().is_match(&src) {
-                        parser.feed(&src);
-                    }
-                    parser.inline_scripts
-                };
-                let _ = inline_scripts;
-                file_facts.template_includes.extend(go_template_includes(&src).into_iter().map(|(_, target, lineno)| {
-                    serde_json::json!({"name": target, "file": rel, "line": lineno})
-                }));
                 let script_lines = vue_script_lines(&src);
                 for (key, locs) in extract_js_env_reads(&script_lines.join("\n"), &rel, false) {
-                    file_facts.env_reads.entry(key).or_default().extend(locs);
+                    let entry = line_facts.env_reads.entry(key).or_default();
+                    for loc in locs {
+                        if !entry.contains(&loc) {
+                            entry.push(loc);
+                        }
+                    }
                 }
-                file_facts.api_calls.extend(extract_api_calls_with_patterns(
+                let script_calls = extract_api_calls_with_patterns(
                     &script_lines,
                     &rel,
                     fp,
@@ -985,22 +982,19 @@ pub fn extract_html_facts(
                     None,
                     None,
                     None,
-                ));
+                );
+                let mut seen_calls: HashSet<(String, usize, String, Option<String>)> = line_facts
+                    .api_calls
+                    .iter()
+                    .map(|c| (c.file.clone(), c.line, c.norm.clone(), c.method.clone()))
+                    .collect();
+                for call in script_calls {
+                    let key = (call.file.clone(), call.line, call.norm.clone(), call.method.clone());
+                    if seen_calls.insert(key) {
+                        line_facts.api_calls.push(call);
+                    }
+                }
             }
-            let src_ref = cache.text_ref(fp);
-            let mut line_facts = extract_single_html_facts(
-                &rel,
-                src_ref,
-                &lines,
-                &prefixes,
-                &api_patterns,
-                need_full,
-                need_find_or_check,
-                collect_js_defs,
-            );
-            // Keep Vue script-derived env_reads and api_calls, avoiding duplicate HtmlParser calls.
-            line_facts.env_reads = file_facts.env_reads;
-            line_facts.api_calls = file_facts.api_calls;
             facts.merge(line_facts);
         } else {
             let src = cache.text_ref(fp);

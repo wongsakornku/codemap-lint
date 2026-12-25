@@ -11,14 +11,18 @@ use crate::diff_scope::{DiffScope, outline_counterparts, scope_check};
 use crate::constants::{has_ext, DEFAULT_OUTPUT_LIMIT, HTML_EXTS, JS_EXTS, JS_TS_EXTS, JSP_EXTS, JVM_EXTS, MIN_QUERY_LEN, ROBOT_EXTS, TS_EXTS, VERSION};
 use crate::discovery::{discover_files_with_source_root, find_nested_git_repos, is_robot_artifact, rel_path};
 use crate::frameworks::common::{match_route_methods, normalize_api_path, route_match_key, RouteMatcher};
+use crate::frameworks::django::DjangoAdapter;
 use crate::frameworks::fastapi::FastAPIAdapter;
 use crate::frameworks::flask::FlaskAdapter;
 use crate::frameworks::go_web::GoWebAdapter;
+use crate::frameworks::mcp::McpAdapter;
 use crate::frameworks::nextjs::{nextjs_route_path, NextJSAdapter};
 use crate::frameworks::node_web::{maybe_imports_framework, maybe_raw_http_server, outline_node_routes_with_literals, NodeWebAdapter};
 use crate::frameworks::rust_web::RustWebAdapter;
 use crate::frameworks::spring::SpringBootAdapter;
+use crate::frameworks::sveltekit::SvelteKitAdapter;
 use crate::frameworks::tanstack::TanStackStartAdapter;
+use crate::frameworks::trpc::TrpcAdapter;
 use crate::frameworks::vite::ViteAdapter;
 use crate::graph::{build_call_graph, shortest_path, walk_chain_in_direction};
 use crate::hotspots::{git_change_counts, git_diff_files, GitDiffOutcome};
@@ -82,6 +86,7 @@ impl CodeMapEngine {
             let _p = crate::profile::scope("facts.adapters_py");
             facts.merge(FastAPIAdapter.extract_facts(discovered, &self.root, &mut self.cache, &self.config));
             facts.merge(FlaskAdapter.extract_facts(discovered, &self.root, &mut self.cache, &self.config));
+            facts.merge(DjangoAdapter.extract_facts(discovered, &self.root, &mut self.cache, &self.config));
         }
         if adapters_js {
             let _p = crate::profile::scope("facts.adapters_js");
@@ -89,6 +94,12 @@ impl CodeMapEngine {
             facts.merge(NodeWebAdapter.extract_facts_with(discovered, &self.root, &mut self.cache, &self.config, Some(&mut route_literals), Some(&mut hono_files)));
             facts.merge(ViteAdapter.extract_facts_with(discovered, &self.root, &mut self.cache, &self.config, Some(&mut route_literals)));
             facts.merge(TanStackStartAdapter.extract_facts_with(discovered, &self.root, &mut self.cache, &self.config, Some(&mut route_literals)));
+            facts.merge(SvelteKitAdapter.extract_facts(discovered, &self.root, &mut self.cache, &self.config));
+            facts.merge(TrpcAdapter.extract_facts(discovered, &self.root, &mut self.cache, &self.config));
+        }
+        if adapters_py || adapters_js {
+            let _p = crate::profile::scope("facts.adapter_mcp");
+            facts.merge(McpAdapter.extract_facts(discovered, &self.root, &mut self.cache, &self.config));
         }
         if !discovered.java_files.is_empty() || !discovered.spring_config_files.is_empty() {
             let _p = crate::profile::scope("facts.adapter_spring");
@@ -1326,10 +1337,14 @@ impl CodeMapEngine {
         let mut detected = Vec::new();
         if FastAPIAdapter.detect(&discovered, &mut self.cache) { detected.push("fastapi"); }
         if FlaskAdapter.detect(&discovered, &mut self.cache) { detected.push("flask"); }
+        if DjangoAdapter.detect(&discovered, &mut self.cache) { detected.push("django"); }
         if NextJSAdapter.detect(&discovered, &mut self.cache) { detected.push("nextjs"); }
         if NodeWebAdapter.detect(&discovered, &mut self.cache) { detected.push("node_web"); }
         if ViteAdapter.detect(&discovered, &mut self.cache) { detected.push("vite"); }
         if TanStackStartAdapter.detect(&discovered, &mut self.cache) { detected.push("tanstack"); }
+        if SvelteKitAdapter.detect(&discovered, &self.root) { detected.push("sveltekit"); }
+        if TrpcAdapter.detect(&discovered, &mut self.cache) { detected.push("trpc"); }
+        if McpAdapter.detect(&discovered, &mut self.cache) { detected.push("mcp"); }
         if SpringBootAdapter.detect(&discovered, &mut self.cache) { detected.push("spring"); }
         if GoWebAdapter.detect(&discovered, &mut self.cache) { detected.push("go_web"); }
         if RustWebAdapter.detect(&discovered, &mut self.cache) { detected.push("rust_web"); }

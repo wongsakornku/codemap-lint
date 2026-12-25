@@ -97,14 +97,14 @@ pub fn ts_def(line: &str) -> String {
     ts_method_def(line)
 }
 
-fn paren_expr_end(lines: &[String], start_idx: usize, col_after_arrow: usize) -> usize {
+fn paren_expr_end(lines: &[String], start_idx: usize, byte_after_arrow: usize) -> usize {
     let mut depth = 0i32;
     let mut seen_open = false;
     for idx in start_idx..lines.len() {
         let segment = if idx == start_idx {
-            lines[idx].chars().skip(col_after_arrow).collect::<String>()
+            lines[idx].get(byte_after_arrow..).unwrap_or("")
         } else {
-            lines[idx].clone()
+            lines[idx].as_str()
         };
         for ch in segment.chars() {
             if ch == '(' {
@@ -134,14 +134,14 @@ pub fn match_multiline_ts_arrow(lines: &[String], start_idx: usize) -> Option<(S
         } else {
             (lines[j].as_str(), 0)
         };
-        for (col, ch) in seg.chars().enumerate() {
+        for (byte_idx, ch) in seg.char_indices() {
             if ch == '(' {
                 depth += 1;
             } else if ch == ')' {
                 depth -= 1;
                 if depth == 0 {
                     end_param_idx = Some(j);
-                    close_col = offset + col;
+                    close_col = offset + byte_idx;
                     break;
                 }
             }
