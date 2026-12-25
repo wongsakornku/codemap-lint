@@ -90,8 +90,8 @@ fn exported_http_handlers(js: &JsSource) -> Vec<(String, String, usize)> {
                     js.tokens.get(i + 2).map(|t| t.line).unwrap_or(0),
                 ));
             }
-        } else if next == "{" {
-            if let Some(&close) = js.closes.get(&(i + 1)) {
+        } else if next == "{"
+            && let Some(&close) = js.closes.get(&(i + 1)) {
                 let mut pos = i + 2;
                 while pos < close {
                     let sym = js.text(pos);
@@ -121,7 +121,6 @@ fn exported_http_handlers(js: &JsSource) -> Vec<(String, String, usize)> {
                     }
                 }
             }
-        }
     }
     found
 }

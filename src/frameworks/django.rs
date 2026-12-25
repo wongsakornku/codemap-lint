@@ -303,8 +303,8 @@ impl DjangoAdapter {
                 let mut calls = Vec::new();
                 walk_calls(&module.suite, &mut calls);
                 for call in calls {
-                    if call_name(&call.func) == "add_router" && call.args.len() >= 2 {
-                        if let Some(pref) = const_str(&call.args[0]) {
+                    if call_name(&call.func) == "add_router" && call.args.len() >= 2
+                        && let Some(pref) = const_str(&call.args[0]) {
                             let target = extract_view_name(&call.args[1]);
                             let var_name = target.rsplit('.').next().unwrap_or(&target).to_string();
                             let resolved_rel = if let Some((head, _)) = target.split_once('.') {
@@ -334,7 +334,6 @@ impl DjangoAdapter {
                                     .push(pref.to_string());
                             }
                         }
-                    }
                 }
             }
             for fp in &ninja_files {

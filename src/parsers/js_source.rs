@@ -24,6 +24,15 @@ fn regex_literal_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"/[^/*\n](?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\\[\n])*/[A-Za-z]*"#).unwrap())
 }
 
+pub const JS_CONTROL: &[&str] = &[
+    "if", "for", "while", "switch", "catch", "else", "with", "function", "return", "throw", "new",
+    "typeof", "delete", "await", "yield", "try", "finally", "do",
+];
+pub const JS_SKIP_PREFIXES: &[&str] = &[
+    "return ", "return;", "import ", "if ", "if(", "for ", "for(", "while ", "while(", "throw ",
+    "await ", "else ", "else{", "case ",
+];
+
 const REGEX_KEYWORDS: &[&str] = &["return", "throw", "case", "yield", "await", "typeof", "void", "delete"];
 const REGEX_PREFIX_CHARS: &str = "([{:;,=!?&|+-*%^~";
 
@@ -133,12 +142,11 @@ impl JsSource {
                 "[" => stack.push((']', index)),
                 "{" => stack.push(('}', index)),
                 other => {
-                    if let Some((closer, open_idx)) = stack.last().copied() {
-                        if other.chars().next() == Some(closer) && other.len() == 1 {
+                    if let Some((closer, open_idx)) = stack.last().copied()
+                        && other.starts_with(closer) && other.len() == 1 {
                             stack.pop();
                             closes.insert(open_idx, index);
                         }
-                    }
                 }
             }
             tokens.push(Token {
@@ -173,6 +181,17 @@ impl JsSource {
         self.words(start, end) == expected
     }
 
+    pub fn words_eq_at(&self, start: isize, end: isize, expected: &[&str]) -> bool {
+        let len = self.tokens.len() as isize;
+        let s = if start < 0 { (len + start).max(0) } else { start.min(len) };
+        let e = if end < 0 { (len + end).max(0) } else { end.min(len) };
+        if s >= e {
+            expected.is_empty()
+        } else {
+            self.words(s as usize, e as usize) == expected
+        }
+    }
+
     pub fn properties(&self, opening: usize) -> HashMap<String, (usize, usize)> {
         let mut out = HashMap::new();
         if self.text(opening) != "{" {
@@ -190,11 +209,10 @@ impl JsSource {
     pub fn literal_require(&self, start: usize, end: usize) -> Option<String> {
         if self.words(start, start + 2) == ["require", "("] && self.closes.get(&(start + 1)).copied() == Some(end.saturating_sub(1)) {
             let args = self.parts(start + 1);
-            if args.len() == 1 {
-                if let Some(module) = self.literal(args[0], false) {
+            if args.len() == 1
+                && let Some(module) = self.literal(args[0], false) {
                     return module.literal(false);
                 }
-            }
         }
         None
     }
@@ -221,13 +239,11 @@ impl JsSource {
 
     pub fn literal(&self, span: (usize, usize), template: bool) -> Option<&Token> {
         let (start, end) = span;
-        if end == start + 1 {
-            if let Some(tok) = self.tokens.get(start) {
-                if tok.literal(template).is_some() {
+        if end == start + 1
+            && let Some(tok) = self.tokens.get(start)
+                && tok.literal(template).is_some() {
                     return Some(tok);
                 }
-            }
-        }
         None
     }
 
@@ -272,11 +288,10 @@ impl JsSource {
                 } else if self.text(end) == "*" && self.text(end + 1) == "as" {
                     end += 3;
                 }
-                if self.text(end) == "from" {
-                    if let Some(module) = self.literal((end + 1, end + 2), false) {
+                if self.text(end) == "from"
+                    && let Some(module) = self.literal((end + 1, end + 2), false) {
                         out.extend(self.collect_bindings(start, end, &module.literal(false).unwrap_or_default(), "as", "default"));
                     }
-                }
             } else if !esm_only && matches!(token.text.as_str(), "const" | "let" | "var") {
                 start_require(self, index, &mut out);
             }
@@ -336,8 +351,8 @@ fn start_require(js: &JsSource, index: usize, out: &mut Vec<ModuleBinding>) {
     }
     if js.text(assign) == "=" && js.text(assign + 1) == "require" && js.text(assign + 2) == "(" {
         let args = js.parts(assign + 2);
-        if args.len() == 1 {
-            if let Some(module) = js.literal(args[0], false) {
+        if args.len() == 1
+            && let Some(module) = js.literal(args[0], false) {
                 let close = js.closes.get(&(assign + 2)).copied().unwrap_or(assign + 2);
                 let member = if js.text(close + 1) == "." {
                     js.text(close + 2).to_string()
@@ -346,7 +361,6 @@ fn start_require(js: &JsSource, index: usize, out: &mut Vec<ModuleBinding>) {
                 };
                 out.extend(js.collect_bindings(start, end, &module.literal(false).unwrap_or_default(), ":", &member));
             }
-        }
     }
     let _ = end;
 }
@@ -387,11 +401,10 @@ pub fn resolve_module(rel: &str, specifier: &str, sources: &HashSet<String>) -> 
 }
 
 fn split_ext(path: &str) -> (&str, &str) {
-    if let Some(idx) = path.rfind('.') {
-        if !path[idx..].contains('/') {
+    if let Some(idx) = path.rfind('.')
+        && !path[idx..].contains('/') {
             return (&path[..idx], &path[idx..]);
         }
-    }
     (path, "")
 }
 

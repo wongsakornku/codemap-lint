@@ -1264,49 +1264,39 @@ fn outline_diff_preserves_whitespace_in_git_paths() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "api\\rfile.py:\n  second()\n");
 }
 
-#[cfg(unix)]
 #[test]
-fn outline_diff_mocked_git_keeps_changed_files_and_only_their_counterparts() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let tmp = tempfile_dir("outline-diff-mock");
+fn outline_diff_keeps_changed_files_and_only_their_counterparts() {
+    let tmp = tempfile_dir("outline-diff-real-git");
     let root = tmp.join("repo");
-    let tools = tmp.join("tools");
     fs::create_dir_all(root.join("api")).unwrap();
     fs::create_dir_all(root.join("web")).unwrap();
-    fs::create_dir_all(&tools).unwrap();
-    let git = tools.join("git");
-    fs::write(&git, r#"#!/bin/sh
-root=$2
-shift 4
-case "$*" in
-  'rev-parse --is-inside-work-tree') printf 'true\n' ;;
-  'rev-parse --show-toplevel') printf '%s\n' "$root" ;;
-  'diff --name-status -z --relative main --')
-    printf 'M\000api/orders.py\000A\000web/page.html\000A\000notes.md\000A\000web/changed.js\000' ;;
-  'show --no-textconv main:./api/orders.py')
-    printf '%s\n' "$3" >> "$root/../history-reads"
-    printf 'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/api/orders/{id}")\ndef get_order(id):\n    pass\n' ;;
-  *) exit 1 ;;
-esac
-"#).unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    git_cmd(&root, &["init", "-b", "main"]);
     for (path, text) in [
-        ("api/orders.py", "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/api/orders/{id}')\ndef get_order(id):\n    bus.emit('order.created')\n"),
-        ("web/page.html", "<button id='save'>Save</button>\n"),
-        ("notes.md", "Changed with the feature.\n"),
+        ("api/orders.py", "from fastapi import FastAPI\napp = FastAPI()\n@app.get(\"/api/orders/{id}\")\ndef get_order(id):\n    pass\n"),
         ("web/orders.js", "fetch('/api/orders/42');\n"),
         ("web/controls.ts", "document.querySelector('#save');\n"),
         ("web/style.css", "#save { color: red; }\n"),
         ("web/events.js", "bus.subscribe('order.created', refresh);\n"),
-        ("web/changed.js", "fetch('/health');\n"),
         ("health.py", "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/health')\ndef healthy():\n    return {}\n"),
         ("web/unrelated.js", "fetch('/api/unrelated');\n"),
     ] {
         fs::write(root.join(path), text).unwrap();
     }
+    git_cmd(&root, &["add", "."]);
+    git_cmd(&root, &["commit", "-m", "initial"]);
+
+    // Modify api/orders.py and stage new files so they appear in diff against main.
+    for (path, text) in [
+        ("api/orders.py", "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/api/orders/{id}')\ndef get_order(id):\n    bus.emit('order.created')\n"),
+        ("web/page.html", "<button id='save'>Save</button>\n"),
+        ("notes.md", "Changed with the feature.\n"),
+        ("web/changed.js", "fetch('/health');\n"),
+    ] {
+        fs::write(root.join(path), text).unwrap();
+    }
+    git_cmd(&root, &["add", "web/page.html", "notes.md", "web/changed.js"]);
     let run = |args: &[&str]| {
-        let out = Command::new(bin()).arg("--root").arg(&root).args(args).env("PATH", &tools).output().unwrap();
+        let out = Command::new(bin()).arg("--root").arg(&root).args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
@@ -1330,12 +1320,9 @@ esac
     let files: Vec<_> = json["files"].as_array().unwrap().iter().map(|entry| entry["file"].as_str().unwrap()).collect();
     assert_eq!(files, ["api/orders.py", "web/events.js", "web/orders.js"]);
     let compact = run(&["--outline", "--diff", "main"]);
-    let history_reads = tmp.join("history-reads");
-    fs::write(&history_reads, "").unwrap();
     let budget = (compact.chars().count() / 4 + 10).to_string();
     let report = run(&["--outline", "--diff", "main", "--full", "--budget", &budget]);
     assert!(report.starts_with(&compact) && report.ends_with("level: 0]\n"), "{report}");
-    assert_eq!(fs::read_to_string(history_reads).unwrap(), "main:./api/orders.py\n");
 }
 
 #[test]

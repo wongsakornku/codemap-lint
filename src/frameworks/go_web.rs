@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use crate::cache::FileCache;
 use crate::constants::HTTP_VERBS;
 use crate::discovery::rel_path;
-use crate::frameworks::common::{join_url_prefix, normalize_api_path, route_service_for};
+use crate::frameworks::common::{join_url_prefix, normalize_api_path, posix_dirname, route_service_for};
 use crate::models::{DiscoveredFiles, GoCall, LayerFacts, Location, ProjectConfig, RouteDef};
 use crate::parsers::go_lang::{is_go_identifier, GoSource};
 
@@ -76,13 +76,6 @@ fn with_prefix(prefix: &str, path: &str) -> String {
         return if prefix.is_empty() { "/".into() } else { prefix.to_string() };
     }
     format!("{}/{}", prefix.trim_end_matches('/'), path.trim_start_matches('/'))
-}
-
-fn posix_dirname(path: &str) -> String {
-    match path.rsplit_once('/') {
-        Some((dir, _)) => dir.to_string(),
-        None => String::new(),
-    }
 }
 
 fn posix_relpath(path: &str, start: &str) -> String {
@@ -238,8 +231,8 @@ impl GoWebFile {
             .collect();
         let mut local_imports = HashMap::new();
         for item in &go.imports {
-            if item.alias != "_" && item.alias != "." {
-                if let Some(pkg) = packages.get(&item.path) {
+            if item.alias != "_" && item.alias != "."
+                && let Some(pkg) = packages.get(&item.path) {
                     let alias = if item.explicit_alias {
                         item.alias.clone()
                     } else {
@@ -247,7 +240,6 @@ impl GoWebFile {
                     };
                     local_imports.insert(alias, pkg.clone());
                 }
-            }
         }
         let declarations = go
             .declarations()
@@ -316,11 +308,10 @@ impl GoWebFile {
         if self.go.text(parameters) == "[" {
             parameters = self.go.closes.get(&parameters).copied().unwrap_or(parameters) + 1;
         }
-        if self.go.text(parameters) == "(" {
-            if let Some(body) = self.go.function_body(parameters) {
+        if self.go.text(parameters) == "("
+            && let Some(body) = self.go.function_body(parameters) {
                 return Some((parameters, body));
             }
-        }
         None
     }
 
@@ -574,11 +565,10 @@ impl GoWebFile {
         for (argument, (start, end)) in self.go.parts(opening).into_iter().enumerate() {
             if matches!(self.lookup(self.go.text(start)), Some(Binding::Router(_))) {
                 let (router, stop) = self.value(start);
-                if let Some(Binding::Router(router)) = router {
-                    if stop == end {
+                if let Some(Binding::Router(router)) = router
+                    && stop == end {
                         self.registrations.push(Registration { function: function.clone(), argument, router });
                     }
-                }
             }
         }
     }
@@ -607,13 +597,12 @@ impl GoWebFile {
                     let function = decl.as_ref().map(|d| GoFunction { package: self.package.clone(), name: d.name.clone() });
                     if !self.parameters.contains_key(&body) {
                         let mut bindings = self.parameter_bindings(parameters, function.as_ref());
-                        if let Some(decl) = &decl {
-                            if decl.kind == "method" {
+                        if let Some(decl) = &decl
+                            && decl.kind == "method" {
                                 let name = self.go.text(i + 2).to_string();
                                 let recv = decl.name.split('.').next().unwrap_or("").to_string();
                                 bindings.insert(name, Some(Binding::Resource(Resource { package: self.package.clone(), name: recv })));
                             }
-                        }
                         self.parameters.insert(body, bindings);
                     }
                     self.functions.push((self.go.closes[&body], function));
@@ -670,11 +659,10 @@ impl GoWebFile {
         }
         if end == start + 3 {
             let words = self.go.words(start, end);
-            if words.len() == 3 && words[1] == "." && words[2].starts_with("Method") {
-                if matches!(self.imports.get(words[0]).map(|s| s.as_str()), Some("http" | "fiber")) {
+            if words.len() == 3 && words[1] == "." && words[2].starts_with("Method")
+                && matches!(self.imports.get(words[0]).map(|s| s.as_str()), Some("http" | "fiber")) {
                     return words[2][6..].to_uppercase();
                 }
-            }
         }
         String::new()
     }
@@ -706,8 +694,8 @@ impl GoWebFile {
             let handler_index = if method == "Route" { 1 } else { 0 };
             if path.is_some() && args.len() > handler_index {
                 let func = args[handler_index].0;
-                if self.go.text(func) == "func" {
-                    if let Some((parameters, body)) = self.signature(func) {
+                if self.go.text(func) == "func"
+                    && let Some((parameters, body)) = self.signature(func) {
                         let callback_receiver = self.go.text(parameters + 1).to_string();
                         let mut bindings = HashMap::new();
                         bindings.insert(
@@ -719,7 +707,6 @@ impl GoWebFile {
                         );
                         self.parameters.insert(body, bindings);
                     }
-                }
             }
             return;
         }
@@ -728,18 +715,16 @@ impl GoWebFile {
             let path = self.go.string(args[0].0, args[0].1);
             let (start, end) = args[1];
             if let Some(path) = path {
-                if let Some((callee, opening_call)) = self.callee(start) {
-                    if self.go.closes.get(&opening_call).copied() == Some(end.saturating_sub(1)) {
+                if let Some((callee, opening_call)) = self.callee(start)
+                    && self.go.closes.get(&opening_call).copied() == Some(end.saturating_sub(1)) {
                         self.mounts.push(Mount { router, path, target: MountTarget::Function(callee) });
                         return;
                     }
-                }
                 let (target, stop) = self.value(start);
-                if let Some(Binding::Router(target)) = target {
-                    if stop == end {
+                if let Some(Binding::Router(target)) = target
+                    && stop == end {
                         self.mounts.push(Mount { router, path, target: MountTarget::Router(target.owner) });
                     }
-                }
             }
             return;
         }
@@ -751,8 +736,8 @@ impl GoWebFile {
             if method != "Handle" && method != "HandleFunc" {
                 return;
             }
-            if let Some(pattern) = self.go.string(args[0].0, args[0].1) {
-                if let Some(caps) = http_pattern_re().captures(pattern.trim()) {
+            if let Some(pattern) = self.go.string(args[0].0, args[0].1)
+                && let Some(caps) = http_pattern_re().captures(pattern.trim()) {
                     let verb = caps.name("method").map(|m| m.as_str().to_string()).unwrap_or_else(|| "ANY".into());
                     let mut path = caps.name("path").map(|m| m.as_str().to_string()).unwrap_or_default();
                     if let Some(stripped) = path.strip_suffix("{$}") {
@@ -761,7 +746,6 @@ impl GoWebFile {
                     let handler = self.handler(&args, 0);
                     self.routes.entry(router.owner).or_default().push(Endpoint { method: verb, path, line, handler });
                 }
-            }
             return;
         }
         if matches!(
@@ -790,8 +774,8 @@ impl GoWebFile {
         } else {
             return;
         }
-        if args.len() > path_arg {
-            if let Some(path) = self.go.string(args[path_arg].0, args[path_arg].1) {
+        if args.len() > path_arg
+            && let Some(path) = self.go.string(args[path_arg].0, args[path_arg].1) {
                 let path = with_prefix(&router.prefix, &path);
                 let handler = self.handler(&args, path_arg);
                 for verb in verbs {
@@ -805,7 +789,6 @@ impl GoWebFile {
                     }
                 }
             }
-        }
     }
 }
 
@@ -909,15 +892,14 @@ impl GoWebAdapter {
         }
 
         for registration in registrations {
-            if let Some(target) = parameters.get(&(registration.function.clone(), registration.argument)) {
-                if target.framework == registration.router.framework {
+            if let Some(target) = parameters.get(&(registration.function.clone(), registration.argument))
+                && target.framework == registration.router.framework {
                     mounts.push(Mount {
                         router: registration.router,
                         path: String::new(),
                         target: MountTarget::Router(target.owner.clone()),
                     });
                 }
-            }
         }
 
         let mut children: HashMap<RouterId, Vec<(RouterId, String)>> = HashMap::new();

@@ -22,22 +22,19 @@ fn flask_dec_re() -> &'static Regex {
 
 pub fn flask_route_label_from_decorators(decorators: &[Expr]) -> String {
     for dec in decorators {
-        if let Expr::Call(call) = dec {
-            if let Expr::Attribute(attr) = call.func.as_ref() {
+        if let Expr::Call(call) = dec
+            && let Expr::Attribute(attr) = call.func.as_ref() {
                 let verb = ident(&attr.attr).to_ascii_lowercase();
                 let path = call.args.first().and_then(const_str).or_else(|| kw_str(call, "rule"));
-                if verb == "route" {
-                    if let Some(p) = path {
+                if verb == "route"
+                    && let Some(p) = path {
                         return format!("{} {p}", methods_kw(call, "GET"));
                     }
-                }
-                if FLASK_VERBS.contains(&verb.as_str()) {
-                    if let Some(p) = path {
+                if FLASK_VERBS.contains(&verb.as_str())
+                    && let Some(p) = path {
                         return format!("{} {p}", verb.to_ascii_uppercase());
                     }
-                }
             }
-        }
     }
     String::new()
 }
@@ -76,8 +73,8 @@ impl FlaskAdapter {
             let mut bps = HashMap::new();
             for stmt in &module.suite {
                 let Stmt::Assign(a) = stmt else { continue };
-                if let Expr::Call(call) = a.value.as_ref() {
-                    if call_name(&call.func) == "Blueprint" {
+                if let Expr::Call(call) = a.value.as_ref()
+                    && call_name(&call.func) == "Blueprint" {
                         let pref = kw_str(call, "url_prefix").unwrap_or("").trim_end_matches('/').to_string();
                         for t in &a.targets {
                             if let Expr::Name(n) = t {
@@ -85,7 +82,6 @@ impl FlaskAdapter {
                             }
                         }
                     }
-                }
             }
             if !bps.is_empty() {
                 file_bps.insert(rel, bps);
@@ -121,11 +117,10 @@ impl FlaskAdapter {
                         }
                     }
                     Expr::Attribute(a) => {
-                        if let Expr::Name(n) = a.value.as_ref() {
-                            if let Some(trel) = mod_aliases.get(ident(&n.id)) {
+                        if let Expr::Name(n) = a.value.as_ref()
+                            && let Some(trel) = mod_aliases.get(ident(&n.id)) {
                                 reg_prefixes.entry((trel.clone(), ident(&a.attr).to_string())).or_default().push(reg_pref);
                             }
-                        }
                     }
                     _ => {}
                 }

@@ -144,11 +144,10 @@ impl RouteMatcher {
                 found = walk_call_covers_route(trie, &segs, 0, found);
             }
         }
-        if norm_has_param && !exact_found {
-            if let Some(trie) = self.static_tries.get(&n_segs) {
+        if norm_has_param && !exact_found
+            && let Some(trie) = self.static_tries.get(&n_segs) {
                 found = walk_call_covers_route(trie, &segs, 0, found);
             }
-        }
         for (rs, minimum, ms) in &self.catch_alls {
             if n_segs < *minimum {
                 continue;
@@ -193,11 +192,10 @@ fn walk_route_covers_call(node: &TrieNode, segs: &[&str], idx: usize, found: Opt
     if let Some(child) = node.children.get(seg) {
         found = walk_route_covers_call(child, segs, idx + 1, found);
     }
-    if seg != "{}" {
-        if let Some(child) = node.children.get("{}") {
+    if seg != "{}"
+        && let Some(child) = node.children.get("{}") {
             found = walk_route_covers_call(child, segs, idx + 1, found);
         }
-    }
     found
 }
 
@@ -268,6 +266,17 @@ pub fn build_module_map(py_files: &[String], root: &std::path::Path) -> HashMap<
         module_to_rel.entry(stem).or_insert(rel);
     }
     module_to_rel
+}
+
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+pub fn posix_dirname(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, _)) => dir.to_string(),
+        None => String::new(),
+    }
 }
 
 pub fn route_service_for(rel: &str, config: &ProjectConfig) -> String {

@@ -92,11 +92,10 @@ pub fn rel_path(path: &str, root: &Path) -> String {
     } else {
         format!("{root_s}{}", std::path::MAIN_SEPARATOR)
     };
-    if let Some(rel) = path.strip_prefix(&prefix) {
-        if !rel.contains("..") && !rel.contains("//") {
+    if let Some(rel) = path.strip_prefix(&prefix)
+        && !rel.contains("..") && !rel.contains("//") {
             return rel.replace('\\', "/");
         }
-    }
     pathdiff_rel(path, root)
 }
 
@@ -294,7 +293,7 @@ impl CompiledIgnoreLayer {
                 line = line[1..].to_string();
             }
             let pat = glob_to_regex_str(&line);
-            let safe_pat = if Regex::new(&pat).is_ok() { pat } else { "^$".to_string() };
+            let safe_pat = if regex_syntax_ok(&pat) { pat } else { "^$".to_string() };
             if !anchored {
                 unanchored_pats.push(safe_pat.clone());
                 unanchored_indices.push(idx);
@@ -459,11 +458,10 @@ impl GitIgnoreMatcher {
 
     pub(crate) fn read_dir_layer(&self, dir_path: &Path, dir_rel: &str) -> Option<Arc<CompiledIgnoreLayer>> {
         let mut raw_lines = Vec::new();
-        if dir_rel.is_empty() {
-            if let Some(exclude_path) = git_info_exclude_path(dir_path) {
+        if dir_rel.is_empty()
+            && let Some(exclude_path) = git_info_exclude_path(dir_path) {
                 raw_lines.extend(Self::read_ignore_lines(&exclude_path));
             }
-        }
         let ignore_path = dir_path.join(".gitignore");
         if self.allows_source(&ignore_path) {
             raw_lines.extend(Self::read_ignore_lines(&ignore_path));
@@ -529,18 +527,94 @@ impl GitIgnoreMatcher {
             if is_dir && (path_rel == pattern.path || path_rel.starts_with(&pattern.path_slash)) {
                 return true;
             }
-            if let Some((ref prefix, ref prefix_slash)) = pattern.globstar_prefix {
-                if path_rel == prefix || path_rel.starts_with(prefix_slash) {
+            if let Some((ref prefix, ref prefix_slash)) = pattern.globstar_prefix
+                && (path_rel == prefix || path_rel.starts_with(prefix_slash)) {
                     return true;
                 }
-            }
         }
         false
     }
 }
 
+fn regex_syntax_ok(pat: &str) -> bool {
+    // Only validate with Regex::new when pattern contains a character class,
+    // since glob_to_regex_str escapes all other regex metacharacters.
+    !pat.contains('[') || Regex::new(pat).is_ok()
+}
+
 fn fnmatch(name: &str, pat: &str) -> bool {
-    glob_to_regex(pat).is_match(name)
+    // Fast byte-wise glob matcher supporting *, **, **/, and ? for ASCII paths.
+    if pat.contains('[') || !name.is_ascii() || !pat.is_ascii() {
+        return glob_to_regex(pat).is_match(name);
+    }
+    fn match_bytes(n: &[u8], p: &[u8]) -> bool {
+        let (mut ni, mut pi) = (0usize, 0usize);
+        let mut star_pi: Option<usize> = None;
+        let mut star_ni = 0usize;
+        let mut star_cross_slash = false;
+        while ni < n.len() {
+            if pi < p.len() {
+                if p[pi] == b'*' {
+                    if pi + 1 < p.len() && p[pi + 1] == b'*' {
+                        if pi + 2 < p.len() && p[pi + 2] == b'/' {
+                            let rest = &p[pi + 3..];
+                            if match_bytes(&n[ni..], rest) {
+                                return true;
+                            }
+                            for slash in memchr::memchr_iter(b'/', &n[ni..]) {
+                                if match_bytes(&n[ni + slash + 1..], rest) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }
+                        while pi < p.len() && p[pi] == b'*' {
+                            pi += 1;
+                        }
+                        star_pi = Some(pi);
+                        star_ni = ni;
+                        star_cross_slash = true;
+                        continue;
+                    }
+                    star_pi = Some(pi + 1);
+                    star_ni = ni;
+                    star_cross_slash = false;
+                    pi += 1;
+                    continue;
+                }
+                if p[pi] == b'?' {
+                    if n[ni] != b'/' {
+                        ni += 1;
+                        pi += 1;
+                        continue;
+                    }
+                } else if p[pi] == n[ni] {
+                    ni += 1;
+                    pi += 1;
+                    continue;
+                }
+            }
+            if let Some(sp) = star_pi
+                && (star_cross_slash || n[star_ni] != b'/') {
+                    star_ni += 1;
+                    ni = star_ni;
+                    pi = sp;
+                    continue;
+                }
+            return false;
+        }
+        while pi < p.len() {
+            if p[pi] == b'*' {
+                pi += 1;
+            } else if pi + 2 < p.len() && p[pi] == b'*' && p[pi + 1] == b'*' && p[pi + 2] == b'/' {
+                pi += 3;
+            } else {
+                break;
+            }
+        }
+        pi == p.len()
+    }
+    match_bytes(name.as_bytes(), pat.as_bytes())
 }
 
 fn is_test_py(rel: &str) -> bool {
@@ -721,13 +795,12 @@ fn walk_dir(
         .collect();
     let has_gitignore = !cur_rel.is_empty() && entries.iter().any(|(n, _)| n == ".gitignore");
     let mut owned_layers: Option<Vec<Arc<CompiledIgnoreLayer>>> = None;
-    if has_gitignore {
-        if let Some(local) = matcher.read_dir_layer(dir_path, cur_rel) {
+    if has_gitignore
+        && let Some(local) = matcher.read_dir_layer(dir_path, cur_rel) {
             let mut combined = active_layers.to_vec();
             combined.push(local);
             owned_layers = Some(combined);
         }
-    }
     let layers: &[Arc<CompiledIgnoreLayer>] = owned_layers.as_deref().unwrap_or(active_layers);
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -769,11 +842,10 @@ fn walk_dir(
         if !is_file || name == ".git" {
             continue;
         }
-        if matcher.is_ignored(&rel, false, Some(layers), true) {
-            if !is_spring_config(&name) || matcher.is_excluded(&rel, false) {
+        if matcher.is_ignored(&rel, false, Some(layers), true)
+            && (!is_spring_config(&name) || matcher.is_excluded(&rel, false)) {
                 continue;
             }
-        }
         if IGNORED_TEMP_SUFFIXES.iter().any(|s| name.ends_with(s)) || name.ends_with('~') {
             continue;
         }

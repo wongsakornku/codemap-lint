@@ -179,21 +179,18 @@ fn add_route_loop() -> &'static Regex {
 
 pub fn fastapi_route_label_from_decorators(decorators: &[Expr]) -> String {
     for dec in decorators {
-        if let Expr::Call(call) = dec {
-            if let Expr::Attribute(attr) = call.func.as_ref() {
+        if let Expr::Call(call) = dec
+            && let Expr::Attribute(attr) = call.func.as_ref() {
                 let verb = ident(&attr.attr).to_ascii_lowercase();
-                if FASTAPI_VERBS.contains(&verb.as_str()) {
-                    if let Some(p) = call.args.first().and_then(const_str) {
+                if FASTAPI_VERBS.contains(&verb.as_str())
+                    && let Some(p) = call.args.first().and_then(const_str) {
                         return format!("{} {p}", verb.to_ascii_uppercase());
                     }
-                }
-                if verb == "api_route" {
-                    if let Some(p) = call.args.first().and_then(const_str) {
+                if verb == "api_route"
+                    && let Some(p) = call.args.first().and_then(const_str) {
                         return format!("{} {p}", methods_kw(call, "GET"));
                     }
-                }
             }
-        }
     }
     String::new()
 }
@@ -463,8 +460,8 @@ impl FastAPIAdapter {
         for (fp, has_decorator, has_add_api) in &dec_candidates {
             let rel = rel_path(fp, root);
             let svc = route_service_for(&rel, config);
-            if *has_decorator {
-                if let Some(module) = cache.parse_ast(fp) {
+            if *has_decorator
+                && let Some(module) = cache.parse_ast(fp) {
                     let routers = file_routers.get(&rel).cloned().unwrap_or_default();
                     let flask_owners = constructor_receivers(&module.suite, &["Flask", "Blueprint"]);
                     let factory_prefixes: HashMap<_, _> = factories.iter()
@@ -531,7 +528,6 @@ impl FastAPIAdapter {
                         }
                     });
                 }
-            }
             if *has_add_api {
                 facts.routes.extend(scan_add_api_routes(fp, &rel, &svc, cache));
             }

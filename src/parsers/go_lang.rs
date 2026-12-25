@@ -182,12 +182,11 @@ impl GoSource {
                 "[" => stack.push((']', index)),
                 "{" => stack.push(('}', index)),
                 other => {
-                    if let Some((closer, open_idx)) = stack.last().copied() {
-                        if other.len() == 1 && other.starts_with(closer) {
+                    if let Some((closer, open_idx)) = stack.last().copied()
+                        && other.len() == 1 && other.starts_with(closer) {
                             stack.pop();
                             closes.insert(open_idx, index);
                         }
-                    }
                 }
             }
         }
@@ -536,9 +535,12 @@ pub fn find_go_symbols(
         }
         for item in &go.imports {
             let last = item.path.rsplit('/').next().unwrap_or(&item.path);
-            if item.alias != "_" && item.alias != "." && matches(&[item.path.as_str(), item.alias.as_str(), last]) {
-                add("imports", &item.path, &rel, item.line, &[("alias", item.alias.clone())], &mut imports, &mut seen, covered);
-            } else if matches(&[item.path.as_str()]) {
+            let matched = if item.alias != "_" && item.alias != "." {
+                matches(&[item.path.as_str(), item.alias.as_str(), last])
+            } else {
+                matches(&[item.path.as_str()])
+            };
+            if matched {
                 add("imports", &item.path, &rel, item.line, &[("alias", item.alias.clone())], &mut imports, &mut seen, covered);
             }
         }

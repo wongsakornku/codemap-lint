@@ -210,7 +210,8 @@ pub fn parse_robot(lines: &[String]) -> RobotSource {
     let mut section = String::new();
     let mut defaults: HashMap<String, (usize, Vec<String>)> = HashMap::new();
     let mut active_block = false;
-    let mut blocks: Vec<(String, String, usize, usize, Vec<(usize, Vec<String>)>)> = Vec::new();
+    type RobotBlock = (String, String, usize, usize, Vec<(usize, Vec<String>)>);
+    let mut blocks: Vec<RobotBlock> = Vec::new();
 
     for (line, end, cells) in rows(lines) {
         let head = &cells[0];
@@ -265,23 +266,21 @@ pub fn parse_robot(lines: &[String]) -> RobotSource {
             if !head.is_empty() {
                 blocks.push((kind.to_string(), head.clone(), line, end, Vec::new()));
                 active_block = true;
-            } else if active_block {
-                if let Some(last) = blocks.last_mut() {
+            } else if active_block
+                && let Some(last) = blocks.last_mut() {
                     last.3 = end;
                     last.4.push((line, cells[1..].to_vec()));
                 }
-            }
         }
     }
 
     for (kind, name, start, end, block_rows) in blocks {
         let mut settings: HashMap<String, (usize, Vec<String>)> = HashMap::new();
         for (line, cells) in &block_rows {
-            if let Some(first) = cells.first() {
-                if first.starts_with('[') && first.ends_with(']') && first.len() >= 2 {
+            if let Some(first) = cells.first()
+                && first.starts_with('[') && first.ends_with(']') && first.len() >= 2 {
                     settings.insert(first[1..first.len() - 1].to_lowercase(), (*line, cells[1..].to_vec()));
                 }
-            }
         }
         let args = settings.get("arguments").map(|(_, v)| v.clone()).unwrap_or_default();
         let doc = settings.get("documentation").map(|(_, v)| v.join(" ")).unwrap_or_default();
@@ -421,11 +420,10 @@ fn python_keywords(path: &Path, cache: &mut FileCache) -> HashMap<String, HashSe
         .suite
         .iter()
         .find_map(|stmt| {
-            if let Stmt::ClassDef(cls) = stmt {
-                if cls.name.as_str() == stem {
+            if let Stmt::ClassDef(cls) = stmt
+                && cls.name.as_str() == stem {
                     return Some(cls.body.as_slice());
                 }
-            }
             None
         })
         .unwrap_or(module.suite.as_slice());
@@ -478,11 +476,10 @@ fn python_keywords(path: &Path, cache: &mut FileCache) -> HashMap<String, HashSe
                             .find(|kw| kw.arg.as_deref() == Some("name"))
                             .map(|kw| &kw.value)
                     });
-                    if let Some(Expr::Constant(val)) = arg {
-                        if let Constant::Str(s) = &val.value {
+                    if let Some(Expr::Constant(val)) = arg
+                        && let Constant::Str(s) = &val.value {
                             custom = Some(s.clone());
                         }
-                    }
                 }
                 name = custom.unwrap_or_else(|| fn_name.to_string());
             }
@@ -609,11 +606,10 @@ fn http_keywords() -> HashMap<String, (&'static str, bool)> {
 
 fn argument(call: &RobotCall, name: &str, position: usize) -> String {
     for arg in &call.args {
-        if let Some((k, v)) = arg.split_once('=') {
-            if k == name {
+        if let Some((k, v)) = arg.split_once('=')
+            && k == name {
                 return v.to_string();
             }
-        }
     }
     let Some(arg) = call.args.get(position) else { return String::new() };
     if NAMED_ARG_RE.is_match(arg) {
@@ -1037,11 +1033,10 @@ impl RobotProject {
                 let bases = sessions
                     .get(&(call.owner, alias.clone()))
                     .or_else(|| sessions.get(&(0, alias)));
-                if let Some(bs) = bases {
-                    if bs.len() == 1 {
+                if let Some(bs) = bases
+                    && bs.len() == 1 {
                         base = bs.iter().next().cloned().unwrap_or_default();
                     }
-                }
                 origin_dynamic = !valid_session_base(&base);
             }
             let (norm, host, relative, dynamic) = destination(&url, if origin_dynamic { "" } else { &base }, on_session);

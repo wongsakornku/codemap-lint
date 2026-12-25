@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -39,7 +40,12 @@ fn matches_prefix(path: &str, prefix: &str) -> bool {
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
-fn python_request_in_scope(path: &str, route_methods: &HashMap<String, HashSet<String>>, prefixes: &[String]) -> bool {
+fn python_request_in_scope(
+    path: &str,
+    route_methods: &HashMap<String, HashSet<String>>,
+    route_heads: &HashSet<String>,
+    prefixes: &[String],
+) -> bool {
     if prefixes.iter().any(|pref| path == pref.trim_end_matches('/') || path.starts_with(pref)) {
         return true;
     }
@@ -47,7 +53,7 @@ fn python_request_in_scope(path: &str, route_methods: &HashMap<String, HashSet<S
         return true;
     }
     let head = format!("/{}", path.trim_matches('/').split('/').next().unwrap_or(""));
-    route_methods.keys().any(|route| route == &head || route.starts_with(&format!("{head}/")) || route.starts_with(&format!("{head}{{")))
+    route_heads.contains(&head)
 }
 
 fn conf_rank(level: &str) -> i32 {
@@ -62,7 +68,8 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
     let conf_threshold = conf_rank(min_confidence);
     let mut route_methods: HashMap<String, HashSet<String>> = HashMap::new();
     let mut route_services: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut grouped: HashMap<(String, String, String, String), Vec<((String, usize), Value)>> = HashMap::new();
+    type RouteGroupEntry = ((String, usize), Value);
+    let mut grouped: HashMap<(String, String, String, String), Vec<RouteGroupEntry>> = HashMap::new();
     for r in &facts.routes {
         if r.mount_unresolved {
             continue;
@@ -108,8 +115,33 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
         duplicate_routes.push(entry);
     }
 
+    let mut route_heads: HashSet<String> = HashSet::new();
+    let mut route_prefixes: HashSet<String> = HashSet::new();
+    for rk in route_methods.keys() {
+        let trimmed = rk.trim_matches('/');
+        if let Some(first) = trimmed.split(['/', '{']).next()
+            && (!first.is_empty() || rk == "/") {
+                route_heads.insert(format!("/{first}"));
+            }
+        route_prefixes.insert(rk.clone());
+        let mut cur = rk.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            if !route_prefixes.insert(parent.to_string()) {
+                break;
+            }
+            cur = parent;
+        }
+    }
     let external_proxy_prefixes: Vec<String> = {
-        let mut prefs: Vec<_> = facts.proxy_prefixes.iter().filter(|pref| !route_methods.keys().any(|rk| matches_prefix(rk, pref))).cloned().collect();
+        let mut prefs: Vec<_> = facts
+            .proxy_prefixes
+            .iter()
+            .filter(|pref| !route_prefixes.contains(*pref))
+            .cloned()
+            .collect();
         prefs.sort();
         prefs
     };
@@ -147,7 +179,7 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
             continue;
         }
         if f.file.ends_with(".py") {
-            if !python_request_in_scope(&f.norm, &route_methods, &config.api_prefixes) {
+            if !python_request_in_scope(&f.norm, &route_methods, &route_heads, &config.api_prefixes) {
                 continue;
             }
             if route_matcher.match_path(&f.norm).is_none() {
@@ -168,14 +200,13 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
         let allowed = route_matcher.match_path(&f.norm);
         if allowed.is_none() {
             let signature = if let Some(method) = &f.method { format!("{method} {}", f.norm) } else { f.norm.clone() };
-            if f.is_relative {
-                if let Some(target) = config.external_api.get(&signature) {
+            if f.is_relative
+                && let Some(target) = config.external_api.get(&signature) {
                     let mut v = f.to_value();
                     v["target_service"] = json!(target);
                     external_api_requests.push(v);
                     continue;
                 }
-            }
             if f.is_relative && external_proxy_prefixes.iter().any(|pref| matches_prefix(&f.norm, pref)) {
                 if !base_proxied.contains(&f.norm) && !base_proxied.contains(&f.raw) {
                     proxied_fetches.push(f.to_value());
@@ -189,8 +220,8 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
         }
         matched += 1;
         let allowed = allowed.unwrap();
-        if let Some(method) = &f.method {
-            if !allowed.contains("ANY") && !allowed.contains(method) {
+        if let Some(method) = &f.method
+            && !allowed.contains("ANY") && !allowed.contains(method) {
                 let sig = format!("{method} {}", f.norm);
                 if call_conf >= conf_threshold && !base_method.contains(&sig) && !base_method.contains(&f.norm) {
                     let mut v = f.to_value();
@@ -200,11 +231,10 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
                     method_mismatches.push(v);
                 }
             }
-        }
-        if let Some(matcher) = &service_matcher {
-            if f.is_relative {
-                if let Some(svcs) = matcher.match_path(&f.norm) {
-                    if svcs.len() == 1 {
+        if let Some(matcher) = &service_matcher
+            && f.is_relative
+                && let Some(svcs) = matcher.match_path(&f.norm)
+                    && svcs.len() == 1 {
                         let target_svc = svcs.iter().next().unwrap().clone();
                         let caller_svc = web_service(&f.file, config);
                         if caller_svc != target_svc && !base_cross.contains(&f.norm) && !base_cross.contains(&f.raw) {
@@ -213,9 +243,6 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
                             cross_port_fetches.push(v);
                         }
                     }
-                }
-            }
-        }
     }
 
     let base_events = config.baseline.get("missing_onclick_handlers").cloned().unwrap_or_default();
@@ -287,21 +314,91 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
 }
 
 fn one_edit(a: &str, b: &str) -> bool {
-    if a == b || a.len().abs_diff(b.len()) > 1 {
+    if a == b {
         return false;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        if ab.len().abs_diff(bb.len()) > 1 {
+            return false;
+        }
+        if ab.len() == bb.len() {
+            let mut first_diff = None;
+            let mut second_diff = None;
+            for i in 0..ab.len() {
+                if ab[i] != bb[i] {
+                    if first_diff.is_none() {
+                        first_diff = Some(i);
+                    } else if second_diff.is_none() {
+                        second_diff = Some(i);
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            return match (first_diff, second_diff) {
+                (Some(_), None) => true,
+                (Some(i), Some(j)) => j == i + 1 && ab[i] == bb[j] && ab[j] == bb[i],
+                _ => false,
+            };
+        }
+        let (short, long) = if ab.len() < bb.len() { (ab, bb) } else { (bb, ab) };
+        let (mut si, mut li) = (0usize, 0usize);
+        let mut skipped = false;
+        while si < short.len() && li < long.len() {
+            if short[si] == long[li] {
+                si += 1;
+                li += 1;
+            } else if !skipped {
+                skipped = true;
+                li += 1;
+            } else {
+                return false;
+            }
+        }
+        return true;
     }
     let ac: Vec<char> = a.chars().collect();
     let bc: Vec<char> = b.chars().collect();
+    if ac.len().abs_diff(bc.len()) > 1 {
+        return false;
+    }
     if ac.len() == bc.len() {
-        let diff: Vec<usize> = (0..ac.len()).filter(|i| ac[*i] != bc[*i]).collect();
-        return diff.len() == 1 || (diff.len() == 2 && diff[1] == diff[0] + 1 && ac[diff[0]] == bc[diff[1]] && ac[diff[1]] == bc[diff[0]]);
+        let mut first_diff = None;
+        let mut second_diff = None;
+        for i in 0..ac.len() {
+            if ac[i] != bc[i] {
+                if first_diff.is_none() {
+                    first_diff = Some(i);
+                } else if second_diff.is_none() {
+                    second_diff = Some(i);
+                } else {
+                    return false;
+                }
+            }
+        }
+        return match (first_diff, second_diff) {
+            (Some(_), None) => true,
+            (Some(i), Some(j)) => j == i + 1 && ac[i] == bc[j] && ac[j] == bc[i],
+            _ => false,
+        };
     }
     let (short, long) = if ac.len() < bc.len() { (&ac, &bc) } else { (&bc, &ac) };
-    (0..long.len()).any(|i| {
-        let mut cand = long.clone();
-        cand.remove(i);
-        cand == *short
-    })
+    let (mut si, mut li) = (0usize, 0usize);
+    let mut skipped = false;
+    while si < short.len() && li < long.len() {
+        if short[si] == long[li] {
+            si += 1;
+            li += 1;
+        } else if !skipped {
+            skipped = true;
+            li += 1;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 const BUILTIN_ENV: &[&str] = &["NODE_ENV", "NEXT_RUNTIME", "VERCEL", "VERCEL_URL", "CI", "PORT", "HOST", "PWD", "HOME", "PATH", "USER", "TZ", "DEBUG"];
@@ -334,15 +431,27 @@ pub fn check_config_and_env(facts: &LayerFacts, discovered: &DiscoveredFiles, ca
         unused_settings.sort();
         let mut known: Vec<_> = facts.config_defs.iter().cloned().collect();
         known.sort();
+        let mut known_by_len: HashMap<usize, Vec<&str>> = HashMap::new();
+        for k in &known {
+            known_by_len.entry(k.chars().count()).or_default().push(k.as_str());
+        }
         let mut keys: Vec<_> = facts.config_typo_candidates.keys().cloned().collect();
         keys.sort();
         for key in keys {
             if facts.config_defs.contains(&key) {
                 continue;
             }
-            if let Some(close) = known.iter().find(|k| one_edit(&key, k)) {
+            let klen = key.chars().count();
+            let mut found = false;
+            for cand_len in klen.saturating_sub(1)..=klen + 1 {
+                if let Some(bucket) = known_by_len.get(&cand_len)
+                    && bucket.iter().any(|k| one_edit(&key, k)) {
+                        found = true;
+                        break;
+                    }
+            }
+            if found {
                 suspected.insert(key.clone(), json!(facts.config_typo_candidates[&key].iter().map(|l| l.to_value()).collect::<Vec<_>>()));
-                let _ = close;
             }
         }
     }
@@ -405,12 +514,8 @@ pub(crate) fn doc_file_path(tok: &str) -> String {
     tok.split(['#', '?', ':']).next().unwrap_or(tok).to_string()
 }
 
-fn name_known(val: &str, words: &HashSet<String>) -> bool {
-    if words.contains(val) || DOC_BUILTINS.contains(&val) {
-        return true;
-    }
-    let prefix = format!("{val}_");
-    words.iter().any(|w| w.starts_with(&prefix))
+fn name_known(val: &str, words: &HashSet<String>, word_prefixes: &HashSet<String>) -> bool {
+    words.contains(val) || DOC_BUILTINS.contains(&val) || word_prefixes.contains(val)
 }
 
 fn disk_path_index(root: &std::path::Path, config: &ProjectConfig, source_root: Option<&std::path::Path>) -> (HashSet<String>, HashSet<String>) {
@@ -475,15 +580,25 @@ static DOC_QUALIFIED_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z
 static DOC_CAMEL_CASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z][A-Z]").unwrap());
 static DOC_PASCAL_CASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][a-z]+[A-Z]\w*$").unwrap());
 
-fn line_has_external_abs_path(line: &str, root: &std::path::Path) -> bool {
-    let root_text = root.to_string_lossy().to_string();
+fn line_has_external_abs_path(line: &str, root: &std::path::Path, abs_cache: &mut HashMap<String, bool>) -> bool {
+    let root_text = root.to_string_lossy();
     for caps in DOC_ABS_PATH.captures_iter(line) {
-        let p = std::path::Path::new(&caps[1]);
-        if p.exists() {
-            let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            if !resolved.to_string_lossy().starts_with(&root_text) {
-                return true;
-            }
+        let raw = &caps[1];
+        let is_ext = if let Some(&cached) = abs_cache.get(raw) {
+            cached
+        } else {
+            let p = std::path::Path::new(raw);
+            let ext = if p.exists() {
+                let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                !resolved.to_string_lossy().starts_with(root_text.as_ref())
+            } else {
+                false
+            };
+            abs_cache.insert(raw.to_string(), ext);
+            ext
+        };
+        if is_ext {
+            return true;
         }
     }
     false
@@ -507,15 +622,33 @@ fn is_non_repo_slash_token(val: &str, root: &std::path::Path, words: &HashSet<St
     false
 }
 
-fn doc_path_exists(tok: &str, root: &std::path::Path, rel_paths: &HashSet<String>, basenames: &HashSet<String>) -> bool {
+fn build_by_basename(rel_paths: &HashSet<String>) -> HashMap<String, Vec<String>> {
+    let mut index: HashMap<String, Vec<String>> = HashMap::new();
+    for rp in rel_paths {
+        let base = rp.rsplit('/').next().unwrap_or(rp);
+        index.entry(base.to_string()).or_default().push(rp.clone());
+    }
+    index
+}
+
+fn doc_path_exists(
+    tok: &str,
+    root: &std::path::Path,
+    rel_paths: &HashSet<String>,
+    by_basename: &HashMap<String, Vec<String>>,
+) -> bool {
     let t = doc_file_path(tok).trim_end_matches('/').to_string();
     if t.is_empty() || rel_paths.contains(&t) || root.join(&t).exists() {
         return true;
     }
-    if !t.contains('/') {
-        return basenames.contains(&t);
-    }
-    rel_paths.iter().any(|rp| rp.ends_with(&format!("/{t}")))
+    let Some((_, base)) = t.rsplit_once('/') else {
+        return by_basename.contains_key(&t);
+    };
+    let Some(cands) = by_basename.get(base) else {
+        return false;
+    };
+    let suffix = format!("/{t}");
+    cands.iter().any(|rp| rp.ends_with(&suffix))
 }
 
 fn doc_candidates(tok: &str, root: &std::path::Path, api_prefixes: &[String]) -> Vec<(String, String)> {
@@ -590,7 +723,6 @@ pub fn check_docs(root: &std::path::Path, cache: &mut FileCache, discovered: &Di
     } else {
         Regex::new(&format!("(?i){}", config.docs.history_patterns.join("|"))).ok()
     };
-    let mut words = HashSet::new();
     let word_re = &*WORD_RE;
     let corpus: Vec<String> = discovered.py_files.iter()
         .chain(discovered.py_test_files.iter())
@@ -611,18 +743,44 @@ pub fn check_docs(root: &std::path::Path, cache: &mut FileCache, discovered: &Di
         .chain(discovered.all_files.iter().filter(|fp| fp.ends_with(".dart") || fp.ends_with(".robot")))
         .cloned()
         .collect();
+    cache.prepare_texts(&corpus);
     for fp in &corpus {
-        for m in word_re.find_iter(cache.text_ref(fp)) {
-            words.insert(m.as_str().to_string());
-        }
+        cache.text_ref(fp);
     }
+    let corpus_texts: Vec<&str> = corpus.iter().filter_map(|fp| cache.loaded_text(fp)).collect();
+    let mut words: HashSet<String> = corpus_texts
+        .par_iter()
+        .fold(HashSet::new, |mut acc, text| {
+            for m in word_re.find_iter(text) {
+                acc.insert(m.as_str().to_string());
+            }
+            acc
+        })
+        .reduce(HashSet::new, |mut a, b| {
+            if a.len() < b.len() {
+                let mut b = b;
+                b.extend(a);
+                b
+            } else {
+                a.extend(b);
+                a
+            }
+        });
     for fp in discovered.py_files.iter().chain(discovered.py_test_files.iter()).chain(discovered.js_files.iter()).chain(discovered.ts_files.iter()).chain(discovered.ts_test_files.iter()).chain(discovered.go_files.iter()).chain(discovered.go_test_files.iter()).chain(discovered.rust_files.iter()).chain(discovered.rust_test_files.iter()).chain(discovered.java_files.iter()).chain(discovered.java_test_files.iter()).chain(discovered.shell_files.iter()) {
         if let Some(stem) = std::path::Path::new(fp).file_stem().and_then(|s| s.to_str()) {
             words.insert(stem.to_string());
         }
     }
+    let mut word_prefixes: HashSet<String> = HashSet::new();
+    for w in &words {
+        for (idx, b) in w.bytes().enumerate() {
+            if b == b'_' && idx > 0 {
+                word_prefixes.insert(w[..idx].to_string());
+            }
+        }
+    }
     let rel_paths: HashSet<String> = discovered.all_files.iter().map(|fp| rel_path(fp, root)).collect();
-    let basenames: HashSet<String> = rel_paths.iter().map(|r| r.rsplit('/').next().unwrap_or(r).to_string()).collect();
+    let by_basename = build_by_basename(&rel_paths);
     let repo_dirs: HashSet<String> = rel_paths
         .iter()
         .flat_map(|rp| {
@@ -688,7 +846,9 @@ pub fn check_docs(root: &std::path::Path, cache: &mut FileCache, discovered: &Di
             }
         }
     }
-    let mut disk_index: Option<(HashSet<String>, HashSet<String>)> = None;
+    type DiskIndex = (HashSet<String>, HashMap<String, Vec<String>>);
+    let mut disk_index: Option<DiskIndex> = None;
+    let mut abs_path_cache: HashMap<String, bool> = HashMap::new();
     let mut missing = Vec::new();
     let mut docs_checked = Vec::new();
     for fp in &targets {
@@ -709,7 +869,7 @@ pub fn check_docs(root: &std::path::Path, cache: &mut FileCache, discovered: &Di
             if in_fence || in_gaps || history.is_match(&line) || extra_hist.as_ref().is_some_and(|r| r.is_match(&line)) {
                 continue;
             }
-            let line_external = line.contains("~/") || line_has_external_abs_path(&line, root);
+            let line_external = line.contains("~/") || line_has_external_abs_path(&line, root, &mut abs_path_cache);
             let ticks: Vec<String> = tick.captures_iter(&line).map(|c| c[1].to_string()).collect();
             let sibling_on_line = ticks.iter().any(|t| is_sibling_path(t, root));
             for tok in ticks {
@@ -732,14 +892,18 @@ pub fn check_docs(root: &std::path::Path, cache: &mut FileCache, discovered: &Di
                         continue;
                     }
                     let mut ok = match kind.as_str() {
-                        "name" => name_known(&val, &words) || in_external,
-                        "path" => doc_path_exists(&val, root, &rel_paths, &basenames) || is_non_repo_slash_token(&val, root, &words, &repo_dirs),
+                        "name" => name_known(&val, &words, &word_prefixes) || in_external,
+                        "path" => doc_path_exists(&val, root, &rel_paths, &by_basename) || is_non_repo_slash_token(&val, root, &words, &repo_dirs),
                         "route" => route_matcher.match_path(&crate::frameworks::common::normalize_api_path(&val)).is_some(),
                         "dom_id" => facts.dom_defs.contains_key(&val),
                         _ => true,
                     };
                     if !ok && kind == "path" {
-                        let di = disk_index.get_or_insert_with(|| disk_path_index(root, config, cache.source_root()));
+                        let di = disk_index.get_or_insert_with(|| {
+                            let (disk_rels, _) = disk_path_index(root, config, cache.source_root());
+                            let idx = build_by_basename(&disk_rels);
+                            (disk_rels, idx)
+                        });
                         ok = doc_path_exists(&val, root, &di.0, &di.1);
                     }
                     if !ok && kind == "path" {

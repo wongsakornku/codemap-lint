@@ -217,8 +217,8 @@ fn html_unescape(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '&' {
-            if let Some(end) = chars[i + 1..].iter().position(|c| *c == ';') {
+        if chars[i] == '&'
+            && let Some(end) = chars[i + 1..].iter().position(|c| *c == ';') {
                 let entity: String = chars[i + 1..i + 1 + end].iter().collect();
                 let decoded = match entity.as_str() {
                     "quot" => Some('"'),
@@ -243,7 +243,6 @@ fn html_unescape(value: &str) -> String {
                     continue;
                 }
             }
-        }
         out.push(chars[i]);
         i += 1;
     }
@@ -361,8 +360,8 @@ pub(crate) fn outline_html_views(lines: &[String], templ: bool, details: &[&str]
         let line = &lines[i];
         let low = line.to_lowercase();
         if !in_comment && tag_name.is_empty() {
-            if let Some(style_pos) = low.find("<style") {
-                if !low[..style_pos].contains("<!--") {
+            if let Some(style_pos) = low.find("<style")
+                && !low[..style_pos].contains("<!--") {
                     let start = i + 1;
                     let mut j = i;
                     while j < n && !lines[j].to_lowercase().contains("</style>") {
@@ -372,9 +371,8 @@ pub(crate) fn outline_html_views(lines: &[String], templ: bool, details: &[&str]
                     i = j + 1;
                     continue;
                 }
-            }
-            if let Some(script_pos) = low.find("<script") {
-                if !low.contains("</script>") && !low[..script_pos].contains("<!--") {
+            if let Some(script_pos) = low.find("<script")
+                && !low.contains("</script>") && !low[..script_pos].contains("<!--") {
                     let start = i + 1;
                     let mut j = i + 1;
                     while j < n && !lines[j].to_lowercase().contains("</script>") {
@@ -390,7 +388,6 @@ pub(crate) fn outline_html_views(lines: &[String], templ: bool, details: &[&str]
                     i = j + 1;
                     continue;
                 }
-            }
         }
 
         // Strip HTML comments while preserving state across multi-line comments.
@@ -444,11 +441,10 @@ pub(crate) fn outline_html_views(lines: &[String], templ: bool, details: &[&str]
                 continue;
             }
             let body = go.closes.get(&(i + 2)).copied().unwrap_or(i + 2) + 1;
-            if go.text(body) == "{" {
-                if let Some(&close) = go.closes.get(&body) {
+            if go.text(body) == "{"
+                && let Some(&close) = go.closes.get(&body) {
                     items.push(OutlineItem::new("templ", name, go.tokens[i].line, go.tokens[close].line));
                 }
-            }
         }
     }
     std::iter::repeat_n(common_items, details.len())

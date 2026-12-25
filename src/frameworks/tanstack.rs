@@ -189,14 +189,13 @@ impl TanStackStartAdapter {
                 &config.api_prefixes,
                 Some(&mut literals),
             ));
-            if let Some(route_literals) = route_literals.as_mut() {
-                if !literals.is_empty() {
+            if let Some(route_literals) = route_literals.as_mut()
+                && !literals.is_empty() {
                     let by_line = route_literals.entry(rel).or_default();
                     for (line, columns) in literals {
                         by_line.entry(line).or_default().extend(columns);
                     }
                 }
-            }
         }
         facts
     }

@@ -1,6 +1,10 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gix::bstr::ByteSlice;
+use gix::object::tree::diff::ChangeDetached;
+use gix::status::{Item, UntrackedFiles, index_worktree, tree_index};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangedFile {
@@ -21,69 +25,210 @@ pub enum GitDiffOutcome {
     },
 }
 
-pub fn git_change_counts(root: &Path, since_days: u32) -> std::collections::HashMap<String, usize> {
-    let output = run_git(root, &["log", "--relative", &format!("--since={since_days}.days.ago"), "--name-only", "--pretty=format:"]);
-    let Some(proc) = output else { return std::collections::HashMap::new() };
-    if !proc.status.success() {
-        return std::collections::HashMap::new();
+fn open_worktree_repo(root: &Path) -> Option<(gix::Repository, String)> {
+    let repo = gix::discover(root).ok()?;
+    let workdir = repo.workdir()?;
+    let git_root = workdir.canonicalize().unwrap_or_else(|_| workdir.to_path_buf());
+    let resolved_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut prefix = String::new();
+    if resolved_root != git_root
+        && let Ok(rel) = resolved_root.strip_prefix(&git_root)
+    {
+        let posix = rel.to_string_lossy().replace('\\', "/");
+        if !posix.is_empty() && posix != "." {
+            prefix = format!("{posix}/");
+        }
     }
-    let mut counts = std::collections::HashMap::new();
-    for raw in String::from_utf8_lossy(&proc.stdout).lines() {
-        let rel = raw.trim().replace('\\', "/");
-        if !rel.is_empty() {
-            *counts.entry(rel).or_insert(0) += 1;
+    Some((repo, prefix))
+}
+
+fn normalize_rel(raw: &str, prefix: &str) -> Option<String> {
+    let path = raw.replace('\\', "/");
+    let stripped = if prefix.is_empty() {
+        path.as_str()
+    } else {
+        path.strip_prefix(prefix)?
+    };
+    let stripped = stripped.strip_prefix("./").unwrap_or(stripped);
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_owned())
+    }
+}
+
+fn location_str(loc: &gix::bstr::BStr) -> String {
+    loc.to_str_lossy().replace('\\', "/")
+}
+
+fn push_tree_change(change: ChangeDetached, prefix: &str, out: &mut Vec<ChangedFile>) {
+    match change {
+        ChangeDetached::Addition { location, .. } => {
+            if let Some(file) = normalize_rel(&location_str(location.as_bstr()), prefix) {
+                out.push(ChangedFile { file, status: "A".to_string(), old_file: None });
+            }
+        }
+        ChangeDetached::Deletion { location, .. } => {
+            if let Some(file) = normalize_rel(&location_str(location.as_bstr()), prefix) {
+                out.push(ChangedFile { file, status: "D".to_string(), old_file: None });
+            }
+        }
+        ChangeDetached::Modification { location, .. } => {
+            if let Some(file) = normalize_rel(&location_str(location.as_bstr()), prefix) {
+                out.push(ChangedFile { file, status: "M".to_string(), old_file: None });
+            }
+        }
+        ChangeDetached::Rewrite { source_location, location, copy, .. } => {
+            if let Some(file) = normalize_rel(&location_str(location.as_bstr()), prefix) {
+                let old_file = normalize_rel(&location_str(source_location.as_bstr()), prefix);
+                let status = if copy { "C" } else { "R" }.to_string();
+                out.push(ChangedFile { file, status, old_file });
+            }
+        }
+    }
+}
+
+fn push_tree_index_change(
+    change: gix::diff::index::Change,
+    prefix: &str,
+    out: &mut Vec<ChangedFile>,
+) {
+    use gix::diff::index::Change;
+    match change {
+        Change::Addition { location, .. } => {
+            if let Some(file) = normalize_rel(&location_str(location.as_bstr()), prefix) {
+                out.push(ChangedFile { file, status: "A".to_string(), old_file: None });
+            }
+        }
+        Change::Deletion { location, .. } => {
+            if let Some(file) = normalize_rel(&location_str(location.as_bstr()), prefix) {
+                out.push(ChangedFile { file, status: "D".to_string(), old_file: None });
+            }
+        }
+        Change::Modification { location, .. } => {
+            if let Some(file) = normalize_rel(&location_str(location.as_bstr()), prefix) {
+                out.push(ChangedFile { file, status: "M".to_string(), old_file: None });
+            }
+        }
+        Change::Rewrite { source_location, location, copy, .. } => {
+            if let Some(file) = normalize_rel(&location_str(location.as_bstr()), prefix) {
+                let old_file = normalize_rel(&location_str(source_location.as_bstr()), prefix);
+                let status = if copy { "C" } else { "R" }.to_string();
+                out.push(ChangedFile { file, status, old_file });
+            }
+        }
+    }
+}
+
+fn collect_status(
+    repo: &gix::Repository,
+    prefix: &str,
+    include_untracked: bool,
+    out: &mut Vec<ChangedFile>,
+) -> bool {
+    let Ok(platform) = repo.status(gix::progress::Discard) else {
+        return false;
+    };
+    let untracked = if include_untracked {
+        UntrackedFiles::Files
+    } else {
+        UntrackedFiles::None
+    };
+    let Ok(iter) = platform
+        .untracked_files(untracked)
+        .tree_index_track_renames(tree_index::TrackRenames::AsConfigured)
+        .into_iter(Vec::<gix::bstr::BString>::new())
+    else {
+        return false;
+    };
+
+    for item in iter.flatten() {
+        match item {
+            Item::TreeIndex(change) => push_tree_index_change(change, prefix, out),
+            Item::IndexWorktree(iw) => match iw {
+                index_worktree::Item::Modification { rela_path, status, .. } => {
+                    let is_deleted = matches!(
+                        status,
+                        gix::status::plumbing::index_as_worktree::EntryStatus::Change(
+                            gix::status::plumbing::index_as_worktree::Change::Removed
+                        )
+                    );
+                    if let Some(file) = normalize_rel(&location_str(rela_path.as_bstr()), prefix) {
+                        out.push(ChangedFile {
+                            file,
+                            status: if is_deleted { "D" } else { "M" }.to_string(),
+                            old_file: None,
+                        });
+                    }
+                }
+                index_worktree::Item::DirectoryContents { entry, .. } => {
+                    if let Some(file) = normalize_rel(&location_str(entry.rela_path.as_bstr()), prefix) {
+                        out.push(ChangedFile { file, status: "A".to_string(), old_file: None });
+                    }
+                }
+                index_worktree::Item::Rewrite { source, dirwalk_entry, copy, .. } => {
+                    if let Some(file) = normalize_rel(&location_str(dirwalk_entry.rela_path.as_bstr()), prefix) {
+                        let old_file = normalize_rel(&location_str(source.rela_path().as_bstr()), prefix);
+                        out.push(ChangedFile {
+                            file,
+                            status: if copy { "C" } else { "R" }.to_string(),
+                            old_file,
+                        });
+                    }
+                }
+            },
+        }
+    }
+    true
+}
+
+pub fn git_change_counts(root: &Path, since_days: u32) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    let Some((repo, prefix)) = open_worktree_repo(root) else {
+        return counts;
+    };
+    let Ok(head_id) = repo.head_id() else {
+        return counts;
+    };
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let cutoff = now_secs.saturating_sub(i64::from(since_days) * 86_400);
+
+    let Ok(walk) = repo.rev_walk([head_id.detach()]).all() else {
+        return counts;
+    };
+
+    for info in walk.flatten() {
+        let Ok(commit) = info.object() else { continue };
+        let Ok(time) = commit.time() else { continue };
+        if time.seconds < cutoff {
+            continue;
+        }
+        let Ok(new_tree) = commit.tree() else { continue };
+        let old_tree = commit
+            .parent_ids()
+            .next()
+            .and_then(|pid| pid.object().ok())
+            .and_then(|obj| obj.peel_to_tree().ok());
+
+        let Ok(changes) = repo.diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), None) else {
+            continue;
+        };
+        for change in changes {
+            let loc = match change {
+                ChangeDetached::Addition { location, .. }
+                | ChangeDetached::Deletion { location, .. }
+                | ChangeDetached::Modification { location, .. }
+                | ChangeDetached::Rewrite { location, .. } => location,
+            };
+            if let Some(rel) = normalize_rel(&location_str(loc.as_bstr()), &prefix) {
+                *counts.entry(rel).or_insert(0) += 1;
+            }
         }
     }
     counts
-}
-
-fn run_git(root: &Path, args: &[&str]) -> Option<std::process::Output> {
-    Command::new("git")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .arg("-C")
-        .arg(root)
-        .args(["-c", "core.fsmonitor=false"])
-        .args(args)
-        .output()
-        .ok()
-}
-
-fn parse_name_status(output: &str) -> Vec<ChangedFile> {
-    let mut fields = output.split('\0');
-    let mut entries = Vec::new();
-    while let Some(status) = fields.next().and_then(|code| code.chars().next()) {
-        let Some(path) = fields.next().filter(|path| !path.is_empty()) else { break };
-        let (file, old_file) = if matches!(status, 'R' | 'C') {
-            let Some(file) = fields.next().filter(|file| !file.is_empty()) else { break };
-            (file, Some(path.to_owned()))
-        } else {
-            (path, None)
-        };
-        entries.push(ChangedFile { file: file.to_owned(), status: status.to_string(), old_file });
-    }
-    entries
-}
-
-fn parse_porcelain(output: &str, prefix: &str) -> Vec<ChangedFile> {
-    let mut fields = output.split('\0');
-    let mut entries = Vec::new();
-    while let Some(line) = fields.next().filter(|line| line.len() >= 4) {
-        let xy = &line[..2];
-        let old = if xy.contains(['R', 'C']) { fields.next() } else { None };
-        let Some(path) = line[3..].strip_prefix(prefix) else { continue };
-        let status = if xy == "??" || xy.contains('A') { "A" }
-            else if xy.contains('R') { "R" }
-            else if xy.contains('C') { "C" }
-            else if xy.contains('D') { "D" }
-            else { "M" };
-        entries.push(ChangedFile {
-            file: path.to_owned(),
-            status: status.to_owned(),
-            old_file: old.and_then(|path| path.strip_prefix(prefix)).map(str::to_owned),
-        });
-    }
-    entries
 }
 
 pub fn git_diff_files(root: &Path, git_ref: &str) -> GitDiffOutcome {
@@ -94,87 +239,36 @@ pub fn git_diff_files(root: &Path, git_ref: &str) -> GitDiffOutcome {
             reason: "invalid_git_ref".to_string(),
         };
     }
-    let inside = run_git(root, &["rev-parse", "--is-inside-work-tree"]);
-    if !inside.as_ref().is_some_and(|p| p.status.success() && String::from_utf8_lossy(&p.stdout).trim() == "true") {
+    let Some((repo, prefix)) = open_worktree_repo(root) else {
         return GitDiffOutcome::Err {
             git_ref: if git_ref.is_empty() { "HEAD".to_string() } else { git_ref.to_string() },
             error: "not a git repository (or git unavailable)".to_string(),
             reason: "git_unavailable".to_string(),
         };
-    }
-    let mut prefix = String::new();
-    if let Some(top) = run_git(root, &["rev-parse", "--show-toplevel"]) {
-        if top.status.success() {
-            let top_str = String::from_utf8_lossy(&top.stdout);
-            let top = Path::new(top_str.strip_suffix('\n').unwrap_or(&top_str));
-            let git_root = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
-            let resolved_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-            if resolved_root != git_root {
-                if let Ok(rel) = resolved_root.strip_prefix(&git_root) {
-                    let posix = rel.to_string_lossy().replace('\\', "/");
-                    if !posix.is_empty() && posix != "." {
-                        prefix = format!("{posix}/");
-                    }
-                }
-            }
-        }
-    }
+    };
 
     let mut raw_entries = Vec::new();
     if git_ref.is_empty() {
-        let head_ok = run_git(root, &["rev-parse", "--verify", "HEAD"]).is_some_and(|p| p.status.success());
-        if head_ok {
-            let Some(diff_proc) = run_git(root, &["diff", "--name-status", "-z", "--relative", "HEAD", "--"]) else {
-                return GitDiffOutcome::Err {
-                    git_ref: "HEAD".to_string(),
-                    error: "invalid git ref: HEAD".to_string(),
-                    reason: "invalid_git_ref".to_string(),
-                };
-            };
-            if !diff_proc.status.success() {
-                return GitDiffOutcome::Err {
-                    git_ref: "HEAD".to_string(),
-                    error: "invalid git ref: HEAD".to_string(),
-                    reason: "invalid_git_ref".to_string(),
-                };
-            }
-            raw_entries.extend(parse_name_status(&String::from_utf8_lossy(&diff_proc.stdout)));
-            if let Some(untracked) = run_git(root, &["ls-files", "-z", "--others", "--exclude-standard"]) {
-                if untracked.status.success() {
-                    let mut seen: HashSet<String> = raw_entries.iter().map(|e| e.file.clone()).collect();
-                    for raw in String::from_utf8_lossy(&untracked.stdout).split('\0') {
-                        let path = raw.to_owned();
-                        if !path.is_empty() && seen.insert(path.clone()) {
-                            raw_entries.push(ChangedFile {
-                                file: path,
-                                status: "A".to_string(),
-                                old_file: None,
-                            });
-                        }
-                    }
-                }
-            }
-        } else if let Some(status_proc) = run_git(root, &["status", "--porcelain", "-z", "--untracked-files=all"]) {
-            if status_proc.status.success() {
-                raw_entries.extend(parse_porcelain(&String::from_utf8_lossy(&status_proc.stdout), &prefix));
-            }
-        }
+        let _ = collect_status(&repo, &prefix, true, &mut raw_entries);
     } else {
-        let Some(diff_proc) = run_git(root, &["diff", "--name-status", "-z", "--relative", git_ref, "--"]) else {
+        let Ok(ref_tree) = repo
+            .rev_parse_single(git_ref)
+            .and_then(|spec| spec.object())
+            .and_then(|obj| obj.peel_to_tree())
+        else {
             return GitDiffOutcome::Err {
                 git_ref: git_ref.to_string(),
                 error: format!("invalid git ref: {git_ref}"),
                 reason: "invalid_git_ref".to_string(),
             };
         };
-        if !diff_proc.status.success() {
-            return GitDiffOutcome::Err {
-                git_ref: git_ref.to_string(),
-                error: format!("invalid git ref: {git_ref}"),
-                reason: "invalid_git_ref".to_string(),
-            };
+        let head_tree = repo.head_tree().ok();
+        if let Ok(changes) = repo.diff_tree_to_tree(Some(&ref_tree), head_tree.as_ref(), None) {
+            for change in changes {
+                push_tree_change(change, &prefix, &mut raw_entries);
+            }
         }
-        raw_entries.extend(parse_name_status(&String::from_utf8_lossy(&diff_proc.stdout)));
+        let _ = collect_status(&repo, &prefix, false, &mut raw_entries);
     }
 
     let mut dedup: BTreeMap<String, ChangedFile> = BTreeMap::new();
@@ -190,12 +284,26 @@ pub fn git_diff_files(root: &Path, git_ref: &str) -> GitDiffOutcome {
 }
 
 pub(crate) fn git_previous_text(root: &Path, git_ref: &str, path: &str, max_bytes: u64) -> Option<String> {
-    let object = format!("{git_ref}:./{path}");
-    let output = run_git(root, &["show", "--no-textconv", &object])?;
-    if !output.status.success() || output.stdout.contains(&0)
-        || (max_bytes > 0 && output.stdout.len() as u64 > max_bytes)
-    {
+    let (repo, prefix) = open_worktree_repo(root)?;
+    let tree = repo
+        .rev_parse_single(git_ref)
+        .ok()?
+        .object()
+        .ok()?
+        .peel_to_tree()
+        .ok()?;
+    let rel = path.replace('\\', "/");
+    let rel = rel.strip_prefix("./").unwrap_or(&rel);
+    let full = if prefix.is_empty() {
+        rel.to_owned()
+    } else {
+        format!("{prefix}{rel}")
+    };
+    let entry = tree.lookup_entry_by_path(full).ok()??;
+    let obj = entry.object().ok()?;
+    let data = &obj.data;
+    if data.contains(&0) || (max_bytes > 0 && data.len() as u64 > max_bytes) {
         return None;
     }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    Some(String::from_utf8_lossy(data).into_owned())
 }

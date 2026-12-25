@@ -3,6 +3,20 @@ use serde_json::Value;
 
 use crate::constants::DEFAULT_OUTPUT_LIMIT;
 
+pub fn cap_outline_text(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let keep = limit.saturating_sub(3);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+pub fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn enclosing_fn(spans: &[(usize, usize, String)], lineno: usize) -> String {
     let mut name = String::new();
     for (a, b, n) in spans {

@@ -381,11 +381,11 @@ pub(crate) fn outline_counterparts(
     let mut changed_topics = Topics::default();
     for fp in &discovered.all_files {
         if changed.contains(rel_path(fp, &engine.root).as_str()) {
-            changed_topics.extend(topics(fp, &mut engine.cache, &signal));
+            changed_topics.extend(topics(fp, &mut engine.cache, signal));
         }
     }
     for fp in &former_paths {
-        changed_topics.extend(topics(fp, &mut previous_cache, &signal));
+        changed_topics.extend(topics(fp, &mut previous_cache, signal));
     }
     if !changed_topics.publishes.is_empty() || !changed_topics.subscribes.is_empty() {
         let mut topic_py = Vec::new();
@@ -418,7 +418,7 @@ pub(crate) fn outline_counterparts(
             if changed_topics.publishes.is_empty() && changed_topics.subscribes.is_empty() {
                 return false;
             }
-            let found = topics(fp, &mut engine.cache, &signal);
+            let found = topics(fp, &mut engine.cache, signal);
             !found.publishes.is_disjoint(&changed_topics.subscribes)
                 || !found.subscribes.is_disjoint(&changed_topics.publishes)
         })

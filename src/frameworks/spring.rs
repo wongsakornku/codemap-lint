@@ -84,10 +84,6 @@ fn predicate_tail_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(&format!(r"^\s*(?:\.and\(\s*{}\s*\)\s*)?,", accept_re())).unwrap())
 }
 
-fn bisect_right(arr: &[usize], x: usize) -> usize {
-    arr.partition_point(|&v| v <= x)
-}
-
 fn prev_is_ident(code: &str, start: usize) -> bool {
     code.get(..start)
         .and_then(|p| p.chars().next_back())
@@ -273,7 +269,7 @@ pub fn extract_webflux_functional_routes(lines: &[String]) -> Vec<(usize, String
                     };
                 }
                 let full_path = join_spring_paths(&prefix, &event.b);
-                let lineno = bisect_right(&newlines, event.pos) + 1;
+                let lineno = newlines.partition_point(|&v| v <= event.pos) + 1;
                 routes.push((lineno, event.a, full_path, event.c, accept));
             }
         }
@@ -326,11 +322,10 @@ impl SpringBootAdapter {
                         let mut unresolved = Vec::new();
                         let mut seen = std::collections::HashSet::new();
                         for path in member.class_prefixes.iter().chain(specs.iter().map(|(_, p)| p)) {
-                            if let SpringPath::Unresolved(expr) = path {
-                                if seen.insert(expr.clone()) {
+                            if let SpringPath::Unresolved(expr) = path
+                                && seen.insert(expr.clone()) {
                                     unresolved.push(expr.clone());
                                 }
-                            }
                         }
                         if !unresolved.is_empty() {
                             facts.unresolved_routes.push(json!({

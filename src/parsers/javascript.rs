@@ -10,21 +10,13 @@ use crate::discovery::rel_path;
 use crate::frameworks::common::{join_url_prefix, normalize_api_path};
 use crate::models::{ApiCall, HttpWrapper, LayerFacts, Location, OutlineItem, ProjectConfig};
 use crate::parsers::common::{cap_results, enclosing_fn, sub_limit};
-use crate::parsers::js_source::{is_identifier, regex_literal_end, resolve_module, JsSource, LiteralPositions, Token};
+use crate::parsers::js_source::{is_identifier, regex_literal_end, resolve_module, JsSource, LiteralPositions, Token, JS_CONTROL, JS_SKIP_PREFIXES};
 use crate::parsers::typescript::{match_multiline_ts_arrow, ts_def};
 use crate::parsers::vue_sfc::vue_script_lines;
 
 pub type AxiosClients = HashMap<String, Option<String>>;
 pub type ImportedHttpWrappers = HashMap<String, HashMap<String, HttpWrapper>>;
 
-const JS_CONTROL: &[&str] = &[
-    "if", "for", "while", "switch", "catch", "else", "with", "function", "return", "throw", "new",
-    "typeof", "delete", "await", "yield", "try", "finally", "do",
-];
-const JS_SKIP_PREFIXES: &[&str] = &[
-    "return ", "return;", "import ", "if ", "if(", "for ", "for(", "while ", "while(", "throw ",
-    "await ", "else ", "else{", "case ",
-];
 const AXIOS_METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options"];
 const PATH_PREDICATES: &[&str] = &[
     "startsWith", "endsWith", "includes", "indexOf", "lastIndexOf", "match", "search", "replace",
@@ -211,13 +203,11 @@ pub fn js_def(line: &str) -> String {
             return caps[1].to_string();
         }
     }
-    if s.contains('{') {
-        if let Some(caps) = method_pat().captures(line) {
-            if !JS_CONTROL.contains(&caps[1].as_ref()) {
+    if s.contains('{')
+        && let Some(caps) = method_pat().captures(line)
+            && !JS_CONTROL.contains(&caps[1].as_ref()) {
                 return caps[1].to_string();
             }
-        }
-    }
     String::new()
 }
 
@@ -236,11 +226,11 @@ pub fn js_block_end_ex(lines: &[String], start_idx: usize, max_idx: Option<usize
             return start_idx + 1;
         }
         let mut opened = false;
-        for idx in start_idx + 1..limit {
-            if !js_def(&lines[idx]).is_empty() {
+        for (idx, line) in lines.iter().enumerate().take(limit).skip(start_idx + 1) {
+            if !js_def(line).is_empty() {
                 return start_idx + 1;
             }
-            let cur = js_line_str_clean(&lines[idx]);
+            let cur = js_line_str_clean(line);
             if cur.contains('{') {
                 opened = true;
                 break;
@@ -255,8 +245,8 @@ pub fn js_block_end_ex(lines: &[String], start_idx: usize, max_idx: Option<usize
     }
     let mut depth = 0i32;
     let mut seen_open = false;
-    for idx in start_idx..limit {
-        let cur = js_line_str_clean(&lines[idx]);
+    for (idx, line) in lines.iter().enumerate().take(limit).skip(start_idx) {
+        let cur = js_line_str_clean(line);
         let opens = cur.matches('{').count() as i32;
         let closes = cur.matches('}').count() as i32;
         if opens > 0 {
@@ -313,8 +303,7 @@ fn js_block_end_cleaned(lines: &[String], start_idx: usize, cleaned: &[String]) 
     }
     let mut depth = 0i32;
     let mut seen_open = false;
-    for idx in start_idx..limit {
-        let cur = &cleaned[idx];
+    for (idx, cur) in cleaned.iter().enumerate().take(limit).skip(start_idx) {
         let opens = cur.matches('{').count() as i32;
         let closes = cur.matches('}').count() as i32;
         if opens > 0 {
@@ -341,12 +330,11 @@ pub fn outline_js(lines: &[String]) -> Vec<OutlineItem> {
         while containers.last().is_some_and(|(d, _)| *d > brace_depth) {
             containers.pop();
         }
-        if let Some((depth, kind)) = pending {
-            if brace_depth > depth {
+        if let Some((depth, kind)) = pending
+            && brace_depth > depth {
                 containers.push((brace_depth, kind));
                 pending = None;
             }
-        }
         let base_depth = if containers.first().is_some_and(|(_, k)| *k == "iife") {
             containers[0].0
         } else {
@@ -471,11 +459,10 @@ fn api_host(url: &str) -> String {
     };
     let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
     let hostport = hostport.rsplit('@').next().unwrap_or(hostport);
-    if let Some(stripped) = hostport.strip_prefix('[') {
-        if let Some(end) = stripped.find(']') {
+    if let Some(stripped) = hostport.strip_prefix('[')
+        && let Some(end) = stripped.find(']') {
             return stripped[..end].to_ascii_lowercase();
         }
-    }
     hostport.split(':').next().unwrap_or("").to_ascii_lowercase()
 }
 
@@ -619,7 +606,7 @@ fn infer_fetch_method(lines: &[String], idx: usize, col: usize) -> Option<String
         }
     }
     let callee = chunk[..paren].trim_end();
-    let name = callee.rsplit(|c| c == '.' || c == ' ' || c == '\t').next().unwrap_or("");
+    let name = callee.rsplit(['.', ' ', '\t']).next().unwrap_or("");
     let verb = name.to_ascii_lowercase();
     if name == "fetch" || name == "EventSource" || matches!(verb.as_str(), "get" | "head" | "options") {
         return Some("GET".into());
@@ -653,7 +640,7 @@ fn template_text_pat() -> &'static Regex {
 }
 
 pub fn extract_js_env_reads(src: &str, rel: &str, include_hono_c_env: bool) -> HashMap<String, Vec<Location>> {
-    if !src.contains("process.env") && !src.contains("import.meta.env") && !(include_hono_c_env && src.contains("c.env.")) {
+    if !src.contains("process.env") && !src.contains("import.meta.env") && (!include_hono_c_env || !src.contains("c.env.")) {
         return HashMap::new();
     }
     let mut hits: Vec<(usize, String)> = Vec::new();
@@ -868,11 +855,10 @@ pub fn imported_axios_clients(files: &[String], root: &Path, cache: &mut FileCac
             let js = cache.shared_js(fp);
             for binding in js.bindings(false) {
                 let target = resolve_module(rel, &binding.module, &source_set);
-                if let Some(exported) = exports.get(&target) {
-                    if let Some(base) = exported.get(&binding.member) {
+                if let Some(exported) = exports.get(&target)
+                    && let Some(base) = exported.get(&binding.member) {
                         imports.entry(rel.clone()).or_insert_with(HashMap::new).insert(binding.local, base.clone());
                     }
-                }
             }
         }
     }
@@ -1042,6 +1028,7 @@ fn class_request_calls(js: &JsSource) -> Vec<(Token, Token, String, Option<Strin
     static CLASS_FETCH_RE: OnceLock<Regex> = OnceLock::new();
     static QUERY_TAIL_RE: OnceLock<Regex> = OnceLock::new();
     let class_fetch = CLASS_FETCH_RE.get_or_init(|| Regex::new(r"^\$\{this\.([\w$]+)\}\$\{(.+)\}$").unwrap());
+    let query_tail = QUERY_TAIL_RE.get_or_init(|| Regex::new(r"\$\{([\w$]+)\}$").unwrap());
     let mut calls = Vec::new();
     for (i, token) in js.tokens.iter().enumerate() {
         if token.text != "class" || !is_identifier(js.text(i + 1)) || js.text(i + 2) != "{" {
@@ -1055,11 +1042,10 @@ fn class_request_calls(js: &JsSource) -> Vec<(Token, Token, String, Option<Strin
         let mut j = start + 1;
         while j < end {
             let name = js.text(j).to_string();
-            if is_identifier(&name) && js.text(j + 1) == "=" {
-                if let Some(value) = js.literal((j + 2, j + 3), false) {
+            if is_identifier(&name) && js.text(j + 1) == "="
+                && let Some(value) = js.literal((j + 2, j + 3), false) {
                     base_fields.insert(name.clone(), value.literal(false).unwrap_or_default());
                 }
-            }
             let opening = if is_identifier(&name) { js.call_opening(j + 1) } else { -1 };
             if opening >= 0 {
                 let args = js.parts(opening as usize);
@@ -1079,15 +1065,14 @@ fn class_request_calls(js: &JsSource) -> Vec<(Token, Token, String, Option<Strin
                         let url = fetch_args.first().and_then(|span| js.literal(*span, true));
                         let Some(url) = url else { continue };
                         let lit = url.literal(true).unwrap_or_default();
-                        if let Some(caps) = class_fetch.captures(&lit) {
-                            if caps.get(2).map(|m| m.as_str()) == Some(endpoint.as_str())
+                        if let Some(caps) = class_fetch.captures(&lit)
+                            && caps.get(2).map(|m| m.as_str()) == Some(endpoint.as_str())
                                 && fetch_args.len() > 1
                                 && (js.words(fetch_args[1].0, fetch_args[1].1) == [options.as_str()]
                                     || js.words_are(fetch_args[1].0, fetch_args[1].0 + 5, &["{", ".", ".", ".", options.as_str()]))
                             {
                                 methods.insert(name.clone(), caps[1].to_string());
                             }
-                        }
                     }
                     let mut names = HashSet::new();
                     for k in body + 1..body_end {
@@ -1145,14 +1130,11 @@ fn class_request_calls(js: &JsSource) -> Vec<(Token, Token, String, Option<Strin
                     method = None;
                 }
             }
-            if let Some(names) = query_vars.get(&j) {
-                let query_tail = QUERY_TAIL_RE.get_or_init(|| Regex::new(r"\$\{([\w$]+)\}$").unwrap());
-                if let Some(caps) = query_tail.captures(&path) {
-                    if names.contains(&caps[1]) {
+            if let Some(names) = query_vars.get(&j)
+                && let Some(caps) = query_tail.captures(&path)
+                    && names.contains(&caps[1]) {
                         path = path[..caps.get(0).unwrap().start()].to_string();
                     }
-                }
-            }
             calls.push((js.tokens[j].clone(), url, join_url_prefix(&base, &path), method));
         }
     }
@@ -1202,13 +1184,11 @@ fn configured_http_calls(
                     }
                 }
             }
-            if index < spread {
-                if let Some(value) = args.get(index).and_then(|span| js.literal(*span, false)) {
-                    if let Some(lit) = value.literal(false) {
+            if index < spread
+                && let Some(value) = args.get(index).and_then(|span| js.literal(*span, false))
+                    && let Some(lit) = value.literal(false) {
                         values.insert(kind, lit);
                     }
-                }
-            }
         }
         let verb = values.get("method").cloned().unwrap_or_default();
         let method = if ident_verb().is_match(&verb) { Some(verb.to_ascii_uppercase()) } else { None };
@@ -1323,11 +1303,10 @@ pub(crate) fn extract_api_calls_pure(
             };
             let dyn_url = if lit_start != usize::MAX { concat_url(&line, lit_start) } else { None };
             let mut method = if via == "call" { infer_fetch_method(lines, idx, start) } else { None };
-            if lit_start != usize::MAX {
-                if let Some(vm) = verb_prefix().captures(&line[..lit_start.min(line.len())]) {
+            if lit_start != usize::MAX
+                && let Some(vm) = verb_prefix().captures(&line[..lit_start.min(line.len())]) {
                     method = Some(vm[1].to_string());
                 }
-            }
             if let Some(dyn_url) = &dyn_url {
                 let idxp = find_prefix_idx(dyn_url, api_prefixes);
                 if idxp < 0 {
@@ -1344,8 +1323,8 @@ pub(crate) fn extract_api_calls_pure(
                 if lit_start != usize::MAX && path_comparison().is_match(&line[..lit_start.min(line.len())]) {
                     via = "path_ref".into();
                 }
-                if (line.contains("//") || line.contains("${")) && lit_start != usize::MAX {
-                    if let Some(literal) = str_pat.captures(&line[lit_start..]) {
+                if (line.contains("//") || line.contains("${")) && lit_start != usize::MAX
+                    && let Some(literal) = str_pat.captures(&line[lit_start..]) {
                         let raw_ref = literal.get(1).unwrap().as_str();
                         host = api_host(raw_ref);
                         origin_dynamic = raw_ref.starts_with("${");
@@ -1354,10 +1333,9 @@ pub(crate) fn extract_api_calls_pure(
                             shown = raw_ref.to_string();
                         }
                     }
-                }
             }
-            if via == "call" {
-                if let Some(m) = call_matches.get(&start) {
+            if via == "call"
+                && let Some(m) = call_matches.get(&start) {
                     let raw_full = m.get(1).unwrap().as_str();
                     host = api_host(raw_full);
                     let before = &line[start..m.get(1).unwrap().start()];
@@ -1374,7 +1352,6 @@ pub(crate) fn extract_api_calls_pure(
                         shown = raw_full.to_string();
                     }
                 }
-            }
             if dyn_url.as_ref().is_some_and(|d| is_absolute_url(d)) {
                 shown = dyn_url.clone().unwrap();
             }
@@ -1561,11 +1538,10 @@ fn extract_api_calls(
             }
             let dyn_url = if lit_start != usize::MAX { concat_url(&line, lit_start) } else { None };
             let mut method = if via == "call" { infer_fetch_method(lines, idx, start) } else { None };
-            if lit_start != usize::MAX {
-                if let Some(vm) = verb_prefix().captures(&line[..lit_start.min(line.len())]) {
+            if lit_start != usize::MAX
+                && let Some(vm) = verb_prefix().captures(&line[..lit_start.min(line.len())]) {
                     method = Some(vm[1].to_string());
                 }
-            }
             if let Some(dyn_url) = &dyn_url {
                 let idxp = find_prefix_idx(dyn_url, api_prefixes);
                 if idxp < 0 {
@@ -1582,8 +1558,8 @@ fn extract_api_calls(
                 if lit_start != usize::MAX && path_comparison().is_match(&line[..lit_start.min(line.len())]) {
                     via = "path_ref".into();
                 }
-                if (line.contains("//") || line.contains("${")) && lit_start != usize::MAX {
-                    if let Some(literal) = str_pat.captures(&line[lit_start..]) {
+                if (line.contains("//") || line.contains("${")) && lit_start != usize::MAX
+                    && let Some(literal) = str_pat.captures(&line[lit_start..]) {
                         let raw_ref = literal.get(1).unwrap().as_str();
                         host = api_host(raw_ref);
                         origin_dynamic = raw_ref.starts_with("${");
@@ -1592,10 +1568,9 @@ fn extract_api_calls(
                             shown = raw_ref.to_string();
                         }
                     }
-                }
             }
-            if via == "call" {
-                if let Some(m) = call_matches.get(&start) {
+            if via == "call"
+                && let Some(m) = call_matches.get(&start) {
                     let raw_full = m.get(1).unwrap().as_str();
                     host = api_host(raw_full);
                     let before = &line[start..m.get(1).unwrap().start()];
@@ -1612,7 +1587,6 @@ fn extract_api_calls(
                         shown = raw_full.to_string();
                     }
                 }
-            }
             if dyn_url.as_ref().is_some_and(|d| is_absolute_url(d)) {
                 shown = dyn_url.clone().unwrap();
             }
@@ -1991,11 +1965,10 @@ pub fn find_js_symbols(
             } else {
                 js_def(&code)
             };
-            if name.is_empty() && is_ts && code.contains('=') && code.contains('(') {
-                if let Some((ml, _)) = match_multiline_ts_arrow(lines, idx) {
+            if name.is_empty() && is_ts && code.contains('=') && code.contains('(')
+                && let Some((ml, _)) = match_multiline_ts_arrow(lines, idx) {
                     name = ml;
                 }
-            }
             if !name.is_empty() && match_name(&name) && seen_defs.insert((name.clone(), rel.clone(), lineno)) {
                 defs.push(json!({"name": name, "file": rel, "line": lineno}));
             }

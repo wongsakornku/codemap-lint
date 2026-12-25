@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::cache::FileCache;
 use crate::constants::HTTP_VERBS;
 use crate::discovery::rel_path;
-use crate::frameworks::common::{join_url_prefix, normalize_api_path, route_service_for};
+use crate::frameworks::common::{file_name, join_url_prefix, normalize_api_path, posix_dirname, route_service_for};
 use crate::models::{DiscoveredFiles, LayerFacts, OutlineItem, ProjectConfig, RouteDef};
 use crate::parsers::js_source::{is_identifier, normalize_posix, resolve_module, JsSource, Token};
 
@@ -40,29 +40,6 @@ pub(crate) struct Route {
     handler_line: usize,
     handler_end_line: usize,
     end_line: usize,
-}
-
-fn js_text(js: &JsSource, index: isize) -> &str {
-    if index < 0 {
-        ""
-    } else {
-        js.text(index as usize)
-    }
-}
-
-fn js_words(js: &JsSource, start: isize, end: isize) -> Vec<&str> {
-    let len = js.tokens.len() as isize;
-    let s = if start < 0 { (len + start).max(0) } else { start.min(len) };
-    let e = if end < 0 { (len + end).max(0) } else { end.min(len) };
-    if s >= e {
-        Vec::new()
-    } else {
-        js.words(s as usize, e as usize)
-    }
-}
-
-fn words_eq(js: &JsSource, start: isize, end: isize, expected: &[&str]) -> bool {
-    js_words(js, start, end) == expected
 }
 
 fn close_or(js: &JsSource, idx: usize) -> usize {
@@ -96,22 +73,18 @@ fn has_framework_import(js: &JsSource) -> bool {
         return true;
     }
     for (i, token) in js.tokens.iter().enumerate() {
-        if token.text == "import" {
-            if let Some(module) = literal_value(js, (i + 1, i + 2)) {
-                if PACKAGES.contains(&module.as_str()) {
+        if token.text == "import"
+            && let Some(module) = literal_value(js, (i + 1, i + 2))
+                && PACKAGES.contains(&module.as_str()) {
                     return true;
                 }
-            }
-        }
         if token.text == "require" && js.text(i + 1) == "(" {
             let args = js.parts(i + 1);
-            if let Some(first) = args.first() {
-                if let Some(package) = literal_value(js, *first) {
-                    if PACKAGES.contains(&package.as_str()) {
+            if let Some(first) = args.first()
+                && let Some(package) = literal_value(js, *first)
+                    && PACKAGES.contains(&package.as_str()) {
                         return true;
                     }
-                }
-            }
         }
     }
     false
@@ -131,13 +104,11 @@ fn has_raw_http_server(js: &JsSource) -> bool {
     for (i, token) in js.tokens.iter().enumerate() {
         if token.text == "require" && js.text(i + 1) == "(" {
             let args = js.parts(i + 1);
-            if let Some(first) = args.first() {
-                if let Some(package) = literal_value(js, *first) {
-                    if RAW_HTTP_MODULES.contains(&package.as_str()) {
+            if let Some(first) = args.first()
+                && let Some(package) = literal_value(js, *first)
+                    && RAW_HTTP_MODULES.contains(&package.as_str()) {
                         return true;
                     }
-                }
-            }
         }
     }
     false
@@ -232,16 +203,16 @@ fn extract_raw_http_routes(js: &JsSource, literals: &mut LiteralPositions) -> Ve
     let if_methods = |cond_open: usize, cond_close: usize| -> Vec<String> {
         let mut verbs: Vec<String> = Vec::new();
         for m in (cond_open + 1)..cond_close {
-            let eq = if js.text(m) == "method" && js_text(js, m as isize - 1) != "." {
+            let eq = if js.text(m) == "method" && js.text_at(m as isize - 1) != "." {
                 m + 1
-            } else if is_identifier(js.text(m)) && words_eq(js, (m + 1) as isize, (m + 3) as isize, &[".", "method"]) {
+            } else if is_identifier(js.text(m)) && js.words_are(m + 1, m + 3, &[".", "method"]) {
                 m + 3
             } else {
                 continue;
             };
-            let lit_idx = if words_eq(js, eq as isize, (eq + 3) as isize, &["=", "=", "="]) {
+            let lit_idx = if js.words_are(eq, eq + 3, &["=", "=", "="]) {
                 eq + 3
-            } else if words_eq(js, eq as isize, (eq + 2) as isize, &["=", "="]) {
+            } else if js.words_are(eq, eq + 2, &["=", "="]) {
                 eq + 2
             } else {
                 continue;
@@ -258,11 +229,11 @@ fn extract_raw_http_routes(js: &JsSource, literals: &mut LiteralPositions) -> Ve
 
     let mut routes = Vec::new();
     for (i, tok) in js.tokens.iter().enumerate() {
-        let lhs_end = if tok.text == "pathname" && js_text(js, i as isize - 1) != "." {
+        let lhs_end = if tok.text == "pathname" && js.text_at(i as isize - 1) != "." {
             i
         } else if is_identifier(&tok.text)
-            && (words_eq(js, (i + 1) as isize, (i + 3) as isize, &[".", "pathname"])
-                || words_eq(js, (i + 1) as isize, (i + 3) as isize, &[".", "url"]))
+            && (js.words_are(i + 1, i + 3, &[".", "pathname"])
+                || js.words_are(i + 1, i + 3, &[".", "url"]))
         {
             i + 2
         } else {
@@ -273,9 +244,9 @@ fn extract_raw_http_routes(js: &JsSource, literals: &mut LiteralPositions) -> Ve
         let mut path_tok: Option<&Token> = None;
         let eq = lhs_end + 1;
         let mut lit_idx: isize = -1;
-        if words_eq(js, eq as isize, (eq + 3) as isize, &["=", "=", "="]) {
+        if js.words_are(eq, eq + 3, &["=", "=", "="]) {
             lit_idx = (eq + 3) as isize;
-        } else if words_eq(js, eq as isize, (eq + 2) as isize, &["=", "="]) {
+        } else if js.words_are(eq, eq + 2, &["=", "="]) {
             lit_idx = (eq + 2) as isize;
         }
         if lit_idx >= 0 {
@@ -286,19 +257,18 @@ fn extract_raw_http_routes(js: &JsSource, literals: &mut LiteralPositions) -> Ve
                     path_tok = Some(cand);
                 }
             }
-        } else if words_eq(js, (lhs_end + 1) as isize, (lhs_end + 4) as isize, &[".", "startsWith", "("])
+        } else if js.words_are(lhs_end + 1, lhs_end + 4, &[".", "startsWith", "("])
             && js.closes.contains_key(&(lhs_end + 3))
         {
             let args = js.parts(lhs_end + 3);
-            if let Some(first) = args.first() {
-                if let Some(cand) = span_literal(js, *first) {
+            if let Some(first) = args.first()
+                && let Some(cand) = span_literal(js, *first) {
                     let raw = cand.literal(false).unwrap_or_default();
                     if raw.starts_with('/') && raw != "/" && !ends_with_static_asset(&raw) {
                         matched_path = format!("{}/*", raw.trim_end_matches('/'));
                         path_tok = Some(cand);
                     }
                 }
-            }
         }
 
         let Some(path_tok) = path_tok else { continue };
@@ -344,11 +314,10 @@ fn manifest_detected(src: &str) -> bool {
         return false;
     };
     for key in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
-        if let Some(group) = obj.get(key).and_then(|v| v.as_object()) {
-            if PACKAGES.iter().any(|package| group.contains_key(*package)) {
+        if let Some(group) = obj.get(key).and_then(|v| v.as_object())
+            && PACKAGES.iter().any(|package| group.contains_key(*package)) {
                 return true;
             }
-        }
     }
     false
 }
@@ -446,17 +415,6 @@ pub(crate) fn function_body(js: &JsSource, mut start: usize) -> Option<(String, 
     None
 }
 
-fn posix_dirname(path: &str) -> String {
-    match path.rsplit_once('/') {
-        Some((dir, _)) => dir.to_string(),
-        None => String::new(),
-    }
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
 pub(crate) struct NodeModule {
     pub rel: String,
     pub js: Arc<JsSource>,
@@ -505,13 +463,12 @@ impl NodeModule {
         module.collect_declarations();
         let tables = module.tables.clone();
         for (i, token) in module.js.tokens.iter().enumerate() {
-            if tables.contains_key(&token.text) && words_eq(&module.js, (i + 1) as isize, (i + 4) as isize, &[".", "forEach", "("]) {
+            if tables.contains_key(&token.text) && module.js.words_are(i + 1, i + 4, &[".", "forEach", "("]) {
                 let args = module.js.parts(i + 3);
-                if let Some(first) = args.first() {
-                    if let Some(body) = function_body(&module.js, first.0) {
+                if let Some(first) = args.first()
+                    && let Some(body) = function_body(&module.js, first.0) {
                         module.loops.push((body.1, body.2, body.0, token.text.clone()));
                     }
-                }
             }
         }
         module
@@ -523,7 +480,7 @@ impl NodeModule {
             let word = self.js.tokens[i].text.clone();
             if matches!(word.as_str(), "const" | "let" | "var") && is_identifier(self.js.text(i + 1)) {
                 let name = self.js.text(i + 1).to_string();
-                if js_text(&self.js, i as isize - 1) == "export" {
+                if self.js.text_at(i as isize - 1) == "export" {
                     self.exports.insert(name.clone(), name.clone());
                 }
                 let mut equals = i + 2;
@@ -549,10 +506,10 @@ impl NodeModule {
                 let name = self.js.text(i + 1).to_string();
                 if let Some(body) = function_body(&self.js, i) {
                     self.functions.insert(name.clone(), body);
-                    let preceding = i as isize - if js_text(&self.js, i as isize - 1) == "async" { 2 } else { 1 };
-                    if js_text(&self.js, preceding) == "default" && js_text(&self.js, preceding - 1) == "export" {
+                    let preceding = i as isize - if self.js.text_at(i as isize - 1) == "async" { 2 } else { 1 };
+                    if self.js.text_at(preceding) == "default" && self.js.text_at(preceding - 1) == "export" {
                         self.exports.insert("default".into(), name);
-                    } else if js_text(&self.js, preceding) == "export" {
+                    } else if self.js.text_at(preceding) == "export" {
                         self.exports.insert(name.clone(), name);
                     }
                 }
@@ -570,7 +527,7 @@ impl NodeModule {
                         self.exports.insert("default".into(), self.js.text(start).to_string());
                     }
                 }
-            } else if word == "module" && words_eq(&self.js, (i + 1) as isize, (i + 4) as isize, &[".", "exports", "="]) {
+            } else if word == "module" && self.js.words_are(i + 1, i + 4, &[".", "exports", "="]) {
                 let start = i + 4;
                 if self.js.text(start) == "{" {
                     self.export_members(start);
@@ -615,15 +572,14 @@ impl NodeModule {
         let receiver = self.js.text(start).to_string();
         let (mut package, mut member) = self.packages.get(&receiver).cloned().unwrap_or_default();
         let mut after = start + 1;
-        if words_eq(&self.js, start as isize, (start + 2) as isize, &["require", "("]) {
+        if self.js.words_are(start, start + 2, &["require", "("]) {
             let args = self.js.parts(start + 1);
-            if args.len() == 1 {
-                if let Some(literal) = span_literal(&self.js, args[0]) {
+            if args.len() == 1
+                && let Some(literal) = span_literal(&self.js, args[0]) {
                     package = literal.literal(false).unwrap_or_default();
                     member = "default".into();
                     after = close_or(&self.js, start + 1) + 1;
                 }
-            }
         }
         if self.js.text(after) == "." {
             member = self.js.text(after + 1).to_string();
@@ -658,13 +614,12 @@ impl NodeModule {
             if self.js.text(tail) == "." {
                 self.chains.insert(tail, name.to_string());
             }
-            if package == "hono" && words_eq(&self.js, tail as isize, (tail + 3) as isize, &[".", "basePath", "("]) {
+            if package == "hono" && self.js.words_are(tail, tail + 3, &[".", "basePath", "("]) {
                 let args = self.js.parts(tail + 2);
-                if let Some(first) = args.first() {
-                    if let Some(path) = span_literal(&self.js, *first) {
+                if let Some(first) = args.first()
+                    && let Some(path) = span_literal(&self.js, *first) {
                         self.base_paths.insert(name.to_string(), path.clone());
                     }
-                }
             }
             return true;
         }
@@ -677,13 +632,11 @@ impl NodeModule {
         if is_identifier(name) && end == start + 1 {
             return Some(self.imports.get(name).cloned().unwrap_or_else(|| (String::new(), name.to_string())));
         }
-        if end == start + 3 && self.js.text(start + 1) == "." {
-            if let Some((module, member)) = self.imports.get(name) {
-                if member == "*" || member == "default" {
+        if end == start + 3 && self.js.text(start + 1) == "."
+            && let Some((module, member)) = self.imports.get(name)
+                && (member == "*" || member == "default") {
                     return Some((module.clone(), self.js.text(start + 2).to_string()));
                 }
-            }
-        }
         if let Some(js_arg) = self.js.literal_require(start, end) {
             let module = resolve_module(&self.rel, &js_arg, &self.sources);
             if !module.is_empty() {
@@ -778,7 +731,7 @@ impl NodeModule {
                 let Some(close) = js.closes.get(&(index + 1)) else { continue };
                 close + 1
             } else if self.imports.contains_key(&token.text)
-                && !matches!(js_text(js, index as isize - 1), "." | "function" | "new")
+                && !matches!(js.text_at(index as isize - 1), "." | "function" | "new")
             {
                 index + 1
             } else {
@@ -807,7 +760,7 @@ impl NodeModule {
         for (i, token) in self.js.tokens.iter().enumerate() {
             let (receiver, dot) = if let Some(receiver) = chained.remove(&i) {
                 (receiver, i)
-            } else if js_text(&self.js, i as isize - 1) != "." && self.js.text(i + 1) == "." {
+            } else if self.js.text_at(i as isize - 1) != "." && self.js.text(i + 1) == "." {
                 (token.text.clone(), i + 1)
             } else {
                 continue;
@@ -859,9 +812,9 @@ impl NodeModule {
                     .get(self.js.text(second + 2))
                     .copied()
                     .and_then(|span| self.target(span));
-                if let (Some(path), Some(target)) = (path, target) {
-                    if let Some(prefix) = path.literal(false) {
-                        if prefix.starts_with('/') {
+                if let (Some(path), Some(target)) = (path, target)
+                    && let Some(prefix) = path.literal(false)
+                        && prefix.starts_with('/') {
                             out.push((
                                 Mount {
                                     parent: owner.clone(),
@@ -873,8 +826,6 @@ impl NodeModule {
                                 path,
                             ));
                         }
-                    }
-                }
             }
         }
         out
@@ -909,7 +860,7 @@ impl NodeModule {
             }
         }
         for scopes_for_receiver in scopes.values_mut() {
-            scopes_for_receiver.sort_by(|a, b| b.1.cmp(&a.1));
+            scopes_for_receiver.sort_by_key(|a| std::cmp::Reverse(a.1));
         }
         let methods = methods_set();
         for (i, receiver, opening) in self.calls() {
@@ -1009,15 +960,13 @@ impl NodeModule {
                 if imported == Some("fastify-plugin") && self.js.closes.get(&(first + 1)) == Some(&(end - 1)) {
                     target = self.js.parts(first + 1).first().and_then(|&span| self.target(span));
                 }
-                if target.is_none() {
-                    if let Some(body) = function_body(&self.js, args[0].0) {
-                        if body.2 == args[0].1.saturating_sub(1) {
+                if target.is_none()
+                    && let Some(body) = function_body(&self.js, args[0].0)
+                        && body.2 == args[0].1.saturating_sub(1) {
                             let inline = format!("<plugin:{opening}>");
                             self.functions.insert(inline.clone(), body);
                             target = Some((String::new(), inline));
                         }
-                    }
-                }
                 if let Some(target) = target {
                     mounts.push(Mount {
                         parent: owner.clone(),
@@ -1028,11 +977,10 @@ impl NodeModule {
                     });
                 }
             }
-            if path.is_some() && (!route_methods.is_empty() || matches!(verb.as_str(), "use" | "route" | "register")) {
-                if let Some(path_tok) = &path {
+            if path.is_some() && (!route_methods.is_empty() || matches!(verb.as_str(), "use" | "route" | "register"))
+                && let Some(path_tok) = &path {
                     literals.entry(path_tok.line).or_default().insert(path_tok.column);
                 }
-            }
             let raw_path = path.as_ref().and_then(|p| p.literal(false));
             if package == "express" && matches!(raw_path.as_deref(), Some("*") | Some("/*")) {
                 let handlers: HashSet<String> = self
@@ -1042,10 +990,10 @@ impl NodeModule {
                     .enumerate()
                     .filter(|(j, t)| {
                         t.text == "getRequestHandler"
-                            && js_text(&self.js, *j as isize - 3) == "="
-                            && js_text(&self.js, *j as isize - 1) == "."
+                            && self.js.text_at(*j as isize - 3) == "="
+                            && self.js.text_at(*j as isize - 1) == "."
                     })
-                    .map(|(j, _)| js_text(&self.js, j as isize - 4).to_string())
+                    .map(|(j, _)| self.js.text_at(j as isize - 4).to_string())
                     .collect();
                 let close = self.js.closes[&opening];
                 let words = self.js.words(args[0].1, close);
@@ -1053,9 +1001,9 @@ impl NodeModule {
                     continue;
                 }
             }
-            if !route_methods.is_empty() {
-                if let Some(raw_path) = raw_path {
-                    if raw_path.starts_with('/') || raw_path.starts_with('*') {
+            if !route_methods.is_empty()
+                && let Some(raw_path) = raw_path
+                    && (raw_path.starts_with('/') || raw_path.starts_with('*')) {
                         if !chain_routes.is_empty() {
                             let entry = routes.entry(owner.clone()).or_default();
                             for (method, c_line, c_end_line, c_name, c_start, c_end) in chain_routes {
@@ -1103,8 +1051,6 @@ impl NodeModule {
                             }
                         }
                     }
-                }
-            }
         }
     }
 }
@@ -1342,13 +1288,11 @@ impl NodeWebAdapter {
         let mut entry_list: Vec<String> = entries.iter().cloned().collect();
         entry_list.sort();
         for rel in entry_list {
-            if let Some(module) = modules.get(&rel) {
-                if let Some(entry) = module.exports.get("default") {
-                    if module.functions.contains_key(entry) {
+            if let Some(module) = modules.get(&rel)
+                && let Some(entry) = module.exports.get("default")
+                    && module.functions.contains_key(entry) {
                         active_plugins.entry(rel).or_default().insert(entry.clone(), "fastify");
                     }
-                }
-            }
         }
         let mut pending: Vec<String> = modules.keys().cloned().collect();
         let mut scanned = HashMap::new();

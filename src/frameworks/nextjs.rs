@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use crate::cache::FileCache;
 use crate::constants::{DEFAULT_API_PREFIXES, HTTP_VERBS};
 use crate::discovery::rel_path;
-use crate::frameworks::common::normalize_api_path;
+use crate::frameworks::common::{file_name, normalize_api_path};
 use crate::frameworks::node_web::LiteralPositions;
 use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef};
 use crate::parsers::js_source::{is_identifier, JsSource, Token};
@@ -21,10 +21,6 @@ const CONFIG_NAMES: &[&str] = &[
     "next.config.mts",
     "next.config.cts",
 ];
-
-fn file_name(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
 
 fn normalize_rewrite_source(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -211,17 +207,6 @@ fn pages_api_capture(path: &str) -> Option<String> {
     Some(group.to_string())
 }
 
-fn words_eq(js: &JsSource, start: isize, end: isize, expected: &[&str]) -> bool {
-    let len = js.tokens.len() as isize;
-    let s = if start < 0 { (len + start).max(0) } else { start.min(len) };
-    let e = if end < 0 { (len + end).max(0) } else { end.min(len) };
-    if s >= e {
-        expected.is_empty()
-    } else {
-        js.words(s as usize, e as usize) == expected
-    }
-}
-
 pub fn nextjs_route_path(rel: &str, api_prefixes: &[String]) -> Option<String> {
     let norm_rel = rel.replace('\\', "/");
     let app = next_route_file_re().captures(&norm_rel);
@@ -268,11 +253,10 @@ fn value_exports(js: &JsSource) -> Vec<(String, usize)> {
         } else if kind == "{" {
             for (first, end) in js.parts(start) {
                 let names = js.words(first, end);
-                if names.len() == 1 || (names.len() == 3 && names[1] == "as") {
-                    if is_identifier(names[names.len() - 1]) {
+                if (names.len() == 1 || (names.len() == 3 && names[1] == "as"))
+                    && is_identifier(names[names.len() - 1]) {
                         out.push((names[names.len() - 1].to_string(), js.tokens.get(first).map(|t| t.line).unwrap_or(0)));
                     }
-                }
             }
         } else {
             let mut start = start;
@@ -326,7 +310,7 @@ fn pages_methods(js: &JsSource) -> Vec<(String, usize)> {
                 && js.words(response + 1, response + 4) == [".", "status", "("];
             let rejects = sets_status && js.words(response + 4, response + 8) == ["4", "0", "5", ")"];
             if op[0] == "!" {
-                if !(words_eq(js, i as isize - 2, i as isize, &["if", "("])
+                if !(js.words_eq_at(i as isize - 2, i as isize, &["if", "("])
                     && (value as isize) + 1 == condition_end
                     && returns
                     && rejects)
@@ -336,26 +320,21 @@ fn pages_methods(js: &JsSource) -> Vec<(String, usize)> {
             } else if rejects || !(braced || returns || sets_status) {
                 continue;
             }
-            if let Some(verb) = js.literal((value, value + 1), false) {
-                if let Some(name) = verb.literal(false) {
-                    if HTTP_VERBS.contains(&name.as_str()) && seen.insert(name.clone()) {
+            if let Some(verb) = js.literal((value, value + 1), false)
+                && let Some(name) = verb.literal(false)
+                    && HTTP_VERBS.contains(&name.as_str()) && seen.insert(name.clone()) {
                         methods.push((name, token.line));
                     }
-                }
-            }
-        } else if words_eq(js, i as isize - 2, i as isize, &["switch", "("]) && js.text(i + 4) == "{" {
+        } else if js.words_eq_at(i as isize - 2, i as isize, &["switch", "("]) && js.text(i + 4) == "{" {
             let mut j = i + 5;
             let switch_end = js.closes.get(&(i + 4)).copied().unwrap_or(i);
             while j < switch_end {
-                if js.text(j) == "case" {
-                    if let Some(verb) = js.literal((j + 1, j + 2), false) {
-                        if let Some(name) = verb.literal(false) {
-                            if HTTP_VERBS.contains(&name.as_str()) && seen.insert(name.clone()) {
+                if js.text(j) == "case"
+                    && let Some(verb) = js.literal((j + 1, j + 2), false)
+                        && let Some(name) = verb.literal(false)
+                            && HTTP_VERBS.contains(&name.as_str()) && seen.insert(name.clone()) {
                                 methods.push((name, js.tokens.get(j).map(|t| t.line).unwrap_or(0)));
                             }
-                        }
-                    }
-                }
                 j = js.closes.get(&j).copied().unwrap_or(j) + 1;
             }
         }

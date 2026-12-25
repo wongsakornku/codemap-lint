@@ -3,6 +3,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn write_cache_file_atomic(dir: &Path, entry: &Path, stem: &str, payload: &[u8]) {
+    let _ = fs::create_dir_all(dir);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{stem}.tmp.{}.{seq}", std::process::id()));
+    if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, entry).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
 
 use crate::constants::VERSION;
 use crate::models::{ApiCall, Diagnostic, GoCall, LayerFacts, Location, ProjectConfig, RouteDef};
@@ -167,6 +179,10 @@ impl FileCache {
         self.text_ref(fp).to_owned()
     }
 
+    pub(crate) fn loaded_text(&self, fp: &str) -> Option<&str> {
+        self.text.get(fp).map(String::as_str)
+    }
+
     pub(crate) fn text_ref(&mut self, fp: &str) -> &str {
         if self.text.contains_key(fp) {
             return &self.text[fp];
@@ -209,7 +225,8 @@ impl FileCache {
         }
         let prof_start = crate::profile::enabled().then(std::time::Instant::now);
         let source_root = self.source_root();
-        let results: Vec<(String, Result<(String, u64), std::io::Error>)> = pending
+        type PrefetchResult = (String, Result<(String, u64), std::io::Error>);
+        let results: Vec<PrefetchResult> = pending
             .par_iter()
             .map(|fp| {
                 let res = read_file_bytes(fp, source_root).map(|bytes| {
@@ -355,11 +372,7 @@ impl FileCache {
         let records: Vec<_> = js.tokens.iter().map(|t| (&t.text, t.line, t.column)).collect();
         let pairs: Vec<_> = js.closes.iter().collect();
         let Ok(payload) = serde_json::to_vec(&(key, records, pairs)) else { return js };
-        let _ = fs::create_dir_all(dir);
-        let tmp = dir.join(format!("js-{path_key}.json.tmp.{}", std::process::id()));
-        if fs::write(&tmp, payload).is_ok() {
-            let _ = fs::rename(&tmp, &entry);
-        }
+        write_cache_file_atomic(dir, &entry, &format!("js-{path_key}.json"), &payload);
         js
     }
 
@@ -560,11 +573,7 @@ impl FileCache {
         {
             let _p = crate::profile::scope("cache.py_facts_write");
             if let Ok(payload) = serde_json::to_vec(&(&key, &cached)) {
-                let _ = fs::create_dir_all(&dir);
-                let tmp = dir.join(format!("py-facts-{root_key}.json.tmp.{}", std::process::id()));
-                if fs::write(&tmp, payload).is_ok() {
-                    let _ = fs::rename(&tmp, &entry);
-                }
+                write_cache_file_atomic(&dir, &entry, &format!("py-facts-{root_key}.json"), &payload);
             }
         }
         facts
@@ -631,11 +640,7 @@ impl FileCache {
         let records: Vec<_> = rs.tokens.iter().map(|t| (&t.text, t.line)).collect();
         let pairs: Vec<_> = rs.closes.iter().collect();
         let Ok(payload) = serde_json::to_vec(&(key, records, pairs)) else { return rs };
-        let _ = fs::create_dir_all(dir);
-        let tmp = dir.join(format!("rust-{path_key}.json.tmp.{}", std::process::id()));
-        if fs::write(&tmp, payload).is_ok() {
-            let _ = fs::rename(&tmp, &entry);
-        }
+        write_cache_file_atomic(dir, &entry, &format!("rust-{path_key}.json"), &payload);
         rs
     }
 
@@ -717,7 +722,8 @@ impl FileCache {
             return;
         }
         let _p = crate::profile::scope("parse.py_ast_prepare");
-        let parsed: Vec<(String, Result<PyModule, (usize, String)>)> = pending
+        type ParsedPyAst = (String, Result<PyModule, (usize, String)>);
+        let parsed: Vec<ParsedPyAst> = pending
             .par_iter()
             .map(|fp| (fp.clone(), PyModule::parse(&text[fp], fp)))
             .collect();

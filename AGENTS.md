@@ -26,6 +26,16 @@
 - `src/formatters.rs`: Text and JSON output formatting.
 - `src/profile.rs`: Opt-in stage profiling (`CODEMAP_PROFILE=1`, prints timing breakdown to `stderr`).
 
+## Shared Helpers & Constants
+
+Reuse existing shared helpers instead of duplicating them in individual modules:
+
+- `src/constants.rs`: Global constants (`VERSION`, file extensions, `HTTP_VERBS`, report keys).
+- `src/frameworks/common.rs`: Path and route helpers (`file_name`, `posix_dirname`, `normalize_api_path`, `join_url_prefix`, `join_route_path`, `route_service_for`, `RouteMatcher`).
+- `src/parsers/common.rs`: Outline/text/result helpers (`cap_outline_text`, `collapse_ws`, `enclosing_fn`, `exact_text_pattern`, `sub_limit`, `cap_results`).
+- `src/parsers/js_source.rs`: Shared JS/TS constants (`JS_CONTROL`, `JS_SKIP_PREFIXES`) and `JsSource` methods (`text_at`, `words_are`, `words_eq_at`) — don't write local `js_text` / `js_words` / `words_eq` wrappers.
+- Use `slice.partition_point(|&v| v <= x)` directly instead of adding local `bisect_right` wrappers.
+
 ## Low-Token Workflow
 
 - **Known symbol or error (single layer):** run `rg -n` (or `grep -rn` if `rg` is missing) scoped to a directory/file, then read only the matching line range. Note `.rgignore` keeps `research/` searchable.
@@ -38,6 +48,7 @@
 ## Verification
 
 ```bash
+cargo fmt --check
 cargo test
 cargo clippy --all-targets
 cargo run --release -- --check
@@ -53,5 +64,5 @@ python3 scripts/benchmark.py --runs 5 --json
 - Keep `Cargo.toml` (`package.version`), `pyproject.toml` (`project.version`), and `python/code_map/__init__.py` (`__version__`) in sync.
 - Do not add `[project.scripts]` to `pyproject.toml` — `maturin` `bindings = "bin"` installs the native `codemap-lint` executable directly into `.data/scripts/`.
 - Keep `dependencies = []` (zero Python runtime dependencies).
-- Run `cargo test` and `cargo clippy --all-targets` before finishing changes, and `scripts/benchmark.py` when editing hot parsers or matchers.
+- Run `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets` before finishing changes, and `scripts/benchmark.py` when editing hot parsers or matchers.
 - When changing tokenization, parse caching, or `LayerFacts`, test cold, warm, edited, and corrupt `--parse-cache` entries.

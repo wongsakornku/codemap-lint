@@ -62,7 +62,7 @@ fn context_lines(operators: &[Value], calls: &[Value]) -> Vec<String> {
             site.get("type").and_then(|v| v.as_str()).unwrap_or("")
         ));
     }
-    by_line.into_iter().map(|(_, items)| format!("    {}", items.join(", "))).collect()
+    by_line.into_values().map(|items| format!("    {}", items.join(", "))).collect()
 }
 
 fn format_outline_item(it: &Value) -> Vec<String> {
@@ -177,12 +177,10 @@ pub fn format_find_with_options(res: &Value, limit: usize, collapse_noise: bool)
             if r.get("mount_unresolved").and_then(|v| v.as_bool()).unwrap_or(false) {
                 status.push_str(" (mount unresolved)");
             }
-            if let Some(order) = r.get("order").and_then(|v| v.as_i64()) {
-                if order != 0 { status.push_str(&format!(" #{order}")); }
-            }
-            if let Some(accept) = r.get("accept").and_then(|v| v.as_str()) {
-                if !accept.is_empty() { status.push_str(&format!(" Accept={accept}")); }
-            }
+            if let Some(order) = r.get("order").and_then(|v| v.as_i64())
+                && order != 0 { status.push_str(&format!(" #{order}")); }
+            if let Some(accept) = r.get("accept").and_then(|v| v.as_str())
+                && !accept.is_empty() { status.push_str(&format!(" Accept={accept}")); }
             if let Some(handler) = r.get("handler").and_then(|v| v.as_str()) {
                 status.push_str(&format!(" ({handler})"));
             }
@@ -373,22 +371,20 @@ pub fn format_find_with_options(res: &Value, limit: usize, collapse_noise: bool)
             }
         }
     }
-    if let Some(env) = res.get("env").and_then(|v| v.as_object()) {
-        if !env.is_empty() {
+    if let Some(env) = res.get("env").and_then(|v| v.as_object())
+        && !env.is_empty() {
             lines.push("[env]".into());
             for (k, d) in env {
                 let mut parts = Vec::new();
                 for (key, lbl) in [("reads", "read"), ("example", "example"), ("sh", "sh")] {
-                    if let Some(locs) = d.get(key).and_then(|v| v.as_array()) {
-                        if !locs.is_empty() {
+                    if let Some(locs) = d.get(key).and_then(|v| v.as_array())
+                        && !locs.is_empty() {
                             parts.push(format!("{lbl}: {}", format_locs(locs)));
                         }
-                    }
                 }
                 lines.push(format!("  {k}: {}", if parts.is_empty() { "(declared nowhere)".into() } else { parts.join(" | ") }));
             }
         }
-    }
     for sec in ["settings_uses", "settings_decl", "settings_web", "onclicks", "dom_ids"] {
         if let Some(data) = res.get(sec).and_then(|v| v.as_object()) {
             if data.is_empty() { continue; }
@@ -437,13 +433,12 @@ pub fn format_find_with_options(res: &Value, limit: usize, collapse_noise: bool)
         .and_then(|m| m.get("other"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    if let Some(trunc) = res.get("truncated").and_then(|v| v.as_object()) {
-        if !trunc.is_empty() {
+    if let Some(trunc) = res.get("truncated").and_then(|v| v.as_object())
+        && !trunc.is_empty() {
             let mut items: Vec<_> = trunc.iter().map(|(k, v)| format!("{k} +{}", v.as_u64().unwrap_or(0))).collect();
             items.sort();
             lines.push(format!("# truncated: {} (rerun with --all)", items.join(", ")));
         }
-    }
     if !arr(res, "tests").is_empty() {
         lines.push("[tests]".into());
         for t in arr(res, "tests") {
@@ -765,8 +760,8 @@ pub(crate) fn format_compact_check(
 pub fn format_check(res: &Value, info_limit: usize) -> String {
     let mut res = res.clone();
     let mut omitted = Vec::new();
-    if info_limit > 0 {
-        if let Some(obj) = res.as_object_mut() {
+    if info_limit > 0
+        && let Some(obj) = res.as_object_mut() {
             for key in INFO_KEYS {
                 if *key == "nested_git_repos" { continue; }
                 if let Some(items) = obj.get(*key).cloned() {
@@ -784,13 +779,11 @@ pub fn format_check(res: &Value, info_limit: usize) -> String {
                 }
             }
         }
-    }
     let mut lines = Vec::new();
-    if let Some(items) = res.get("unknown_setting_reads").and_then(|v| v.as_array()) {
-        if !items.is_empty() {
+    if let Some(items) = res.get("unknown_setting_reads").and_then(|v| v.as_array())
+        && !items.is_empty() {
             lines.push(format!("unknown_setting_reads: {}", items.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")));
         }
-    }
     if !arr(&res, "unmapped_fetches").is_empty() {
         lines.push("unmapped_fetches:".into());
         for f in arr(&res, "unmapped_fetches") {
@@ -811,22 +804,20 @@ pub fn format_check(res: &Value, info_limit: usize) -> String {
             lines.push(format!("  {} (served only on {}) -> {}:{}", f["raw"].as_str().unwrap_or(""), f["target_server"].as_str().unwrap_or(""), f["file"].as_str().unwrap_or(""), f["line"].as_u64().unwrap_or(0)));
         }
     }
-    if let Some(map) = res.get("missing_onclick_handlers").and_then(|v| v.as_object()) {
-        if !map.is_empty() {
+    if let Some(map) = res.get("missing_onclick_handlers").and_then(|v| v.as_object())
+        && !map.is_empty() {
             lines.push("missing_onclick_handlers:".into());
             for (fn_name, locs) in map {
                 lines.push(format!("  {fn_name}: {}", format_locs(locs.as_array().map(|a| a.as_slice()).unwrap_or(&[]))));
             }
         }
-    }
-    if let Some(map) = res.get("missing_dom_ids").and_then(|v| v.as_object()) {
-        if !map.is_empty() {
+    if let Some(map) = res.get("missing_dom_ids").and_then(|v| v.as_object())
+        && !map.is_empty() {
             lines.push("missing_dom_ids:".into());
             for (el, locs) in map {
                 lines.push(format!("  #{el}: {}", format_locs(locs.as_array().map(|a| a.as_slice()).unwrap_or(&[]))));
             }
         }
-    }
     if !arr(&res, "doc_issues").is_empty() {
         lines.push("doc_issues:".into());
         lines.extend(arr(&res, "doc_issues").iter().map(|item| format!("  {}", format_doc_issue(item))));
@@ -837,8 +828,8 @@ pub fn format_check(res: &Value, info_limit: usize) -> String {
     } else if lines.is_empty() {
         lines.push("OK (0 wiring issues)".into());
     }
-    if skipped.is_none() {
-        if let Some(coverage) = res.get("coverage") {
+    if skipped.is_none()
+        && let Some(coverage) = res.get("coverage") {
             let route_paths = coverage.get("route_paths").and_then(|v| v.as_u64()).unwrap_or(0);
             let checked = coverage.get("checked_requests").and_then(|v| v.as_u64()).unwrap_or(0);
             let matched = coverage.get("matched_paths").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -851,7 +842,6 @@ pub fn format_check(res: &Value, info_limit: usize) -> String {
                 lines.push("API coverage: no routes or requests detected".into());
             }
         }
-    }
     if !arr(&res, "unresolved_routes").is_empty() {
         lines.push("info unresolved_routes:".into());
         for route in arr(&res, "unresolved_routes") {
@@ -909,22 +899,20 @@ pub fn format_check(res: &Value, info_limit: usize) -> String {
             if !items.is_empty() {
                 lines.push(format!("info {key}: {}", items.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")));
             }
-        } else if let Some(map) = res.get(key).and_then(|v| v.as_object()) {
-            if !map.is_empty() {
+        } else if let Some(map) = res.get(key).and_then(|v| v.as_object())
+            && !map.is_empty() {
                 lines.push(format!("info {key}: {}", map.keys().cloned().collect::<Vec<_>>().join(", ")));
             }
-        }
     }
-    if let Some(map) = res.get("suspected_setting_typos").and_then(|v| v.as_object()) {
-        if !map.is_empty() {
+    if let Some(map) = res.get("suspected_setting_typos").and_then(|v| v.as_object())
+        && !map.is_empty() {
             lines.push("info suspected_setting_typos:".into());
             for (k, locs) in map {
                 lines.push(format!("  {k}: {}", format_locs(locs.as_array().map(|a| a.as_slice()).unwrap_or(&[]))));
             }
         }
-    }
-    if let Some(map) = res.get("duplicate_helpers").and_then(|v| v.as_object()) {
-        if !map.is_empty() {
+    if let Some(map) = res.get("duplicate_helpers").and_then(|v| v.as_object())
+        && !map.is_empty() {
             lines.push("info duplicate_helpers (reuse canonical shared helper):".into());
             for (name, locs) in map {
                 let slice = locs.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
@@ -932,14 +920,12 @@ pub fn format_check(res: &Value, info_limit: usize) -> String {
                 lines.push(format!("  {name} (use {canon}): {}", format_locs(slice)));
             }
         }
-    }
-    if let Some(repos) = res.get("nested_git_repos").and_then(|v| v.as_array()) {
-        if !repos.is_empty() {
+    if let Some(repos) = res.get("nested_git_repos").and_then(|v| v.as_array())
+        && !repos.is_empty() {
             let names: Vec<_> = repos.iter().filter_map(|v| v.as_str()).collect();
             let shown = if names.len() > 5 { format!("{}, ... (+{} more)", names[..5].join(", "), names.len() - 5) } else { names.join(", ") };
             lines.push(format!("info nested_git_repos: root has no .git/.codemap.toml but contains {} git repos ({shown}); rerun with --root <repo>", names.len()));
         }
-    }
     if !arr(&res, "diagnostics").is_empty() {
         lines.push("diagnostics:".into());
         for diag in arr(&res, "diagnostics") {
@@ -1138,8 +1124,8 @@ pub fn format_diff(res: &Value) -> String {
             lines.push(format!("  [{}|{}] {loc}{dynamic}", item["kind"].as_str().unwrap_or(""), item["lang"].as_str().unwrap_or("")));
         }
     }
-    if let Some(errs) = res.get("wiring_errors").and_then(|v| v.as_object()) {
-        if !errs.is_empty() {
+    if let Some(errs) = res.get("wiring_errors").and_then(|v| v.as_object())
+        && !errs.is_empty() {
             lines.push("[wiring_errors]".into());
             for f in arr(&Value::Object(errs.clone()), "unmapped_fetches") {
                 lines.push(format!("  unmapped_fetch: {} -> {}:{}", f["raw"].as_str().unwrap_or(""), f["file"].as_str().unwrap_or(""), f["line"].as_u64().unwrap_or(0)));
@@ -1162,14 +1148,12 @@ pub fn format_diff(res: &Value) -> String {
                 }
             }
         }
-    }
-    if let Some(trunc) = res.get("truncated").and_then(|v| v.as_object()) {
-        if !trunc.is_empty() {
+    if let Some(trunc) = res.get("truncated").and_then(|v| v.as_object())
+        && !trunc.is_empty() {
             let mut items: Vec<_> = trunc.iter().map(|(k, v)| format!("{k} +{}", v.as_u64().unwrap_or(0))).collect();
             items.sort();
             lines.push(format!("# truncated: {} (rerun with --all)", items.join(", ")));
         }
-    }
     lines.push(format_coverage_line(res.get("scan_coverage")));
     if !routes.is_empty() {
         let first_path = routes[0]["path"].as_str().unwrap_or("");

@@ -70,12 +70,11 @@ fn merge_config_dicts(base: toml::Value, override_v: toml::Value) -> toml::Value
     match (base, override_v) {
         (toml::Value::Table(mut b), toml::Value::Table(o)) => {
             for (k, v) in o {
-                if let (Some(existing), true) = (b.get(&k).cloned(), v.is_table()) {
-                    if existing.is_table() {
+                if let (Some(existing), true) = (b.get(&k).cloned(), v.is_table())
+                    && existing.is_table() {
                         b.insert(k, merge_config_dicts(existing, v));
                         continue;
                     }
-                }
                 b.insert(k, v);
             }
             toml::Value::Table(b)
@@ -113,15 +112,14 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
             .ok_or_else(|| "services must be an array of tables".to_string())?;
         for (idx, svc) in arr.iter().enumerate() {
             let svc_tbl = reject_unknown_keys(svc, SERVICE_KEYS, &format!("services[{idx}]"))?;
-            if let Some(toml::Value::String(name)) = svc_tbl.get("name") {
-                if !name.is_empty() {
+            if let Some(toml::Value::String(name)) = svc_tbl.get("name")
+                && !name.is_empty() {
                     services.push(ServiceConfig {
                         name: name.clone(),
                         route_files: str_tuple(svc_tbl.get("route_files"), Vec::new()),
                         web_files: str_tuple(svc_tbl.get("web_files"), Vec::new()),
                     });
                 }
-            }
         }
     }
 
@@ -304,15 +302,14 @@ pub fn load_config(root: &Path, config_path: Option<&Path>, user_config_path: Op
     } else {
         None
     };
-    if let Some(u) = u_cand {
-        if u.is_file() {
+    if let Some(u) = u_cand
+        && u.is_file() {
             user_data = load_toml_file(&u)?;
             if u.file_name().and_then(|n| n.to_str()) == Some(PYPROJECT_FILENAME) {
                 user_data = pyproject_section(&user_data)?.unwrap_or(toml::Value::Table(Default::default()));
             }
             user_source = Some(u.canonicalize().unwrap_or(u));
         }
-    }
 
     if let Some(path) = config_path {
         let mut data = load_toml_file(path)?;

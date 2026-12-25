@@ -10,9 +10,7 @@ fn compute_line_starts(source: &str) -> Vec<usize> {
     starts.push(0);
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\n' {
-            starts.push(i + 1);
-        } else if bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+        if bytes[i] == b'\n' || (bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
             starts.push(i + 1);
         }
         i += 1;
@@ -519,12 +517,11 @@ pub fn collect_py_imports(
                 for alias in &node.names {
                     let local = alias.asname.as_ref().map(ident).unwrap_or_else(|| ident(&alias.name)).to_string();
                     let cand = if mod_name.is_empty() { ident(&alias.name).to_string() } else { format!("{mod_name}.{}", ident(&alias.name)) };
-                    if let Some(sub_rel) = module_to_rel.get(&cand) {
-                        if target_rel.as_ref() != Some(sub_rel) {
+                    if let Some(sub_rel) = module_to_rel.get(&cand)
+                        && target_rel.as_ref() != Some(sub_rel) {
                             mod_aliases.insert(local, sub_rel.clone());
                             continue;
                         }
-                    }
                     if let Some(trel) = &target_rel {
                         imports.insert(local, (trel.clone(), ident(&alias.name).to_string()));
                     } else if let Some(fallback) = module_to_rel.get(ident(&alias.name)) {

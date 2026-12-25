@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::cache::FileCache;
 use crate::constants::HTTP_VERBS;
 use crate::discovery::rel_path;
-use crate::frameworks::common::{normalize_api_path, route_service_for};
+use crate::frameworks::common::{file_name, normalize_api_path, route_service_for};
 use crate::frameworks::node_web::{function_body, LiteralPositions, NodeModule};
 use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef};
 use crate::parsers::js_source::{is_identifier, JsSource, Token};
@@ -21,22 +21,6 @@ const CONFIG_NAMES: &[&str] = &[
     "vite.config.cts",
 ];
 const HOOKS: &[&str] = &["configureServer", "configurePreviewServer"];
-
-fn js_text(js: &JsSource, index: isize) -> &str {
-    if index < 0 {
-        ""
-    } else {
-        js.text(index as usize)
-    }
-}
-
-fn words_eq(js: &JsSource, start: usize, end: usize, expected: &[&str]) -> bool {
-    js.words(start, end) == expected
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
 
 fn local_helper(js: &JsSource, name: &str, at: usize) -> Option<(String, usize, usize)> {
     let mut scopes: Vec<(isize, usize)> = js
@@ -89,17 +73,15 @@ fn hook_bodies(js: &JsSource) -> Vec<(String, usize, usize)> {
 fn method_guards(js: &JsSource, req: &str, start: usize, end: usize) -> Vec<String> {
     let mut out = Vec::new();
     for i in start..end {
-        if !words_eq(js, i, i + 7, &["if", "(", req, ".", "method", "=", "="]) {
+        if !js.words_are(i, i + 7, &["if", "(", req, ".", "method", "=", "="]) {
             continue;
         }
         let value = i + if js.text(i + 7) == "=" { 8 } else { 7 };
-        if let Some(literal) = js.literal((value, value + 1), false) {
-            if let Some(verb) = literal.literal(false) {
-                if HTTP_VERBS.contains(&verb.as_str()) {
+        if let Some(literal) = js.literal((value, value + 1), false)
+            && let Some(verb) = literal.literal(false)
+                && HTTP_VERBS.contains(&verb.as_str()) {
                     out.push(verb);
                 }
-            }
-        }
     }
     out
 }
@@ -110,33 +92,32 @@ fn path_guard(js: &JsSource, req: &str, next_name: &str, start: usize, end: usiz
     for i in start..end {
         if js.text(i) == "const"
             && is_identifier(js.text(i + 1))
-            && words_eq(js, i + 2, i + 6, &["=", req, ".", "url"])
+            && js.words_are(i + 2, i + 6, &["=", req, ".", "url"])
         {
             aliases.insert(js.text(i + 1).to_string());
         }
-        if !words_eq(js, i, i + 2, &["if", "("]) {
+        if !js.words_are(i, i + 2, &["if", "("]) {
             continue;
         }
         let mut value = i + 2;
-        if words_eq(js, value, value + 3, &[req, ".", "url"]) {
+        if js.words_are(value, value + 3, &[req, ".", "url"]) {
             value += 3;
         } else if aliases.contains(js.text(value)) {
             value += 1;
         } else {
             continue;
         }
-        if !words_eq(js, value, value + 2, &["!", "="]) {
+        if !js.words_are(value, value + 2, &["!", "="]) {
             continue;
         }
         value += if js.text(value + 2) == "=" { 3 } else { 2 };
-        if !words_eq(js, value + 1, value + 6, &[")", "return", next_name, "(", ")"]) {
+        if !js.words_are(value + 1, value + 6, &[")", "return", next_name, "(", ")"]) {
             continue;
         }
-        if let Some(path) = js.literal((value, value + 1), false) {
-            if path.literal(false).unwrap_or_default().starts_with('/') {
+        if let Some(path) = js.literal((value, value + 1), false)
+            && path.literal(false).unwrap_or_default().starts_with('/') {
                 paths.push(path.clone());
             }
-        }
     }
     if paths.len() == 1 {
         paths.into_iter().next()
@@ -156,20 +137,19 @@ fn stack_routes(
     use_pat.extend([".", "use", "("]);
     let mut out = Vec::new();
     for i in (start + 1)..end {
-        if js.words(i, i + use_pat.len()) != use_pat || js_text(js, i as isize - 1) == "." {
+        if js.words(i, i + use_pat.len()) != use_pat || js.text_at(i as isize - 1) == "." {
             continue;
         }
         let opening = i + use_pat.len() - 1;
         let parts = js.parts(opening);
-        if parts.len() >= 2 {
-            if let Some(mount) = js.literal(parts[0], false) {
+        if parts.len() >= 2
+            && let Some(mount) = js.literal(parts[0], false) {
                 let path = mount.literal(false).unwrap_or_default();
                 if path.starts_with('/') && !path.trim_matches('/').is_empty() {
                     out.push((mount.clone(), "ANY".into(), true, 0, 0));
                 }
                 continue;
             }
-        }
         let first = opening + 1;
         if js.text(first) != "(" {
             continue;
@@ -187,14 +167,13 @@ fn stack_routes(
         };
         let mut methods: HashSet<String> = method_guards(js, &req, body + 1, body_end).into_iter().collect();
         for j in (body + 1)..body_end {
-            if js_text(js, j as isize - 1) == "." || js.words(j + 1, j + 3) != ["(", req.as_str()] {
+            if js.text_at(j as isize - 1) == "." || js.words(j + 1, j + 3) != ["(", req.as_str()] {
                 continue;
             }
-            if let Some(responder) = module.functions.get(js.text(j)) {
-                if (responder.1, responder.2) != (start, end) {
+            if let Some(responder) = module.functions.get(js.text(j))
+                && (responder.1, responder.2) != (start, end) {
                     methods.extend(method_guards(js, &responder.0, responder.1 + 1, responder.2));
                 }
-            }
         }
         let body_start_line = js.tokens.get(body).map(|t| t.line).unwrap_or(0);
         let body_end_line = js.tokens.get(body_end).map(|t| t.line).unwrap_or(0);
@@ -279,11 +258,10 @@ fn proxy_prefixes(js: &JsSource) -> (HashSet<String>, Vec<Token>) {
         let proxy_open = proxy_open as usize;
         let proxy_end = js.closes[&proxy_open];
         for j in (proxy_open + 1)..proxy_end {
-            if let Some(tok) = js.tokens.get(j) {
-                if tok.literal(true).is_some() {
+            if let Some(tok) = js.tokens.get(j)
+                && tok.literal(true).is_some() {
                     lit_tokens.push(tok.clone());
                 }
-            }
         }
         for (start, end) in js.parts(proxy_open) {
             if start + 2 < end && js.text(start + 1) == ":" {
@@ -365,7 +343,7 @@ impl ViteAdapter {
                     }
                     for j in (start + 1)..end {
                         if js.words(j + 1, j + 6) != ["(", server.as_str(), ".", "middlewares", ")"]
-                            || js_text(&js, j as isize - 1) == "."
+                            || js.text_at(j as isize - 1) == "."
                         {
                             continue;
                         }
@@ -384,14 +362,13 @@ impl ViteAdapter {
             if has_proxy {
                 let (prefixes, lit_tokens) = proxy_prefixes(&js);
                 facts.proxy_prefixes.extend(prefixes);
-                if let Some(route_literals) = route_literals.as_mut() {
-                    if !lit_tokens.is_empty() {
+                if let Some(route_literals) = route_literals.as_mut()
+                    && !lit_tokens.is_empty() {
                         let file_lits = route_literals.entry(rel.clone()).or_default();
                         for tok in lit_tokens {
                             file_lits.entry(tok.line).or_default().insert(tok.column);
                         }
                     }
-                }
             }
         }
         let mut target_list: Vec<(String, String)> = targets.into_iter().collect();

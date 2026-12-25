@@ -235,10 +235,6 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn bisect_right(arr: &[usize], x: usize) -> usize {
-    arr.partition_point(|&v| v <= x)
-}
-
 fn unique_paths(paths: impl IntoIterator<Item = SpringPath>) -> Vec<SpringPath> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -310,8 +306,8 @@ pub fn mask_jvm_comments_and_strings(line: &str, in_block_comment: bool) -> (Str
             }
             if nxt == '/' {
                 let rest = n - i;
-                code_chars.extend(std::iter::repeat(' ').take(rest));
-                bracket_chars.extend(std::iter::repeat(' ').take(rest));
+                code_chars.extend(std::iter::repeat_n(' ', rest));
+                bracket_chars.extend(std::iter::repeat_n(' ', rest));
                 break;
             }
         }
@@ -452,11 +448,10 @@ pub fn spring_yaml_key_lines(lines: &[String]) -> HashMap<String, Vec<usize>> {
             continue;
         }
         let indent = (cleaned.len() - cleaned.trim_start().len()) as i32;
-        if let Some(bi) = block_indent {
-            if indent > bi {
+        if let Some(bi) = block_indent
+            && indent > bi {
                 continue;
             }
-        }
         block_indent = None;
         if stripped.starts_with('-') {
             continue;
@@ -671,12 +666,12 @@ fn collect_config_types(code: &str, brackets: &str) -> HashMap<String, Vec<(Stri
         }
         let brace = brace.unwrap();
         let body_end = brace_end(brackets, brace);
-        let body_code = if brace + 1 <= code.len() && body_end <= code.len() {
+        let body_code = if brace < code.len() && body_end <= code.len() {
             &code[brace + 1..body_end]
         } else {
             ""
         };
-        let body_br = if brace + 1 <= brackets.len() && body_end <= brackets.len() {
+        let body_br = if brace < brackets.len() && body_end <= brackets.len() {
             &brackets[brace + 1..body_end]
         } else {
             ""
@@ -813,12 +808,11 @@ pub fn conditional_property_reads(lines: &[String]) -> Vec<(usize, String)> {
         if broke {
             continue;
         }
-        if names.is_empty() {
-            if let Some((_, Some(v))) = match_conditional_value(args) {
+        if names.is_empty()
+            && let Some((_, Some(v))) = match_conditional_value(args) {
                 names.insert(v);
             }
-        }
-        let lineno = bisect_right(&newlines, annotation.start()) + 1;
+        let lineno = newlines.partition_point(|&v| v <= annotation.start()) + 1;
         let mut sorted: Vec<_> = names.into_iter().collect();
         sorted.sort();
         for name in sorted {
@@ -842,14 +836,13 @@ fn class_strings(lines: &[String], start: usize) -> HashMap<String, String> {
     let mut fields = HashMap::new();
     let mut depth = 0i32;
     let mut in_comment = false;
-    for idx in start..lines.len() {
-        let (code, brackets, next) = mask_jvm_comments_and_strings(&lines[idx], in_comment);
+    for line in lines.iter().skip(start) {
+        let (code, brackets, next) = mask_jvm_comments_and_strings(line, in_comment);
         in_comment = next;
-        if depth == 1 {
-            if let Some(field) = string_field_re().captures(&code) {
+        if depth == 1
+            && let Some(field) = string_field_re().captures(&code) {
                 fields.insert(field[1].to_string(), field[2].to_string());
             }
-        }
         depth += brackets.chars().filter(|c| *c == '{').count() as i32;
         depth -= brackets.chars().filter(|c| *c == '}').count() as i32;
         if depth <= 0 && brackets.contains('}') {
@@ -894,11 +887,10 @@ pub fn extract_spring_mapping_specs(ann_text: &str, default_method: Option<&str>
             vec![SpringPath::Literal(String::new())]
         } else {
             let mut value = named_attr_split_re().splitn(value, 2).next().unwrap_or(value).trim().to_string();
-            if value.starts_with('{') || value.starts_with('[') {
-                if value.len() >= 2 {
+            if (value.starts_with('{') || value.starts_with('['))
+                && value.len() >= 2 {
                     value = value[1..value.len() - 1].to_string();
                 }
-            }
             let mut paths = Vec::new();
             for token in path_token_re().find_iter(&value) {
                 let tok = token.as_str().trim();
@@ -937,14 +929,13 @@ pub fn kotlin_string_constants(lines: &[String]) -> Vec<(String, String)> {
                 owner = format!("{}.", &m[1]);
             }
         }
-        if depth == 0 || (depth == 1 && !owner.is_empty()) {
-            if let Some(m) = kotlin_const_re().captures(line) {
+        if (depth == 0 || (depth == 1 && !owner.is_empty()))
+            && let Some(m) = kotlin_const_re().captures(line) {
                 let next_ok = index + 1 == nonempty.len() || !code[nonempty[index + 1]].trim_start().starts_with('+');
                 if next_ok {
                     out.push((format!("{package}{owner}{}", &m[1]), m[2].to_string()));
                 }
             }
-        }
         depth += mask.chars().filter(|c| *c == '{').count() as i32;
         depth -= mask.chars().filter(|c| *c == '}').count() as i32;
     }
@@ -970,11 +961,10 @@ pub fn kotlin_mapping_imports(lines: &[String], constants: &HashMap<String, Vec<
             let target = m[1].to_string();
             let alias = m.get(2).map(|g| g.as_str().to_string());
             let short = alias.unwrap_or_else(|| target.rsplit('.').next().unwrap_or(&target).to_string());
-            if let Some(values) = constants.get(&target) {
-                if values.len() == 1 {
+            if let Some(values) = constants.get(&target)
+                && values.len() == 1 {
                     fields.insert(short.clone(), values[0].clone());
                 }
-            }
             let prefix = format!("{target}.");
             for (name, values) in constants {
                 if values.len() == 1 && name.starts_with(&prefix) {
@@ -1009,15 +999,14 @@ fn java_block_end(lines: &[String], start_idx: usize) -> usize {
                 return idx + 1;
             }
         }
-        if !seen_open && paren_depth <= 0 && idx == start_idx && cleaned.contains('=') && !cleaned.contains('{') {
-            if !lines[idx].trim_end().ends_with('=') {
+        if !seen_open && paren_depth <= 0 && idx == start_idx && cleaned.contains('=') && !cleaned.contains('{')
+            && !lines[idx].trim_end().ends_with('=') {
                 return idx + 1;
             }
-        }
         if !seen_open && paren_depth <= 0 && cleaned.trim_end().ends_with(')') && !cleaned.contains('{') {
             let mut nxt = String::new();
-            for j in (idx + 1)..lines.len().min(idx + 4) {
-                let s = lines[j].trim();
+            for line in lines.iter().take(lines.len().min(idx + 4)).skip(idx + 1) {
+                let s = line.trim();
                 if !s.is_empty() && !s.starts_with("//") {
                     nxt = s.to_string();
                     break;
@@ -1045,20 +1034,20 @@ pub fn iter_java_members(lines: &[String], include_end: bool, mapping_imports: O
     let mut pending_anns: Vec<(usize, String)> = Vec::new();
     let mut in_ann_parens = 0i32;
     let mut brace_depth = 0i32;
-    let mut class_stack: Vec<(i32, String, Vec<SpringPath>, HashMap<String, String>)> = Vec::new();
+    type ClassFrame = (i32, String, Vec<SpringPath>, HashMap<String, String>);
+    let mut class_stack: Vec<ClassFrame> = Vec::new();
     let has_fields = lines.iter().any(|l| l.contains("Mapping")) && lines.iter().any(|l| string_field_re().is_match(l));
-    let mut pending_class: Option<(i32, String, Vec<SpringPath>, HashMap<String, String>)> = None;
+    let mut pending_class: Option<ClassFrame> = None;
     let mut in_block_comment = false;
 
-    let advance = |delta: i32, brace_depth: &mut i32, pending_class: &mut Option<(i32, String, Vec<SpringPath>, HashMap<String, String>)>, class_stack: &mut Vec<(i32, String, Vec<SpringPath>, HashMap<String, String>)>| {
+    let advance = |delta: i32, brace_depth: &mut i32, pending_class: &mut Option<ClassFrame>, class_stack: &mut Vec<ClassFrame>| {
         let prev = *brace_depth;
         *brace_depth += delta;
-        if let Some(pc) = pending_class.clone() {
-            if *brace_depth > prev && prev == pc.0 {
+        if let Some(pc) = pending_class.clone()
+            && *brace_depth > prev && prev == pc.0 {
                 class_stack.push((*brace_depth, pc.1, pc.2, pc.3));
                 *pending_class = None;
             }
-        }
     };
 
     for (idx, raw) in lines.iter().enumerate() {
@@ -1149,8 +1138,8 @@ pub fn iter_java_members(lines: &[String], include_end: bool, mapping_imports: O
             pending_anns = pending_anns.into_iter().map(|(ln, txt)| (ln, resolve_mapping(&txt, &fields))).collect();
         }
 
-        if let Some(kfm) = kotlin_fun_re().captures(&code_line) {
-            if brace_depth == 0 || class_stack.last().is_some_and(|c| brace_depth == c.0) {
+        if let Some(kfm) = kotlin_fun_re().captures(&code_line)
+            && (brace_depth == 0 || class_stack.last().is_some_and(|c| brace_depth == c.0)) {
                 if pending_class.as_ref().is_some_and(|pc| brace_depth == pc.0) {
                     pending_class = None;
                 }
@@ -1179,11 +1168,10 @@ pub fn iter_java_members(lines: &[String], include_end: bool, mapping_imports: O
                 advance(delta, &mut brace_depth, &mut pending_class, &mut class_stack);
                 continue;
             }
-        }
 
         let in_class_body = class_stack.last().is_some_and(|c| brace_depth == c.0);
-        if in_class_body && !code_line.split('(').next().unwrap_or("").contains('=') {
-            if let Some(mm) = java_method_re().captures(&code_line) {
+        if in_class_body && !code_line.split('(').next().unwrap_or("").contains('=')
+            && let Some(mm) = java_method_re().captures(&code_line) {
                 let mname = mm[1].to_string();
                 let cls = class_stack.last().unwrap();
                 let before = &code_line[..mm.get(1).unwrap().start()];
@@ -1202,7 +1190,6 @@ pub fn iter_java_members(lines: &[String], include_end: bool, mapping_imports: O
                     continue;
                 }
             }
-        }
 
         pending_anns.clear();
         advance(delta, &mut brace_depth, &mut pending_class, &mut class_stack);
@@ -1240,14 +1227,13 @@ fn operators(lines: &[String], masked: &[String], start: usize, end: usize) -> V
                     op_idx = Some(ops.len() - 1);
                 }
                 pending.push(op_idx);
-            } else if let Some(slot) = pending.pop() {
-                if let Some(i) = slot {
+            } else if let Some(slot) = pending.pop()
+                && let Some(i) = slot {
                     let op_line = ops[i].get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                     if line > op_line {
                         ops[i].insert("end".into(), json!(line));
                     }
                 }
-            }
         }
     }
     ops.into_iter().map(Value::Object).collect()
@@ -1671,11 +1657,10 @@ pub fn find_java_symbols(
     def_names.dedup();
     let mut candidates: HashMap<String, HashSet<String>> = HashMap::new();
     for definition in &defs {
-        if definition["kind"] == "method" {
-            if let Some(name) = definition["name"].as_str() {
+        if definition["kind"] == "method"
+            && let Some(name) = definition["name"].as_str() {
                 candidates.entry(name.rsplit('.').next().unwrap_or(name).to_string()).or_default().insert(name.to_string());
             }
-        }
     }
     let mut calls = Vec::new();
     let call_pat = if def_names.is_empty() {
@@ -1696,7 +1681,7 @@ pub fn find_java_symbols(
             let mut seen_lines = HashSet::new();
             for site in dotted_find_iter(pat, &source) {
                 let name_start = site.get(2).map(|m| m.start()).unwrap_or(0);
-                let lineno = bisect_right(&newlines, name_start) + 1;
+                let lineno = newlines.partition_point(|&v| v <= name_start) + 1;
                 if !seen_lines.insert(lineno) {
                     continue;
                 }
@@ -1708,8 +1693,8 @@ pub fn find_java_symbols(
     let text_pat = if exact { Some(exact_text_pattern(query, case_sensitive)) } else { None };
     let def_locs: HashSet<(String, usize)> = defs.iter().filter_map(|d| Some((d["file"].as_str()?.to_string(), d["line"].as_u64()? as usize))).collect();
 
-    if qualified.is_none() {
-        if let Some(call_pat) = &call_pat {
+    if qualified.is_none()
+        && let Some(call_pat) = &call_pat {
             for (rel, lines) in &lines_by_file {
                 let mut in_block = false;
                 for (idx, raw_line) in lines.iter().enumerate() {
@@ -1752,7 +1737,6 @@ pub fn find_java_symbols(
                 }
             }
         }
-    }
 
     let mut ends_by_file: HashMap<String, HashMap<usize, usize>> = HashMap::new();
     let owner = |rel: &str, line: usize, ends_by_file: &mut HashMap<String, HashMap<usize, usize>>| -> String {
@@ -1800,15 +1784,14 @@ pub fn find_java_symbols(
                     .collect()
             };
             for receiver in receivers {
-                if let Some(possible) = types_by_file[&rel].get(&receiver) {
-                    if possible.len() == 1 {
+                if let Some(possible) = types_by_file[&rel].get(&receiver)
+                    && possible.len() == 1 {
                         calls[i]["receiver_type"] = json!(possible.iter().next().unwrap());
                         if let Some(obj) = calls[i].as_object_mut() {
                             obj.remove("candidates");
                         }
                         break;
                     }
-                }
             }
             let own = owner(&rel, line, &mut ends_by_file);
             if !own.is_empty() {
@@ -1974,8 +1957,8 @@ pub fn webclient_calls(lines: &[String], rel: &str) -> Vec<Value> {
             "line": code[..m.get(0).unwrap().start()].matches('\n').count() + 1,
         });
         let mut base = String::new();
-        if bases.get(&m[1].to_string()).map(|s| s.len()).unwrap_or(0) == 1 {
-            let value = bases[&m[1].to_string()].iter().next().unwrap().clone();
+        if bases.get(&m[1]).map(|s| s.len()).unwrap_or(0) == 1 {
+            let value = bases[&m[1]].iter().next().unwrap().clone();
             if value.starts_with('"') {
                 base = value[1..value.len() - 1].to_string();
                 call["base_url"] = json!(base);

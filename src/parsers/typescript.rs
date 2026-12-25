@@ -12,16 +12,7 @@ use crate::parsers::javascript::{
     is_class_or_obj_header, js_block_end, js_def, js_line_str_clean, strip_js_comments, AxiosClients,
     ImportedHttpWrappers,
 };
-use crate::parsers::js_source::LiteralPositions;
-
-const JS_SKIP_PREFIXES: &[&str] = &[
-    "return ", "return;", "import ", "if ", "if(", "for ", "for(", "while ", "while(", "throw ",
-    "await ", "else ", "else{", "case ",
-];
-const JS_CONTROL: &[&str] = &[
-    "if", "for", "while", "switch", "catch", "else", "with", "function", "return", "throw", "new",
-    "typeof", "delete", "await", "yield", "try", "finally", "do",
-];
+use crate::parsers::js_source::{LiteralPositions, JS_CONTROL, JS_SKIP_PREFIXES};
 
 fn ts_fn() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -72,11 +63,10 @@ pub fn ts_method_def(line: &str) -> String {
     if JS_SKIP_PREFIXES.iter().any(|p| s.starts_with(p)) || !s.contains('{') {
         return String::new();
     }
-    if let Some(caps) = ts_method().captures(line) {
-        if !JS_CONTROL.contains(&caps[1].as_ref()) {
+    if let Some(caps) = ts_method().captures(line)
+        && !JS_CONTROL.contains(&caps[1].as_ref()) {
             return caps[1].to_string();
         }
-    }
     String::new()
 }
 
@@ -100,11 +90,11 @@ pub fn ts_def(line: &str) -> String {
 fn paren_expr_end(lines: &[String], start_idx: usize, byte_after_arrow: usize) -> usize {
     let mut depth = 0i32;
     let mut seen_open = false;
-    for idx in start_idx..lines.len() {
+    for (idx, line) in lines.iter().enumerate().skip(start_idx) {
         let segment = if idx == start_idx {
-            lines[idx].get(byte_after_arrow..).unwrap_or("")
+            line.get(byte_after_arrow..).unwrap_or("")
         } else {
-            lines[idx].as_str()
+            line.as_str()
         };
         for ch in segment.chars() {
             if ch == '(' {
@@ -128,11 +118,11 @@ pub fn match_multiline_ts_arrow(lines: &[String], start_idx: usize) -> Option<(S
     let mut end_param_idx: Option<usize> = None;
     let mut close_col = 0usize;
     let max_j = lines.len().min(start_idx + 15);
-    for j in start_idx..max_j {
+    for (j, line) in lines.iter().enumerate().take(max_j).skip(start_idx) {
         let (seg, offset) = if j == start_idx {
-            (lines[j].get(head_end.saturating_sub(1)..).unwrap_or(""), head_end.saturating_sub(1))
+            (line.get(head_end.saturating_sub(1)..).unwrap_or(""), head_end.saturating_sub(1))
         } else {
-            (lines[j].as_str(), 0)
+            (line.as_str(), 0)
         };
         for (byte_idx, ch) in seg.char_indices() {
             if ch == '(' {
@@ -185,12 +175,12 @@ fn classify_ts_callable(name: &str) -> &'static str {
 
 fn ts_callable_end(lines: &[String], start_idx: usize) -> usize {
     let line = &lines[start_idx];
-    if let Some(arrow_idx) = line.find("=>") {
-        if line[arrow_idx + 2..].trim_start().starts_with('(') {
+    if let Some(arrow_idx) = line.find("=>")
+        && line[arrow_idx + 2..].trim_start().starts_with('(') {
             let mut depth = 0i32;
             let mut seen_open = false;
-            for idx in start_idx..lines.len() {
-                let segment = if idx == start_idx { &line[arrow_idx + 2..] } else { lines[idx].as_str() };
+            for (idx, cur_line) in lines.iter().enumerate().skip(start_idx) {
+                let segment = if idx == start_idx { &line[arrow_idx + 2..] } else { cur_line.as_str() };
                 for ch in segment.chars() {
                     if ch == '(' {
                         depth += 1;
@@ -205,7 +195,6 @@ fn ts_callable_end(lines: &[String], start_idx: usize) -> usize {
             }
             return start_idx + 1;
         }
-    }
     js_block_end(lines, start_idx)
 }
 
@@ -243,14 +232,13 @@ pub fn outline_ts_react(lines: &[String], route_path: &str) -> Vec<OutlineItem> 
         let in_component = brace_depth == 1 && containers.last().is_some_and(|(_, k)| k == "component");
         let allow_decl = brace_depth == 0 || in_class || in_component;
         let mut matched_kind = String::new();
-        if !route_path.is_empty() {
-            if let Some(wrapped) = wrapped_default().captures(&code_line) {
+        if !route_path.is_empty()
+            && let Some(wrapped) = wrapped_default().captures(&code_line) {
                 let mut item = OutlineItem::new("handler", wrapped[1].to_string(), idx + 1, js_block_end(lines, idx));
                 item.extra = route_path.to_string();
                 items.push(item);
                 matched_kind = "fn".into();
             }
-        }
         if matched_kind.is_empty() && allow_decl {
             if let Some(m) = ts_class().captures(&code_line) {
                 items.push(OutlineItem::new("class", m[1].to_string(), idx + 1, js_block_end(lines, idx)));
@@ -291,11 +279,10 @@ pub fn outline_ts_react(lines: &[String], route_path: &str) -> Vec<OutlineItem> 
                         items.push(OutlineItem::new("method", mname, idx + 1, js_block_end(lines, idx)));
                         matched_kind = "fn".into();
                     }
-                } else if brace_depth == 0 {
-                    if let Some(m) = ts_const().captures(&code_line) {
+                } else if brace_depth == 0
+                    && let Some(m) = ts_const().captures(&code_line) {
                         items.push(OutlineItem::new("const", m[1].to_string(), idx + 1, idx + 1));
                     }
-                }
             }
         }
         let delta = cleaned.matches('{').count() as i32 - cleaned.matches('}').count() as i32;

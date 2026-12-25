@@ -1,3 +1,4 @@
+use aho_corasick::AhoCorasick;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::cell::OnceCell;
@@ -27,7 +28,7 @@ use crate::frameworks::vite::ViteAdapter;
 use crate::graph::{build_call_graph, shortest_path, walk_chain_in_direction};
 use crate::hotspots::{git_change_counts, git_diff_files, GitDiffOutcome};
 use crate::models::{DiscoveredFiles, LayerFacts, OutlineItem, ProjectConfig, RouteDef};
-use crate::parsers::common::exact_text_pattern;
+use crate::parsers::common::{cap_outline_text, collapse_ws, exact_text_pattern};
 use crate::parsers::css::{extract_css_id_selectors, outline_css_views};
 use crate::parsers::env_shell::extract_env_shell_facts;
 use crate::parsers::go_lang::{extract_go_facts, find_go_symbols, outline_go_source};
@@ -61,8 +62,8 @@ impl CodeMapEngine {
         let _p = crate::profile::scope("discover");
         if let Some(pc) = self.cache.parse_cache_path() {
             let resolved_pc = resolve_path_best_effort(pc);
-            if resolved_pc != self.root {
-                if let Ok(rel) = resolved_pc.strip_prefix(&self.root) {
+            if resolved_pc != self.root
+                && let Ok(rel) = resolved_pc.strip_prefix(&self.root) {
                     let rel_posix = rel.to_string_lossy().replace('\\', "/");
                     if !rel_posix.is_empty() && rel_posix != "." {
                         let mut cfg = self.config.clone();
@@ -70,7 +71,6 @@ impl CodeMapEngine {
                         return discover_files_with_source_root(&self.root, &cfg, self.cache.source_root());
                     }
                 }
-            }
         }
         discover_files_with_source_root(&self.root, &self.config, self.cache.source_root())
     }
@@ -143,8 +143,8 @@ impl CodeMapEngine {
             let mut env_files = discovered.env_files.clone();
             let mut shell_files = discovered.shell_files.clone();
             let mut html_targets = html_and_jsp.clone();
-            if mode == "find" {
-                if let Some(needles) = needles {
+            if mode == "find"
+                && let Some(needles) = needles {
                     let _p = crate::profile::scope("facts.find_prefilter");
                     let all_ascii = needles.iter().all(|n| n.is_ascii());
                     let ac = (all_ascii && !needles.is_empty()).then(|| {
@@ -199,7 +199,6 @@ impl CodeMapEngine {
                     shell_files.retain(|fp| has_needle(&mut self.cache, fp));
                     html_targets.retain(|fp| has_needle(&mut self.cache, fp));
                 }
-            }
             let parser_mode = if mode == "diff" { "check" } else { mode };
             if !py_files.is_empty() || !self.config.settings.sources.is_empty() {
                 let _p = crate::profile::scope("facts.python");
@@ -230,7 +229,7 @@ impl CodeMapEngine {
             }
             if !discovered.robot_files.is_empty() && matches!(mode, "check" | "diff" | "find" | "trace") {
                 let _p = crate::profile::scope("facts.robot");
-                facts.merge(extract_robot_facts(&discovered, &self.root, &mut self.cache));
+                facts.merge(extract_robot_facts(discovered, &self.root, &mut self.cache));
             }
             if mode == "find" {
                 for fp in &discovered.all_files {
@@ -1212,11 +1211,10 @@ impl CodeMapEngine {
             }
             for fp in &discovered.py_files {
                 let rel = rel_path(fp, &self.root);
-                if changed_set.contains(&rel) && Path::new(fp).is_file() && has_sql_signal(self.cache.text_ref(fp)) {
-                    if let Some(module) = self.cache.parse_ast(fp) {
+                if changed_set.contains(&rel) && Path::new(fp).is_file() && has_sql_signal(self.cache.text_ref(fp))
+                    && let Some(module) = self.cache.parse_ast(fp) {
                         sql_items.extend(extract_sql_from_python(&rel, &module));
                     }
-                }
             }
             for fp in &discovered.java_files {
                 let rel = rel_path(fp, &self.root);
@@ -1461,11 +1459,10 @@ impl CodeMapEngine {
             let mut best: Option<Vec<Value>> = None;
             for s in &starts {
                 for e in &ends {
-                    if let Some(cand) = shortest_path(&graph, s, e, max_depth.max(1)) {
-                        if best.as_ref().is_none_or(|b| cand.len() < b.len()) {
+                    if let Some(cand) = shortest_path(&graph, s, e, max_depth.max(1))
+                        && best.as_ref().is_none_or(|b| cand.len() < b.len()) {
                             best = Some(cand);
                         }
-                    }
                 }
             }
             let mut path_out = json!({"start": start, "to": to, "found": best.is_some(), "path": best.unwrap_or_default()});
@@ -1518,9 +1515,8 @@ impl CodeMapEngine {
                 let ql = qs.to_lowercase();
                 needles.insert(ql.clone());
                 if ql.starts_with('#') && ql.len() > 1 { needles.insert(ql[1..].to_string()); }
-                if let Some(caps) = dotted_pat.captures(qs) {
-                    if caps[1].len() >= MIN_QUERY_LEN { needles.insert(caps[1].to_lowercase()); }
-                }
+                if let Some(caps) = dotted_pat.captures(qs)
+                    && caps[1].len() >= MIN_QUERY_LEN { needles.insert(caps[1].to_lowercase()); }
             }
             let routes_only = kinds.is_some_and(|k| k.len() == 1 && k[0] == "route") && queries.iter().all(|q| q.starts_with('/'));
             let f = self.collect_facts(&disc, if routes_only { "routes" } else { "find" }, if has_slash { None } else { Some(&needles) });
@@ -1548,11 +1544,10 @@ impl CodeMapEngine {
                 json!({"query": q, "error": format!("query too short (min {MIN_QUERY_LEN} chars): every file would match")})
             } else {
                 let mut item = self.find_inner(q, limit, exact, case_sensitive, kinds, discovered.as_ref(), facts.as_ref());
-                if let Some(ref cov) = scan_cov {
-                    if item.get("error").is_none() {
+                if let Some(ref cov) = scan_cov
+                    && item.get("error").is_none() {
                         item["scan_coverage"] = cov.clone();
                     }
-                }
                 item
             }
         }).collect()
@@ -1750,9 +1745,9 @@ impl CodeMapEngine {
                     owned_fetches.push(call.to_value());
                 }
             } else if f.via == "call" {
-                if !f.wrapper.is_empty() && match_name(&f.wrapper) {
-                    owned_fetches.push(call.to_value());
-                } else if (if case_sensitive { call.enclosing_fn.clone() } else { call.enclosing_fn.to_lowercase() }) == needle {
+                let fn_matches = (!f.wrapper.is_empty() && match_name(&f.wrapper))
+                    || (if case_sensitive { call.enclosing_fn.clone() } else { call.enclosing_fn.to_lowercase() }) == needle;
+                if fn_matches {
                     owned_fetches.push(call.to_value());
                 }
             }
@@ -1929,66 +1924,126 @@ impl CodeMapEngine {
                     }
                 }
             }
-            let mut read_locs: HashSet<(String, usize)> = HashSet::new();
+            let mut key_read_locs: HashMap<&str, HashSet<(String, usize)>> = HashMap::new();
             for key in &matched_keys {
                 if let Some(reads) = facts.config_reads.get(key) {
                     settings_uses.insert(key.clone(), json!(reads));
+                    let locs = key_read_locs.entry(key.as_str()).or_default();
                     for u in reads {
                         if let (Some(f), Some(l)) = (u.get("file").and_then(|v| v.as_str()), u.get("line").and_then(|v| v.as_u64())) {
-                            read_locs.insert((f.to_string(), l as usize));
+                            locs.insert((f.to_string(), l as usize));
                         }
                     }
                 }
-                let qpat = (!py_files.is_empty()).then(|| {
-                    Regex::new(&format!(r#"["']{}["']|^\s*{}\s*:\s*\S"#, regex::escape(key), regex::escape(key))).unwrap()
-                });
-                let prop_pat = (!spring_properties.is_empty()).then(|| {
-                    Regex::new(&format!(r"^\s*{}\s*[=:]", regex::escape(key))).unwrap()
-                });
-                if let Some(ref qpat) = qpat {
+            }
+            let ac = AhoCorasick::new(&matched_keys).ok();
+            if let Some(ref ac) = ac {
+                if !py_files.is_empty() {
+                    let mut hit_keys: Vec<usize> = Vec::new();
                     for fp in &py_files {
                         let rel = rel_path(fp, &self.root);
                         let lines = self.cache.shared_lines(fp);
                         for (idx, line) in lines.iter().enumerate() {
+                            if !ac.is_match(line) {
+                                continue;
+                            }
                             let lineno = idx + 1;
-                            if !read_locs.contains(&(rel.clone(), lineno)) && qpat.is_match(line) {
-                                let entry = settings_decl.entry(key.clone()).or_insert_with(|| json!([]));
-                                if let Some(arr) = entry.as_array_mut() {
-                                    arr.push(json!({"file": rel, "line": lineno}));
+                            let trimmed = line.trim_start();
+                            hit_keys.clear();
+                            for mat in ac.find_overlapping_iter(line) {
+                                let pid = mat.pattern().as_usize();
+                                if hit_keys.contains(&pid) {
+                                    continue;
+                                }
+                                let start = mat.start();
+                                let end = mat.end();
+                                let quoted = start > 0
+                                    && matches!(line.as_bytes()[start - 1], b'"' | b'\'')
+                                    && line.as_bytes().get(end).is_some_and(|&b| b == b'"' || b == b'\'');
+                                let colon_decl = trimmed
+                                    .strip_prefix(matched_keys[pid].as_str())
+                                    .is_some_and(|rest| {
+                                        let r = rest.trim_start();
+                                        r.strip_prefix(':').is_some_and(|after| !after.trim_start().is_empty())
+                                    });
+                                if quoted || colon_decl {
+                                    let key = &matched_keys[pid];
+                                    let already_read = key_read_locs
+                                        .get(key.as_str())
+                                        .is_some_and(|s| s.contains(&(rel.clone(), lineno)));
+                                    if !already_read {
+                                        let entry = settings_decl.entry(key.clone()).or_insert_with(|| json!([]));
+                                        if let Some(arr) = entry.as_array_mut() {
+                                            arr.push(json!({"file": rel, "line": lineno}));
+                                        }
+                                    }
+                                    hit_keys.push(pid);
                                 }
                             }
                         }
                     }
                 }
-                if let Some(ref prop_pat) = prop_pat {
+                if !spring_properties.is_empty() {
+                    let mut hit_keys: Vec<usize> = Vec::new();
                     for fp in &spring_properties {
                         let rel = rel_path(fp, &self.root);
                         let lines = self.cache.shared_lines(fp);
                         for (idx, line) in lines.iter().enumerate() {
-                            if prop_pat.is_match(line) {
-                                let entry = settings_decl.entry(key.clone()).or_insert_with(|| json!([]));
-                                if let Some(arr) = entry.as_array_mut() {
-                                    arr.push(json!({"file": rel, "line": idx + 1}));
+                            let trimmed = line.trim_start();
+                            if trimmed.is_empty() || !ac.is_match(trimmed) {
+                                continue;
+                            }
+                            let lineno = idx + 1;
+                            hit_keys.clear();
+                            for mat in ac.find_overlapping_iter(trimmed) {
+                                if mat.start() != 0 {
+                                    break;
+                                }
+                                let pid = mat.pattern().as_usize();
+                                if hit_keys.contains(&pid) {
+                                    continue;
+                                }
+                                let rest = trimmed[mat.end()..].trim_start();
+                                if rest.starts_with('=') || rest.starts_with(':') {
+                                    let key = &matched_keys[pid];
+                                    let entry = settings_decl.entry(key.clone()).or_insert_with(|| json!([]));
+                                    if let Some(arr) = entry.as_array_mut() {
+                                        arr.push(json!({"file": rel, "line": lineno}));
+                                    }
+                                    hit_keys.push(pid);
                                 }
                             }
                         }
                     }
                 }
-                let key_len = key.len();
-                for fp in &web_files {
-                    let rel = rel_path(fp, &self.root);
-                    let lines = self.cache.shared_lines(fp);
-                    for (idx, line) in lines.iter().enumerate() {
-                        let matched = line.match_indices(key.as_str()).any(|(start, _)| {
-                            let end = start + key_len;
-                            let prev_ok = line[..start].chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-');
-                            let next_ok = line[end..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-');
-                            prev_ok && next_ok
-                        });
-                        if matched {
-                            let entry = settings_web.entry(key.clone()).or_insert_with(|| json!([]));
-                            if let Some(arr) = entry.as_array_mut() {
-                                arr.push(json!({"file": rel, "line": idx + 1}));
+                if !web_files.is_empty() {
+                    let mut hit_keys: Vec<usize> = Vec::new();
+                    for fp in &web_files {
+                        let rel = rel_path(fp, &self.root);
+                        let lines = self.cache.shared_lines(fp);
+                        for (idx, line) in lines.iter().enumerate() {
+                            if !ac.is_match(line) {
+                                continue;
+                            }
+                            let lineno = idx + 1;
+                            hit_keys.clear();
+                            for mat in ac.find_overlapping_iter(line) {
+                                let pid = mat.pattern().as_usize();
+                                if hit_keys.contains(&pid) {
+                                    continue;
+                                }
+                                let start = mat.start();
+                                let end = mat.end();
+                                let prev_ok = line[..start].chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-');
+                                let next_ok = line[end..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-');
+                                if prev_ok && next_ok {
+                                    let key = &matched_keys[pid];
+                                    let entry = settings_web.entry(key.clone()).or_insert_with(|| json!([]));
+                                    if let Some(arr) = entry.as_array_mut() {
+                                        arr.push(json!({"file": rel, "line": lineno}));
+                                    }
+                                    hit_keys.push(pid);
+                                }
                             }
                         }
                     }
@@ -2293,12 +2348,11 @@ fn posix_normpath(path: &str) -> String {
             continue;
         }
         if comp == ".." {
-            if let Some(&last) = parts.last() {
-                if last != ".." {
+            if let Some(&last) = parts.last()
+                && last != ".." {
                     parts.pop();
                     continue;
                 }
-            }
             if !is_abs {
                 parts.push("..");
             }
@@ -2540,20 +2594,6 @@ fn resolve_path_best_effort(path: &Path) -> PathBuf {
     base
 }
 
-fn cap_outline_text(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let keep = limit.saturating_sub(3);
-    let mut out: String = text.chars().take(keep).collect();
-    out.push_str("...");
-    out
-}
-
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn find_balanced_paren_end(snippet: &str, open_pos: usize) -> Option<usize> {
     let bytes = snippet.as_bytes();
     let mut depth = 0usize;
@@ -2599,8 +2639,7 @@ fn extract_decl_signature(lines: &[String], start_line: usize) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let mut search_from = 0usize;
-    if snippet.starts_with("func") {
-        let rest = &snippet[4..];
+    if let Some(rest) = snippet.strip_prefix("func") {
         let trimmed = rest.trim_start();
         if trimmed.starts_with('(') {
             let recv_open = snippet.len() - trimmed.len();
@@ -2613,11 +2652,10 @@ fn extract_decl_signature(lines: &[String], start_line: usize) -> String {
         return String::new();
     };
     let open_pos = search_from + rel_open;
-    if let Some(rel_brace) = snippet[search_from..].find('{') {
-        if search_from + rel_brace < open_pos {
+    if let Some(rel_brace) = snippet[search_from..].find('{')
+        && search_from + rel_brace < open_pos {
             return String::new();
         }
-    }
     let Some(close_pos) = find_balanced_paren_end(&snippet, open_pos) else {
         return String::new();
     };

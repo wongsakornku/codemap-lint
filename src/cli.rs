@@ -122,12 +122,10 @@ fn select_kinds(result: &Value, kinds: &[String]) -> Value {
         for lang in ["js", "python", "java", "go", "rust", "robot"] {
             if let Some(symbols) = obj.get(lang).and_then(|v| v.as_object()) {
                 let mut picked = serde_json::Map::new();
-                if kinds.iter().any(|k| k == "definition") {
-                    if let Some(v) = symbols.get("definitions") { if v.as_array().is_some_and(|a| !a.is_empty()) { picked.insert("definitions".into(), v.clone()); } }
-                }
-                if kinds.iter().any(|k| k == "caller") {
-                    if let Some(v) = symbols.get("calls") { if v.as_array().is_some_and(|a| !a.is_empty()) { picked.insert("calls".into(), v.clone()); } }
-                }
+                if kinds.iter().any(|k| k == "definition")
+                    && let Some(v) = symbols.get("definitions") && v.as_array().is_some_and(|a| !a.is_empty()) { picked.insert("definitions".into(), v.clone()); }
+                if kinds.iter().any(|k| k == "caller")
+                    && let Some(v) = symbols.get("calls") && v.as_array().is_some_and(|a| !a.is_empty()) { picked.insert("calls".into(), v.clone()); }
                 if !picked.is_empty() { selected.insert(lang.into(), Value::Object(picked)); }
             }
         }
@@ -262,14 +260,13 @@ fn run_main() -> i32 {
     } else {
         false
     };
-    if args.root.is_empty() && !args.explain_config && (args.outline.is_empty() || outline_is_dir) {
-        if let Some(reason) = unsafe_auto_root_reason(&root) {
+    if args.root.is_empty() && !args.explain_config && (args.outline.is_empty() || outline_is_dir)
+        && let Some(reason) = unsafe_auto_root_reason(&root) {
             return input_error(
                 &format!("refusing to scan {reason} ({}) without a project marker (.git, .codemap.toml, pyproject.toml); cd into a project or pass --root <dir>", root.display()),
                 args.as_json,
             );
         }
-    }
     let mut cfg_cand = None;
     if !args.config.is_empty() {
         let mut cand = PathBuf::from(&args.config);

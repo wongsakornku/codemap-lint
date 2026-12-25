@@ -170,14 +170,16 @@ fn scan_raw_string_end(bytes: &[u8], i: usize, prefix_len: usize) -> Option<usiz
     }
     j += 1;
     while j < n {
-        if bytes[j] == b'"' {
-            let mut k = 0usize;
-            while k < hashes && j + 1 + k < n && bytes[j + 1 + k] == b'#' {
-                k += 1;
-            }
-            if k == hashes {
-                return Some(j + 1 + hashes);
-            }
+        let Some(rel) = memchr::memchr(b'"', &bytes[j..]) else {
+            return Some(n);
+        };
+        j += rel;
+        let mut k = 0usize;
+        while k < hashes && j + 1 + k < n && bytes[j + 1 + k] == b'#' {
+            k += 1;
+        }
+        if k == hashes {
+            return Some(j + 1 + hashes);
         }
         j += 1;
     }
@@ -248,7 +250,7 @@ fn scan_char_literal_end(source: &str, start_quote: usize) -> Option<usize> {
 }
 
 fn count_newlines(slice: &str) -> usize {
-    slice.as_bytes().iter().filter(|&&b| b == b'\n').count()
+    memchr::memchr_iter(b'\n', slice.as_bytes()).count()
 }
 
 fn matching_close(ch: char) -> Option<char> {
@@ -273,9 +275,9 @@ impl RustSource {
     pub fn new(source: &str) -> Self {
         let bytes = source.as_bytes();
         let n = bytes.len();
-        let mut tokens: Vec<RustToken> = Vec::new();
-        let mut closes: HashMap<usize, usize> = HashMap::new();
-        let mut stack: Vec<(char, usize)> = Vec::new();
+        let mut tokens: Vec<RustToken> = Vec::with_capacity(n / 6);
+        let mut closes: HashMap<usize, usize> = HashMap::with_capacity(n / 32);
+        let mut stack: Vec<(char, usize)> = Vec::with_capacity(64);
         let mut i = 0usize;
         let mut line = 1usize;
 
@@ -296,8 +298,10 @@ impl RustSource {
                 let nxt = bytes[i + 1];
                 if nxt == b'/' {
                     i += 2;
-                    while i < n && bytes[i] != b'\n' {
-                        i += 1;
+                    if let Some(rel) = memchr::memchr(b'\n', &bytes[i..]) {
+                        i += rel;
+                    } else {
+                        i = n;
                     }
                     continue;
                 }
@@ -1159,11 +1163,18 @@ pub fn extract_rust_facts(rust_files: &[String], root: &Path, cache: &mut FileCa
         }
     };
 
-    for fp in rust_files {
-        let src = cache.text_ref(fp);
-        if !src.contains("var") && !src.contains("env!") {
-            continue;
-        }
+    cache.prepare_texts(rust_files);
+    let candidates: Vec<String> = rust_files
+        .iter()
+        .filter(|fp| {
+            let src = cache.text_ref(fp);
+            src.contains("var") || src.contains("env!")
+        })
+        .cloned()
+        .collect();
+    cache.prepare_rust(&candidates);
+
+    for fp in &candidates {
         let rs = cache.shared_rust(fp);
         let rel = rel_path(fp, root);
         let n = rs.tokens.len();

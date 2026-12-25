@@ -1,6 +1,8 @@
+use indexmap::IndexSet;
 use regex::Regex;
 use rustpython_parser::ast::{self, Expr, Ranged, Stmt};
 use serde_json::{json, Value};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -50,12 +52,16 @@ pub struct CallGraph {
     pub nodes: HashMap<String, GraphNode>,
     pub outgoing: HashMap<String, Vec<GraphEdge>>,
     pub incoming: HashMap<String, Vec<GraphEdge>>,
-    pub by_name: HashMap<String, Vec<String>>,
+    pub by_name: HashMap<String, IndexSet<String>>,
     seen_edges: HashSet<(String, String, String, String, usize)>,
+    route_matcher: OnceCell<Option<RouteMatcher>>,
 }
 
 impl CallGraph {
     fn add_node(&mut self, node: GraphNode) {
+        if node.kind == "route" {
+            self.route_matcher.take();
+        }
         let should_insert = match self.nodes.get(&node.id) {
             None => true,
             Some(existing) => existing.file.is_empty() && !node.file.is_empty(),
@@ -67,10 +73,7 @@ impl CallGraph {
             if alias.is_empty() {
                 continue;
             }
-            let bucket = self.by_name.entry(alias).or_default();
-            if !bucket.contains(&node.id) {
-                bucket.push(node.id.clone());
-            }
+            self.by_name.entry(alias).or_default().insert(node.id.clone());
         }
     }
 
@@ -78,10 +81,7 @@ impl CallGraph {
         if alias.is_empty() {
             return;
         }
-        let bucket = self.by_name.entry(alias).or_default();
-        if !bucket.iter().any(|existing| existing == node_id) {
-            bucket.push(node_id.to_string());
-        }
+        self.by_name.entry(alias).or_default().insert(node_id.to_string());
     }
 
     fn add_edge(&mut self, edge: GraphEdge) {
@@ -108,7 +108,7 @@ impl CallGraph {
             return vec![q.to_string()];
         }
         if let Some(ids) = self.by_name.get(q) {
-            return ids.clone();
+            return ids.iter().cloned().collect();
         }
         if q.starts_with('/') {
             let norm = normalize_api_path(q);
@@ -122,22 +122,22 @@ impl CallGraph {
                 exact.sort();
                 return exact;
             }
-            let mut by_path: HashMap<String, HashSet<String>> = HashMap::new();
-            for (nid, n) in &self.nodes {
-                if n.kind == "route" {
-                    if let Some((_, path)) = n.label.split_once(' ') {
-                        by_path.entry(path.to_string()).or_default().insert(nid.clone());
-                    }
+            let matcher_opt = self.route_matcher.get_or_init(|| {
+                let mut by_path: HashMap<String, HashSet<String>> = HashMap::new();
+                for (nid, n) in &self.nodes {
+                    if n.kind == "route"
+                        && let Some((_, path)) = n.label.split_once(' ') {
+                            by_path.entry(path.to_string()).or_default().insert(nid.clone());
+                        }
                 }
-            }
-            if !by_path.is_empty() {
-                let matcher = RouteMatcher::new(by_path);
-                if let Some(matched) = matcher.match_path(&norm) {
+                (!by_path.is_empty()).then(|| RouteMatcher::new(by_path))
+            });
+            if let Some(matcher) = matcher_opt
+                && let Some(matched) = matcher.match_path(&norm) {
                     let mut list: Vec<String> = matched.into_iter().collect();
                     list.sort();
                     return list;
                 }
-            }
         }
         let ql = q.to_lowercase();
         let mut partial: Vec<_> = self
@@ -157,27 +157,21 @@ impl CallGraph {
 
 fn aliases_for(node: &GraphNode) -> Vec<String> {
     let mut out = vec![node.id.clone(), node.label.clone()];
-    if node.label.contains('.') {
-        if let Some(tail) = node.label.rsplit('.').next() {
-            if !out.contains(&tail.to_string()) {
+    if node.label.contains('.')
+        && let Some(tail) = node.label.rsplit('.').next()
+            && !out.contains(&tail.to_string()) {
                 out.push(tail.to_string());
             }
-        }
-    }
-    if node.label.contains("::") {
-        if let Some(tail) = node.label.rsplit("::").next() {
-            if !out.contains(&tail.to_string()) {
+    if node.label.contains("::")
+        && let Some(tail) = node.label.rsplit("::").next()
+            && !out.contains(&tail.to_string()) {
                 out.push(tail.to_string());
             }
-        }
-    }
-    if node.kind == "route" {
-        if let Some((_, path)) = node.label.split_once(' ') {
-            if !out.contains(&path.to_string()) {
+    if node.kind == "route"
+        && let Some((_, path)) = node.label.split_once(' ')
+            && !out.contains(&path.to_string()) {
                 out.push(path.to_string());
             }
-        }
-    }
     out
 }
 
@@ -247,7 +241,7 @@ fn register_py_fn(
     line: usize,
     body: &[Stmt],
     rel: &str,
-    cls_stack: &mut Vec<String>,
+    cls_stack: &mut [String],
     graph: &mut CallGraph,
     loc_to_node: &mut HashMap<(String, usize), String>,
     name_to_nodes: &mut HashMap<String, Vec<String>>,
@@ -565,15 +559,13 @@ fn index_python(
 
     for (src_id, rel, callee_name, line) in pending_calls {
         let mut target = file_defs.get(&rel).and_then(|m| m.get(&callee_name)).cloned();
-        if target.is_none() {
-            if let Some(cands) = name_to_nodes.get(&callee_name) {
-                if cands.len() == 1 {
+        if target.is_none()
+            && let Some(cands) = name_to_nodes.get(&callee_name)
+                && cands.len() == 1 {
                     target = Some(cands[0].clone());
                 }
-            }
-        }
-        if let Some(tgt) = target {
-            if tgt != src_id {
+        if let Some(tgt) = target
+            && tgt != src_id {
                 graph.add_edge(GraphEdge {
                     source: src_id,
                     target: tgt,
@@ -582,7 +574,6 @@ fn index_python(
                     line,
                 });
             }
-        }
     }
     loc_to_node
 }
@@ -596,11 +587,10 @@ fn resolve_js_callee(
     if let Some(tgt) = file_defs.get(rel).and_then(|m| m.get(callee)) {
         return Some(tgt.clone());
     }
-    if let Some(cands) = name_to_nodes.get(callee) {
-        if cands.len() == 1 {
+    if let Some(cands) = name_to_nodes.get(callee)
+        && cands.len() == 1 {
             return Some(cands[0].clone());
         }
-    }
     None
 }
 
@@ -664,18 +654,20 @@ fn register_js_file(
     }
 }
 
+type JsIndexResult = (
+    HashMap<(String, String), String>,
+    HashMap<String, Vec<(usize, usize, String)>>,
+    HashMap<String, HashMap<String, String>>,
+    HashMap<String, Vec<String>>,
+);
+
 fn index_js_ts(
     graph: &mut CallGraph,
     js_ts_files: &[String],
     html_files: &[String],
     root: &Path,
     cache: &mut FileCache,
-) -> (
-    HashMap<(String, String), String>,
-    HashMap<String, Vec<(usize, usize, String)>>,
-    HashMap<String, HashMap<String, String>>,
-    HashMap<String, Vec<String>>,
-) {
+) -> JsIndexResult {
     let mut by_file_name = HashMap::new();
     let mut file_spans: HashMap<String, Vec<(usize, usize, String)>> = HashMap::new();
     let mut name_to_nodes: HashMap<String, Vec<String>> = HashMap::new();
@@ -736,9 +728,13 @@ fn index_js_ts(
         );
     }
 
+    let span_indices: HashMap<String, SpanIndex> = file_spans
+        .iter()
+        .map(|(rel, spans)| (rel.clone(), SpanIndex::new(spans)))
+        .collect();
     for (rel, callee, line) in pending {
         if let Some(target) = resolve_js_callee(&callee, &rel, &file_defs, &name_to_nodes)
-            && let Some(src_id) = enclosing_js_node(&file_spans, &rel, line)
+            && let Some(src_id) = span_indices.get(&rel).and_then(|idx| idx.enclosing(line))
             && target != src_id
         {
             graph.add_edge(GraphEdge {
@@ -751,6 +747,42 @@ fn index_js_ts(
         }
     }
     (by_file_name, file_spans, file_defs, name_to_nodes)
+}
+
+struct SpanIndex {
+    spans: Vec<(usize, usize, String)>,
+    prefix_max_end: Vec<usize>,
+}
+
+impl SpanIndex {
+    fn new(raw: &[(usize, usize, String)]) -> Self {
+        let mut spans = raw.to_vec();
+        spans.sort_unstable_by_key(|(start, end, _)| (*start, *end - *start));
+        let mut prefix_max_end = Vec::with_capacity(spans.len());
+        let mut cur_max = 0usize;
+        for &(_, end, _) in &spans {
+            cur_max = cur_max.max(end);
+            prefix_max_end.push(cur_max);
+        }
+        Self { spans, prefix_max_end }
+    }
+
+    fn enclosing(&self, line: usize) -> Option<String> {
+        let hi = self.spans.partition_point(|(start, _, _)| *start <= line);
+        let mut best_id: Option<&str> = None;
+        let mut best_span = usize::MAX;
+        for i in (0..hi).rev() {
+            if self.prefix_max_end[i] < line {
+                break;
+            }
+            let (start, end, ref nid) = self.spans[i];
+            if line <= end && (end - start) < best_span {
+                best_span = end - start;
+                best_id = Some(nid.as_str());
+            }
+        }
+        best_id.map(str::to_owned)
+    }
 }
 
 fn enclosing_js_node(file_spans: &HashMap<String, Vec<(usize, usize, String)>>, rel: &str, line: usize) -> Option<String> {
@@ -825,8 +857,12 @@ fn index_rust(graph: &mut CallGraph, rust_files: &[String], root: &Path, cache: 
         }
     }
 
+    let span_indices: HashMap<String, SpanIndex> = file_spans
+        .iter()
+        .map(|(rel, spans)| (rel.clone(), SpanIndex::new(spans)))
+        .collect();
     for (rel, callee, qualified_opt, is_dot_call, is_self_dot, lineno) in pending {
-        let Some(src_id) = enclosing_js_node(&file_spans, &rel, lineno) else {
+        let Some(src_id) = span_indices.get(&rel).and_then(|idx| idx.enclosing(lineno)) else {
             continue;
         };
         let mut target: Option<String> = None;
@@ -1069,8 +1105,8 @@ pub fn build_call_graph(facts: &LayerFacts, discovered: &DiscoveredFiles, root: 
                             if JS_KEYWORDS.contains(&callee) {
                                 continue;
                             }
-                            if let Some(target) = resolve_js_callee(callee, &r.file, &js_file_defs, &js_name_nodes) {
-                                if target != hid {
+                            if let Some(target) = resolve_js_callee(callee, &r.file, &js_file_defs, &js_name_nodes)
+                                && target != hid {
                                     graph.add_edge(GraphEdge {
                                         source: hid.clone(),
                                         target,
@@ -1079,7 +1115,6 @@ pub fn build_call_graph(facts: &LayerFacts, discovered: &DiscoveredFiles, root: 
                                         line: lineno,
                                     });
                                 }
-                            }
                         }
                     }
                 }
@@ -1143,11 +1178,10 @@ pub fn build_call_graph(facts: &LayerFacts, discovered: &DiscoveredFiles, root: 
                     if let Some(routes) = routes_by_key.get(&key) {
                         for r in routes {
                             for method in r.method.split(',').map(|m| m.trim().to_ascii_uppercase()).filter(|m| !m.is_empty()) {
-                                if let Some(cm) = &call.method {
-                                    if method != "ANY" && !cm.eq_ignore_ascii_case(&method) {
+                                if let Some(cm) = &call.method
+                                    && method != "ANY" && !cm.eq_ignore_ascii_case(&method) {
                                         continue;
                                     }
-                                }
                                 let route_id = format!("route:{method} {}", r.norm);
                                 graph.add_edge(GraphEdge {
                                     source: owner.clone(),
@@ -1221,11 +1255,10 @@ pub fn build_call_graph(facts: &LayerFacts, discovered: &DiscoveredFiles, root: 
             if let Some(routes) = routes_by_key.get(&key) {
                 for r in routes {
                     for method in r.method.split(',').map(|m| m.trim().to_ascii_uppercase()).filter(|m| !m.is_empty()) {
-                        if let Some(cm) = &call.method {
-                            if method != "ANY" && !cm.eq_ignore_ascii_case(&method) {
+                        if let Some(cm) = &call.method
+                            && method != "ANY" && !cm.eq_ignore_ascii_case(&method) {
                                 continue;
                             }
-                        }
                         let route_id = format!("route:{method} {}", r.norm);
                         graph.add_edge(GraphEdge {
                             source: caller_id.clone(),
@@ -1322,38 +1355,40 @@ pub fn shortest_path(graph: &CallGraph, start_id: &str, end_id: &str, max_depth:
         if depth >= max_depth {
             continue;
         }
-        for edge in graph.outgoing.get(&cur).cloned().unwrap_or_default() {
-            if !seen.insert(edge.target.clone()) {
-                continue;
-            }
-            prev.insert(edge.target.clone(), (cur.clone(), edge.clone()));
-            if edge.target == end_id {
-                let mut edges = Vec::new();
-                let mut at = end_id.to_string();
-                while at != start_id {
-                    let (p, e) = prev.get(&at)?.clone();
-                    edges.push(e);
-                    at = p;
+        if let Some(edges) = graph.outgoing.get(&cur) {
+            for edge in edges {
+                if !seen.insert(edge.target.clone()) {
+                    continue;
                 }
-                edges.reverse();
-                return Some(
-                    edges
-                        .into_iter()
-                        .map(|e| {
-                            json!({
-                                "from": graph.nodes.get(&e.source).map(|n| n.label.clone()).unwrap_or(e.source.clone()),
-                                "from_id": e.source,
-                                "to": graph.nodes.get(&e.target).map(|n| n.label.clone()).unwrap_or(e.target.clone()),
-                                "to_id": e.target,
-                                "kind": e.kind,
-                                "file": e.file,
-                                "line": e.line
+                prev.insert(edge.target.clone(), (cur.clone(), edge.clone()));
+                if edge.target == end_id {
+                    let mut edges_out = Vec::new();
+                    let mut at = end_id.to_string();
+                    while at != start_id {
+                        let (p, e) = prev.get(&at)?.clone();
+                        edges_out.push(e);
+                        at = p;
+                    }
+                    edges_out.reverse();
+                    return Some(
+                        edges_out
+                            .into_iter()
+                            .map(|e| {
+                                json!({
+                                    "from": graph.nodes.get(&e.source).map(|n| n.label.clone()).unwrap_or(e.source.clone()),
+                                    "from_id": e.source,
+                                    "to": graph.nodes.get(&e.target).map(|n| n.label.clone()).unwrap_or(e.target.clone()),
+                                    "to_id": e.target,
+                                    "kind": e.kind,
+                                    "file": e.file,
+                                    "line": e.line
+                                })
                             })
-                        })
-                        .collect(),
-                );
+                            .collect(),
+                    );
+                }
+                q.push_back((edge.target.clone(), depth + 1));
             }
-            q.push_back((edge.target, depth + 1));
         }
     }
     None

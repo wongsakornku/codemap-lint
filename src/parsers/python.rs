@@ -13,7 +13,7 @@ use crate::frameworks::common::normalize_api_path;
 use crate::frameworks::fastapi::fastapi_route_label_from_decorators;
 use crate::frameworks::flask::flask_route_label_from_decorators;
 use crate::models::{ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig, RouteDef};
-use crate::parsers::common::{cap_results, enclosing_fn, exact_text_pattern, sub_limit};
+use crate::parsers::common::{cap_outline_text, cap_results, collapse_ws, enclosing_fn, exact_text_pattern, sub_limit};
 use crate::parsers::py_ast::{call_name, const_str, ident, is_const_name, visit_nested_func_defs, walk_calls, walk_calls_in_scope, PyModule};
 
 fn env_read() -> &'static Regex {
@@ -74,16 +74,6 @@ fn route_label(decorators: &[Expr]) -> String {
     }
 }
 
-fn cap_outline_text(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let keep = limit.saturating_sub(3);
-    let mut out: String = text.chars().take(keep).collect();
-    out.push_str("...");
-    out
-}
-
 fn first_py_doc_line(body: &[Stmt]) -> String {
     let Some(Stmt::Expr(expr_stmt)) = body.first() else {
         return String::new();
@@ -98,10 +88,6 @@ fn first_py_doc_line(body: &[Stmt]) -> String {
         }
     }
     String::new()
-}
-
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn python_fn_signature(source: &str, range: rustpython_parser::ast::text_size::TextRange, is_async: bool) -> String {
@@ -363,19 +349,17 @@ pub(crate) fn outline_python_items(
             }
             Stmt::Assign(a) if want_const => {
                 for t in &a.targets {
-                    if let Expr::Name(n) = t {
-                        if is_const_name(ident(&n.id)) {
+                    if let Expr::Name(n) = t
+                        && is_const_name(ident(&n.id)) {
                             items.push(OutlineItem::new("const", ident(&n.id), module.line_of(a.range), module.end_line_of(a.range)));
                         }
-                    }
                 }
             }
             Stmt::AnnAssign(a) if want_const => {
-                if let Expr::Name(n) = a.target.as_ref() {
-                    if is_const_name(ident(&n.id)) {
+                if let Expr::Name(n) = a.target.as_ref()
+                    && is_const_name(ident(&n.id)) {
                         items.push(OutlineItem::new("const", ident(&n.id), module.line_of(a.range), module.end_line_of(a.range)));
                     }
-                }
             }
             _ => {}
         }
@@ -397,7 +381,24 @@ pub(crate) fn outline_python_items(
     items
 }
 
-pub fn outline_python(abs_path: &str, cache: &mut FileCache, _route_label_fn: Option<&dyn Fn(&[String], usize) -> String>) -> Vec<OutlineItem> {
+type RouteLabelFn<'a> = dyn Fn(&[String], usize) -> String + 'a;
+type StrCandidate = ((usize, usize), usize, String, Vec<String>);
+type DictKeyFn<'a> = dyn FnMut(
+    &str,
+    (usize, usize),
+    usize,
+    &str,
+    &str,
+    &str,
+    bool,
+    bool,
+    &HashSet<String>,
+    &mut HashSet<(String, usize, String)>,
+    &mut Vec<Value>,
+    &mut HashSet<(usize, usize)>,
+) + 'a;
+
+pub fn outline_python(abs_path: &str, cache: &mut FileCache, _route_label_fn: Option<&RouteLabelFn<'_>>) -> Vec<OutlineItem> {
     outline_python_with_detail(abs_path, cache, "structure")
 }
 
@@ -486,10 +487,9 @@ pub fn find_python_symbols(
 ) -> Value {
     let q = query.to_lowercase();
     let text_pat = if exact { Some(exact_text_pattern(query, case_sensitive)) } else { None };
-    let word_pat = if {
-        static IS_WORD_RE: OnceLock<Regex> = OnceLock::new();
-        IS_WORD_RE.get_or_init(|| Regex::new(r"^\w+$").unwrap()).is_match(query)
-    } {
+    static IS_WORD_RE: OnceLock<Regex> = OnceLock::new();
+    let is_word = IS_WORD_RE.get_or_init(|| Regex::new(r"^\w+$").unwrap()).is_match(query);
+    let word_pat = if is_word {
         let flags = if case_sensitive { "" } else { "(?i)" };
         Some(if exact {
             Regex::new(&format!(r"{flags}(?:^|[^\w]){}(?:[^\w]|$)", regex::escape(query))).unwrap()
@@ -553,7 +553,7 @@ pub fn find_python_symbols(
         let mut call_attr_locs = HashSet::new();
         let mut raw_attrs = Vec::new();
         let mut consumed: HashSet<(usize, usize)> = HashSet::new();
-        let mut str_candidates: Vec<((usize, usize), usize, String, Vec<String>)> = Vec::new();
+        let mut str_candidates: Vec<StrCandidate> = Vec::new();
 
         fn dkey(
             kv: &str,
@@ -686,16 +686,14 @@ fn walk_find(
     sql_refs: &mut Vec<Value>,
     seen_sql: &mut HashSet<(String, usize, String)>,
     consumed: &mut HashSet<(usize, usize)>,
-    str_candidates: &mut Vec<((usize, usize), usize, String, Vec<String>)>,
-    dkey: &mut dyn FnMut(&str, (usize, usize), usize, &str, &str, &str, bool, bool, &HashSet<String>, &mut HashSet<(String, usize, String)>, &mut Vec<Value>, &mut HashSet<(usize, usize)>),
+    str_candidates: &mut Vec<StrCandidate>,
+    dkey: &mut DictKeyFn<'_>,
 ) {
-    if let Some(first) = stmts.first() {
-        if let Stmt::Expr(e) = first {
-            if const_str(&e.value).is_some() {
+    if let Some(first) = stmts.first()
+        && let Stmt::Expr(e) = first
+            && const_str(&e.value).is_some() {
                 consumed.insert(range_key(e.value.range()));
             }
-        }
-    }
     for stmt in stmts {
         match stmt {
             Stmt::FunctionDef(f) => {
@@ -837,7 +835,14 @@ fn walk_stmt_exprs(stmt: &Stmt, f: &mut dyn FnMut(&Expr)) {
         Stmt::AnnAssign(s) => { f(&s.target); if let Some(v) = &s.value { f(v); } }
         Stmt::AugAssign(s) => { f(&s.target); f(&s.value); }
         Stmt::Assert(s) => { f(&s.test); if let Some(m) = &s.msg { f(m); } }
-        Stmt::Raise(s) => { if let Some(e) = &s.exc { f(e); } if let Some(c) = &s.cause { f(c); } }
+        Stmt::Raise(s) => {
+            if let Some(e) = &s.exc {
+                f(e);
+            }
+            if let Some(c) = &s.cause {
+                f(c);
+            }
+        }
         Stmt::Expr(s) => f(&s.value),
         Stmt::If(s) => f(&s.test),
         Stmt::While(s) => f(&s.test),
@@ -873,42 +878,36 @@ fn walk_expr_find(
     sql_refs: &mut Vec<Value>,
     seen_sql: &mut HashSet<(String, usize, String)>,
     consumed: &mut HashSet<(usize, usize)>,
-    str_candidates: &mut Vec<((usize, usize), usize, String, Vec<String>)>,
-    dkey: &mut dyn FnMut(&str, (usize, usize), usize, &str, &str, &str, bool, bool, &HashSet<String>, &mut HashSet<(String, usize, String)>, &mut Vec<Value>, &mut HashSet<(usize, usize)>),
+    str_candidates: &mut Vec<StrCandidate>,
+    dkey: &mut DictKeyFn<'_>,
 ) {
     match expr {
         Expr::Call(c) => {
             let line = module.line_of(c.range);
             let cname = call_name(&c.func).to_string();
-            if matches!(c.func.as_ref(), Expr::Name(_)) && ["getattr", "hasattr", "setattr", "delattr"].contains(&cname.as_str()) {
-                if c.args.len() >= 2 {
-                    if let Some(v) = const_str(&c.args[1]) {
-                        if match_name(v, query, query_lower, exact, case_sensitive) {
+            if matches!(c.func.as_ref(), Expr::Name(_)) && ["getattr", "hasattr", "setattr", "delattr"].contains(&cname.as_str())
+                && c.args.len() >= 2
+                    && let Some(v) = const_str(&c.args[1])
+                        && match_name(v, query, query_lower, exact, case_sensitive) {
                             consumed.insert(range_key(c.args[1].range()));
                             raw_attrs.push((v.to_string(), line));
                         }
-                    }
-                }
-            }
             if let Expr::Attribute(a) = c.func.as_ref() {
                 call_attr_locs.insert((rel.to_string(), line, ident(&a.attr).to_string()));
-                if ["get", "pop", "setdefault"].contains(&ident(&a.attr)) {
-                    if let Some(arg0) = c.args.first() {
-                        if let Some(v) = const_str(arg0) {
+                if ["get", "pop", "setdefault"].contains(&ident(&a.attr))
+                    && let Some(arg0) = c.args.first()
+                        && let Some(v) = const_str(arg0) {
                             dkey(v, range_key(arg0.range()), line, rel, query, query_lower, exact, case_sensitive, excl, seen_dkeys, dict_keys, consumed);
                         }
-                    }
-                }
             }
             if !cname.is_empty() && match_name(&cname, query, query_lower, exact, case_sensitive) && seen_calls.insert((rel.to_string(), line, cname.clone())) {
                 calls.push(json!({"name": cname, "file": rel, "line": line}));
             }
             for kw in &c.keywords {
-                if let Some(arg) = &kw.arg {
-                    if match_name(ident(arg), query, query_lower, exact, case_sensitive) {
+                if let Some(arg) = &kw.arg
+                    && match_name(ident(arg), query, query_lower, exact, case_sensitive) {
                         args.push(json!({"name": ident(arg), "file": rel, "line": module.line_of(kw.range), "kind": "kw"}));
                     }
-                }
             }
             walk_expr_find(module, &c.func, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey);
             for a in &c.args { walk_expr_find(module, a, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey); }
@@ -981,11 +980,10 @@ fn walk_expr_find(
             }
         }
         Expr::Compare(c) => {
-            if let Some(v) = const_str(&c.left) {
-                if c.ops.iter().any(|o| matches!(o, ast::CmpOp::In | ast::CmpOp::NotIn)) {
+            if let Some(v) = const_str(&c.left)
+                && c.ops.iter().any(|o| matches!(o, ast::CmpOp::In | ast::CmpOp::NotIn)) {
                     dkey(v, range_key(c.left.range()), module.line_of(c.range), rel, query, query_lower, exact, case_sensitive, excl, seen_dkeys, dict_keys, consumed);
                 }
-            }
             walk_expr_find(module, &c.left, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey);
             for x in &c.comparators { walk_expr_find(module, x, query, query_lower, exact, case_sensitive, rel, src_lines, word_pat, excl, const_def_lines, calls, args, const_refs, raw_attrs, call_attr_locs, dict_keys, seen_calls, seen_consts, seen_dkeys, sql_refs, seen_sql, consumed, str_candidates, dkey); }
         }
@@ -1061,9 +1059,8 @@ pub fn extract_static_setting_keys(root: &Path, cache: &mut FileCache, config: &
                             }
                             Stmt::Assign(a) => {
                                 for t in &a.targets {
-                                    if let Expr::Name(n) = t {
-                                        if !ident(&n.id).starts_with('_') { keys.insert(ident(&n.id).to_string()); }
-                                    }
+                                    if let Expr::Name(n) = t
+                                        && !ident(&n.id).starts_with('_') { keys.insert(ident(&n.id).to_string()); }
                                 }
                             }
                             _ => {}
@@ -1089,11 +1086,10 @@ fn path_from_ast(expr: &Expr) -> Option<String> {
         Expr::BinOp(b) if matches!(b.op, ast::Operator::Add) => {
             let left = path_from_ast(&b.left).or_else(|| const_str(&b.left).map(|s| s.to_string()));
             let right = path_from_ast(&b.right).or_else(|| const_str(&b.right).map(|s| s.to_string())).unwrap_or_else(|| "{}".into());
-            if let Some(left) = left {
-                if left.starts_with('/') || left.starts_with("{}") {
+            if let Some(left) = left
+                && (left.starts_with('/') || left.starts_with("{}")) {
                     return Some(left + &right);
                 }
-            }
             None
         }
         _ => None,
@@ -1112,12 +1108,10 @@ fn is_http_library_call(call: &ast::ExprCall, http_names: &HashSet<String>) -> b
         match call.func.as_ref() {
             Expr::Name(n) => http_names.contains(ident(&n.id)) || PY_HTTP_FUNCS.contains(&ident(&n.id)),
             Expr::Attribute(a) => {
-                if let Expr::Name(n) = a.value.as_ref() {
-                    if http_names.contains(ident(&n.id)) { return true; }
-                }
-                if let Expr::Attribute(inner) = a.value.as_ref() {
-                    if ["request", "requests", "httpx"].contains(&ident(&inner.attr)) { return true; }
-                }
+                if let Expr::Name(n) = a.value.as_ref()
+                    && http_names.contains(ident(&n.id)) { return true; }
+                if let Expr::Attribute(inner) = a.value.as_ref()
+                    && ["request", "requests", "httpx"].contains(&ident(&inner.attr)) { return true; }
                 PY_HTTP_FUNCS.contains(&attr)
             }
             _ => false,
@@ -1353,11 +1347,10 @@ pub fn extract_python_api_calls(files: &[String], root: &Path, cache: &mut FileC
                 if path_idx < args.len() {
                     path = path_from_ast(args[path_idx]);
                 }
-                if let Some(mi) = method_idx {
-                    if mi < args.len() {
+                if let Some(mi) = method_idx
+                    && mi < args.len() {
                         method = const_str(args[mi]).map(|v| v.to_ascii_uppercase()).filter(|v| HTTP_VERBS.contains(&v.as_str()));
                     }
-                }
             } else if is_http_library_call(call, &http_names) && !call.args.is_empty() {
                 path = path_from_ast(&call.args[0]);
                 if HTTP_VERBS.iter().any(|v| v.eq_ignore_ascii_case(&name)) {
@@ -1435,16 +1428,14 @@ pub fn extract_python_facts(files: &[String], root: &Path, cache: &mut FileCache
                         found.insert(caps[1].to_string());
                     }
                 }
-                if has_wrapper {
-                    if let Some(pat) = &wrapper_pat {
-                        if wrappers.iter().any(|w| line.contains(w)) {
+                if has_wrapper
+                    && let Some(pat) = &wrapper_pat
+                        && wrappers.iter().any(|w| line.contains(w)) {
                             if code.is_empty() { code = strip_py_comment(line); }
                             for caps in pat.captures_iter(&code) {
                                 found.insert(caps[1].to_string());
                             }
                         }
-                    }
-                }
                 for k in found {
                     facts.env_reads.entry(k).or_default().push(Location::new(rel.clone(), idx + 1));
                 }
