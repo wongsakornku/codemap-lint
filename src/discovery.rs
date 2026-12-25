@@ -1,10 +1,9 @@
-use regex::Regex;
-use std::borrow::Cow;
+use regex::{Regex, RegexSet};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::constants::{
     has_ext, CONFIG_FILENAME, HTML_EXTS, JS_EXTS, JSP_EXTS, JVM_EXTS, PYPROJECT_FILENAME, TS_EXTS,
@@ -200,7 +199,7 @@ pub fn is_worktree_rel(path_rel: &str) -> bool {
     false
 }
 
-fn glob_to_regex(pattern: &str) -> Regex {
+fn glob_to_regex_str(pattern: &str) -> String {
     let mut out = String::from("^");
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0;
@@ -239,66 +238,105 @@ fn glob_to_regex(pattern: &str) -> Regex {
         i += 1;
     }
     out.push('$');
-    Regex::new(&out).unwrap_or_else(|_| Regex::new("^$").unwrap())
+    out
 }
 
-#[derive(Clone)]
-pub(crate) struct IgnoreRule {
+fn glob_to_regex(pattern: &str) -> Regex {
+    let pat = glob_to_regex_str(pattern);
+    Regex::new(&pat).unwrap_or_else(|_| Regex::new("^$").unwrap())
+}
+
+#[derive(Clone, Copy)]
+struct RuleMeta {
     negated: bool,
     dir_only: bool,
-    base_prefix: String,
-    anchored: bool,
-    regex: Regex,
 }
 
-impl IgnoreRule {
-    fn new(raw: &str, base_rel: &str) -> Self {
-        let mut line = raw.trim_end_matches(['\r', '\n']).to_string();
-        let negated = line.starts_with('!');
-        if negated {
-            line = line[1..].to_string();
-        }
-        let dir_only = line.ends_with('/');
-        if dir_only {
-            line.pop();
-        }
-        let anchored = line.starts_with('/') || line.contains('/');
-        if line.starts_with('/') {
-            line = line[1..].to_string();
+pub(crate) struct CompiledIgnoreLayer {
+    base_prefix: String,
+    rules: Vec<RuleMeta>,
+    full_set: RegexSet,
+    unanchored_set: Option<RegexSet>,
+    unanchored_indices: Vec<usize>,
+}
+
+impl CompiledIgnoreLayer {
+    fn from_lines(raw_lines: Vec<String>, base_rel: &str) -> Option<Self> {
+        if raw_lines.is_empty() {
+            return None;
         }
         let base_prefix = if base_rel.is_empty() {
             String::new()
         } else {
             format!("{base_rel}/")
         };
-        Self {
-            negated,
-            dir_only,
-            base_prefix,
-            anchored,
-            regex: glob_to_regex(&line),
+        let mut rules = Vec::with_capacity(raw_lines.len());
+        let mut full_pats = Vec::with_capacity(raw_lines.len());
+        let mut unanchored_pats = Vec::new();
+        let mut unanchored_indices = Vec::new();
+        for (idx, raw) in raw_lines.into_iter().enumerate() {
+            let mut line = raw.trim_end_matches(['\r', '\n']).to_string();
+            let negated = line.starts_with('!');
+            if negated {
+                line = line[1..].to_string();
+            }
+            let dir_only = line.ends_with('/');
+            if dir_only {
+                line.pop();
+            }
+            let anchored = line.starts_with('/') || line.contains('/');
+            if line.starts_with('/') {
+                line = line[1..].to_string();
+            }
+            let pat = glob_to_regex_str(&line);
+            let safe_pat = if Regex::new(&pat).is_ok() { pat } else { "^$".to_string() };
+            if !anchored {
+                unanchored_pats.push(safe_pat.clone());
+                unanchored_indices.push(idx);
+            }
+            full_pats.push(safe_pat);
+            rules.push(RuleMeta { negated, dir_only });
         }
+        let full_set = RegexSet::new(&full_pats).ok()?;
+        let unanchored_set = (!unanchored_pats.is_empty())
+            .then(|| RegexSet::new(&unanchored_pats).ok())
+            .flatten();
+        Some(Self {
+            base_prefix,
+            rules,
+            full_set,
+            unanchored_set,
+            unanchored_indices,
+        })
     }
 
-    fn matches(&self, path_rel: &str, is_dir: bool) -> bool {
-        if self.dir_only && !is_dir {
-            return false;
-        }
+    fn apply(&self, path_rel: &str, is_dir: bool, ignored: &mut bool) {
         let sub = if !self.base_prefix.is_empty() {
             let Some(rest) = path_rel.strip_prefix(&self.base_prefix) else {
-                return false;
+                return;
             };
             rest
         } else {
             path_rel
         };
-        if self.anchored {
-            return self.regex.is_match(sub);
+        let mut best: Option<usize> = None;
+        for idx in self.full_set.matches(sub) {
+            if !self.rules[idx].dir_only || is_dir {
+                best = Some(best.map_or(idx, |b| b.max(idx)));
+            }
         }
-        if let Some(pos) = sub.rfind('/') {
-            self.regex.is_match(&sub[pos + 1..]) || self.regex.is_match(sub)
-        } else {
-            self.regex.is_match(sub)
+        if let Some(pos) = sub.rfind('/')
+            && let Some(ref u_set) = self.unanchored_set
+        {
+            for u_idx in u_set.matches(&sub[pos + 1..]) {
+                let idx = self.unanchored_indices[u_idx];
+                if !self.rules[idx].dir_only || is_dir {
+                    best = Some(best.map_or(idx, |b| b.max(idx)));
+                }
+            }
+        }
+        if let Some(idx) = best {
+            *ignored = !self.rules[idx].negated;
         }
     }
 }
@@ -359,8 +397,8 @@ struct ExcludePattern {
 }
 
 pub struct GitIgnoreMatcher {
-    rules: Vec<IgnoreRule>,
-    rules_by_dir: std::collections::HashMap<String, Vec<IgnoreRule>>,
+    layers: Vec<Arc<CompiledIgnoreLayer>>,
+    layers_by_dir: std::collections::HashMap<String, Option<Arc<CompiledIgnoreLayer>>>,
     parsed_excludes: Vec<ExcludePattern>,
     source_root: Option<PathBuf>,
 }
@@ -372,8 +410,8 @@ impl GitIgnoreMatcher {
 
     pub(crate) fn with_source_root(root: &Path, extra_excludes: &[String], source_root: Option<&Path>) -> Self {
         let mut matcher = Self {
-            rules: Vec::new(),
-            rules_by_dir: std::collections::HashMap::new(),
+            layers: Vec::new(),
+            layers_by_dir: std::collections::HashMap::new(),
             source_root: source_root.map(Path::to_path_buf),
             parsed_excludes: extra_excludes
                 .iter()
@@ -396,7 +434,7 @@ impl GitIgnoreMatcher {
         matcher
     }
 
-    fn read_ignore_file(path: &Path, base_rel: &str) -> Vec<IgnoreRule> {
+    fn read_ignore_lines(path: &Path) -> Vec<String> {
         let Ok(text) = fs::read_to_string(path) else {
             return Vec::new();
         };
@@ -405,36 +443,37 @@ impl GitIgnoreMatcher {
                 let stripped = raw.trim();
                 !stripped.is_empty() && !stripped.starts_with('#')
             })
-            .map(|raw| IgnoreRule::new(raw, base_rel))
+            .map(|raw| raw.to_string())
             .collect()
     }
 
-    pub(crate) fn load_dir(&mut self, dir_path: &Path, dir_rel: &str) -> Vec<IgnoreRule> {
-        if let Some(cached) = self.rules_by_dir.get(dir_rel) {
+    pub(crate) fn load_dir(&mut self, dir_path: &Path, dir_rel: &str) -> Option<Arc<CompiledIgnoreLayer>> {
+        if let Some(cached) = self.layers_by_dir.get(dir_rel) {
             return cached.clone();
         }
-        let mut local_rules = Vec::new();
+        let mut raw_lines = Vec::new();
         if dir_rel.is_empty() {
             if let Some(exclude_path) = git_info_exclude_path(dir_path) {
-                local_rules.extend(Self::read_ignore_file(&exclude_path, dir_rel));
+                raw_lines.extend(Self::read_ignore_lines(&exclude_path));
             }
         }
         let ignore_path = dir_path.join(".gitignore");
         if self.allows_source(&ignore_path) {
-            local_rules.extend(Self::read_ignore_file(&ignore_path, dir_rel));
+            raw_lines.extend(Self::read_ignore_lines(&ignore_path));
         }
-        self.rules_by_dir.insert(dir_rel.to_string(), local_rules.clone());
-        if !local_rules.is_empty() {
-            self.rules.extend(local_rules.clone());
+        let layer = CompiledIgnoreLayer::from_lines(raw_lines, dir_rel).map(Arc::new);
+        self.layers_by_dir.insert(dir_rel.to_string(), layer.clone());
+        if let Some(ref l) = layer {
+            self.layers.push(Arc::clone(l));
         }
-        local_rules
+        layer
     }
 
     fn allows_source(&self, path: &Path) -> bool {
         !path.is_symlink() || self.source_root.as_ref().is_none_or(|root| canonical_within_root(path, root).is_some())
     }
 
-    pub(crate) fn is_ignored(&self, path_rel: &str, is_dir: bool, active_rules: Option<&[IgnoreRule]>, skip_ancestor_checks: bool) -> bool {
+    pub(crate) fn is_ignored(&self, path_rel: &str, is_dir: bool, active_layers: Option<&[Arc<CompiledIgnoreLayer>]>, skip_ancestor_checks: bool) -> bool {
         if !skip_ancestor_checks {
             let parts: Vec<&str> = path_rel.split('/').collect();
             if parts.iter().any(|p| ignored_dirs().contains(p) || p.ends_with(".egg-info")) {
@@ -450,12 +489,10 @@ impl GitIgnoreMatcher {
         if self.is_excluded(path_rel, is_dir) {
             return true;
         }
-        let rules = active_rules.unwrap_or(&self.rules);
+        let layers = active_layers.unwrap_or(&self.layers);
         let mut ignored = false;
-        for rule in rules {
-            if rule.matches(path_rel, is_dir) {
-                ignored = !rule.negated;
-            }
+        for layer in layers {
+            layer.apply(path_rel, is_dir, &mut ignored);
         }
         ignored
     }
@@ -629,15 +666,15 @@ pub(crate) fn discover_files_with_source_root(root: &Path, config: &ProjectConfi
     let mut matcher = GitIgnoreMatcher::with_source_root(root, &config.exclude, source_root);
     let mut out = DiscoveredFiles::default();
     let max_bytes = config.max_file_bytes;
-    let root_rules = matcher.load_dir(root, "");
-    walk(root, "", &root_rules, &mut matcher, &mut out, max_bytes);
+    let root_layers: Vec<Arc<CompiledIgnoreLayer>> = matcher.load_dir(root, "").into_iter().collect();
+    walk(root, "", &root_layers, &mut matcher, &mut out, max_bytes);
     out
 }
 
 fn walk(
     dir_path: &Path,
     cur_rel: &str,
-    active_rules: &[IgnoreRule],
+    active_layers: &[Arc<CompiledIgnoreLayer>],
     matcher: &mut GitIgnoreMatcher,
     out: &mut DiscoveredFiles,
     max_bytes: u64,
@@ -647,18 +684,15 @@ fn walk(
     };
     let mut entries: Vec<_> = entries.flatten().collect();
     let has_gitignore = !cur_rel.is_empty() && entries.iter().any(|e| e.file_name() == ".gitignore");
-    let rules: Cow<'_, [IgnoreRule]> = if has_gitignore {
-        let local = matcher.load_dir(dir_path, cur_rel);
-        if local.is_empty() {
-            Cow::Borrowed(active_rules)
-        } else {
-            let mut combined = active_rules.to_vec();
-            combined.extend(local);
-            Cow::Owned(combined)
+    let mut owned_layers: Option<Vec<Arc<CompiledIgnoreLayer>>> = None;
+    if has_gitignore {
+        if let Some(local) = matcher.load_dir(dir_path, cur_rel) {
+            let mut combined = active_layers.to_vec();
+            combined.push(local);
+            owned_layers = Some(combined);
         }
-    } else {
-        Cow::Borrowed(active_rules)
-    };
+    }
+    let layers: &[Arc<CompiledIgnoreLayer>] = owned_layers.as_deref().unwrap_or(active_layers);
     entries.sort_by_key(|e| e.file_name());
 
     let mut sub_dirs = Vec::new();
@@ -683,7 +717,7 @@ fn walk(
             if DEFAULT_IGNORED_REL_PREFIXES.iter().any(|pref| rel.starts_with(pref)) || is_worktree_rel(&rel) {
                 continue;
             }
-            if matcher.is_ignored(&rel, true, Some(&rules), true) {
+            if matcher.is_ignored(&rel, true, Some(layers), true) {
                 continue;
             }
             sub_dirs.push((path, rel));
@@ -697,7 +731,7 @@ fn walk(
         if !is_file || name == ".git" {
             continue;
         }
-        if matcher.is_ignored(&rel, false, Some(&rules), true) {
+        if matcher.is_ignored(&rel, false, Some(layers), true) {
             if !spring_cfg_re().is_match(&name) || matcher.is_excluded(&rel, false) {
                 continue;
             }
@@ -722,7 +756,7 @@ fn walk(
     }
 
     for (sub_path, sub_rel) in sub_dirs {
-        walk(&sub_path, &sub_rel, &rules, matcher, out, max_bytes);
+        walk(&sub_path, &sub_rel, layers, matcher, out, max_bytes);
     }
 }
 

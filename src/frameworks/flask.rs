@@ -59,13 +59,18 @@ impl FlaskAdapter {
         if !self.detect(files, cache) {
             return facts;
         }
+        cache.prepare_texts(&files.py_files);
         let mut file_bps: HashMap<String, HashMap<String, String>> = HashMap::new();
         let module_to_rel = build_module_map(&files.py_files, root);
 
-        for fp in &files.py_files {
-            if !cache.text_ref(fp).contains("Blueprint") {
-                continue;
-            }
+        let bp_files: Vec<String> = files
+            .py_files
+            .iter()
+            .filter(|fp| cache.text_ref(fp).contains("Blueprint"))
+            .cloned()
+            .collect();
+        cache.prepare_py_ast(&bp_files);
+        for fp in &bp_files {
             let rel = rel_path(fp, root);
             let Some(module) = cache.parse_ast(fp) else { continue };
             let mut bps = HashMap::new();
@@ -88,10 +93,14 @@ impl FlaskAdapter {
         }
 
         let mut reg_prefixes: HashMap<(String, String), Vec<String>> = HashMap::new();
-        for fp in &files.py_files {
-            if !cache.text_ref(fp).contains("register_blueprint") {
-                continue;
-            }
+        let reg_files: Vec<String> = files
+            .py_files
+            .iter()
+            .filter(|fp| cache.text_ref(fp).contains("register_blueprint"))
+            .cloned()
+            .collect();
+        cache.prepare_py_ast(&reg_files);
+        for fp in &reg_files {
             let rel = rel_path(fp, root);
             let Some(module) = cache.parse_ast(fp) else { continue };
             let (imports, mod_aliases) = collect_py_imports(&module.suite, &rel, &module_to_rel);
@@ -123,18 +132,21 @@ impl FlaskAdapter {
             }
         }
 
-        for fp in &files.py_files {
-            let should_parse = {
+        let route_files: Vec<String> = files
+            .py_files
+            .iter()
+            .filter(|fp| {
                 let txt = cache.text_ref(fp);
                 if (txt.contains("APIRouter") || txt.contains("FastAPI")) && !txt.contains("Blueprint") && !txt.contains("Flask") {
                     false
                 } else {
                     flask_dec_re().is_match(txt)
                 }
-            };
-            if !should_parse {
-                continue;
-            }
+            })
+            .cloned()
+            .collect();
+        cache.prepare_py_ast(&route_files);
+        for fp in &route_files {
             let rel = rel_path(fp, root);
             let svc = route_service_for(&rel, config);
             let Some(module) = cache.parse_ast(fp) else { continue };

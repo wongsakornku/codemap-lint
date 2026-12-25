@@ -8,7 +8,7 @@ use crate::constants::HTTP_VERBS;
 use crate::discovery::rel_path;
 use crate::models::{LayerFacts, Location, OutlineItem, ProjectConfig};
 use crate::parsers::javascript::{
-    dom_def_pats, dom_ref_pats, extract_api_calls_from_lines, extract_js_env_reads, has_js_api_signal,
+    dom_def_pats, dom_ref_pats, extract_js_env_reads, has_js_api_signal,
     is_class_or_obj_header, js_block_end, js_def, js_line_str_clean, strip_js_comments, AxiosClients,
     ImportedHttpWrappers,
 };
@@ -326,30 +326,35 @@ pub fn extract_ts_facts(
 ) -> LayerFacts {
     let mut facts = LayerFacts::default();
     let collect_defs = !config.duplicate_helpers.js.is_empty();
+    let api_patterns = crate::parsers::javascript::ApiRequestPatterns::new(&config.api_prefixes);
     let _ = mode;
     for fp in ts_files {
         let rel = rel_path(fp, root);
-        let src = cache.read_text(fp);
         let imported = axios_imports.and_then(|m| m.get(&rel));
         let wrappers = http_imports.and_then(|m| m.get(&rel));
-        let has_api = imported.is_some() || wrappers.is_some() || has_js_api_signal(&src, &config.api_prefixes);
-        let has_dom_def = src.contains("id");
-        let has_dom_ref = ["getElementById", "querySelector", "$(", "jQuery("].iter().any(|k| src.contains(k));
         let hono = hono_files.is_some_and(|files| files.contains(&rel));
-        for (key, locs) in extract_js_env_reads(&src, &rel, hono) {
-            facts.env_reads.entry(key).or_default().extend(locs);
-        }
+        let (has_api, has_dom_def, has_dom_ref) = {
+            let src = cache.text_ref(fp);
+            for (key, locs) in extract_js_env_reads(src, &rel, hono) {
+                facts.env_reads.entry(key).or_default().extend(locs);
+            }
+            (
+                imported.is_some() || wrappers.is_some() || has_js_api_signal(src, &config.api_prefixes),
+                src.contains("id"),
+                ["getElementById", "querySelector", "$(", "jQuery("].iter().any(|k| src.contains(k)),
+            )
+        };
         if !has_api && !collect_defs && !has_dom_def && !has_dom_ref {
             continue;
         }
-        let lines = cache.read_lines(fp);
+        let lines = cache.shared_lines(fp);
         if has_api {
-            facts.api_calls.extend(extract_api_calls_from_lines(
+            facts.api_calls.extend(crate::parsers::javascript::extract_api_calls_with_patterns(
                 &lines,
                 &rel,
                 fp,
                 cache,
-                &config.api_prefixes,
+                &api_patterns,
                 true,
                 include_enclosing_fn,
                 route_literals.and_then(|m| m.get(&rel)),

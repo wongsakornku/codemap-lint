@@ -1,4 +1,4 @@
-use sha2::{Digest, Sha256};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,10 +11,27 @@ use crate::parsers::js_source::{JsSource, Token};
 use crate::parsers::py_ast::PyModule;
 use crate::parsers::rust_lang::{RustSource, RustToken};
 
-fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    format!("{:x}", hasher.finalize())
+fn hash_hex(data: &[u8]) -> String {
+    blake3::hash(data).to_hex().to_string()
+}
+
+fn read_file_bytes(fp: &str, source_root: Option<&Path>) -> Result<Vec<u8>, std::io::Error> {
+    match source_root {
+        Some(root) => crate::discovery::canonical_within_root(Path::new(fp), root)
+            .filter(|path| path.is_file())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "expected a file inside the MCP project root",
+                )
+            })
+            .and_then(fs::read),
+        None => fs::read(fp),
+    }
+}
+
+fn decode_utf8(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
 pub struct FileCache {
@@ -154,16 +171,13 @@ impl FileCache {
         if self.text.contains_key(fp) {
             return &self.text[fp];
         }
-        let read = match self.source_root() {
-            Some(root) => crate::discovery::canonical_within_root(Path::new(fp), root)
-                .filter(|path| path.is_file())
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "expected a file inside the MCP project root"))
-                .and_then(fs::read),
-            None => fs::read(fp),
-        };
+        let prof_start = crate::profile::enabled().then(std::time::Instant::now);
+        let read = read_file_bytes(fp, self.source_root());
+        let mut bytes_len = 0u64;
         let text = match read {
             Ok(bytes) => {
-                String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+                bytes_len = bytes.len() as u64;
+                decode_utf8(bytes)
             }
             Err(exc) => {
                 self.diagnostics.push(Diagnostic {
@@ -177,12 +191,64 @@ impl FileCache {
                 String::new()
             }
         };
+        if let Some(t0) = prof_start {
+            crate::profile::record("cache.file_read", t0.elapsed().as_nanos(), bytes_len);
+        }
         self.text.entry(fp.to_owned()).or_insert(text)
+    }
+
+    pub(crate) fn prepare_texts(&mut self, files: &[String]) {
+        let mut seen = HashSet::new();
+        let pending: Vec<String> = files
+            .iter()
+            .filter(|fp| !self.text.contains_key(fp.as_str()) && seen.insert(fp.as_str()))
+            .cloned()
+            .collect();
+        if pending.len() < 16 {
+            return;
+        }
+        let prof_start = crate::profile::enabled().then(std::time::Instant::now);
+        let source_root = self.source_root();
+        let results: Vec<(String, Result<(String, u64), std::io::Error>)> = pending
+            .par_iter()
+            .map(|fp| {
+                let res = read_file_bytes(fp, source_root).map(|bytes| {
+                    let len = bytes.len() as u64;
+                    (decode_utf8(bytes), len)
+                });
+                (fp.clone(), res)
+            })
+            .collect();
+        let mut total_bytes = 0u64;
+        for (fp, res) in results {
+            match res {
+                Ok((text, len)) => {
+                    total_bytes += len;
+                    self.text.insert(fp, text);
+                }
+                Err(exc) => {
+                    self.diagnostics.push(Diagnostic {
+                        code: "IO001".into(),
+                        severity: "warning".into(),
+                        message: format!("cannot read file: {exc}"),
+                        file: fp.clone(),
+                        line: 0,
+                        producer: "file_cache".into(),
+                    });
+                    self.text.insert(fp, String::new());
+                }
+            }
+        }
+        if let Some(t0) = prof_start {
+            crate::profile::record("cache.file_read", t0.elapsed().as_nanos(), total_bytes);
+        }
     }
 
     pub(crate) fn lowercase_text(&mut self, fp: &str) -> &str {
         if !self.lowercase.contains_key(fp) {
-            let lower = self.text_ref(fp).to_lowercase();
+            let text = self.text_ref(fp);
+            let _p = crate::profile::scope("cache.lowercase");
+            let lower = text.to_lowercase();
             self.lowercase.insert(fp.to_owned(), lower);
         }
         &self.lowercase[fp]
@@ -192,7 +258,9 @@ impl FileCache {
         if let Some(cached) = self.lines.get(fp) {
             return Arc::clone(cached);
         }
-        let lines: Arc<[String]> = self.text_ref(fp).lines().map(|s| s.to_string()).collect();
+        let text = self.text_ref(fp);
+        let _p = crate::profile::scope("cache.split_lines");
+        let lines: Arc<[String]> = text.lines().map(|s| s.to_string()).collect();
         self.lines.insert(fp.to_string(), Arc::clone(&lines));
         lines
     }
@@ -213,33 +281,77 @@ impl FileCache {
             self.text_ref(fp);
             self.cached_js(fp, &self.text[fp])
         } else {
-            JsSource::new(self.text_ref(fp))
+            let text = self.text_ref(fp);
+            let _p = crate::profile::scope("parse.js");
+            JsSource::new(text)
         };
         let js = Arc::new(js);
         self.js.insert(fp.to_string(), Arc::clone(&js));
         js
     }
 
+    pub(crate) fn prepare_js(&mut self, files: &[String]) {
+        if self.parse_cache.is_some() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let pending: Vec<String> = files
+            .iter()
+            .filter(|fp| !self.js.contains_key(fp.as_str()) && seen.insert(fp.as_str()))
+            .cloned()
+            .collect();
+        if pending.len() < 4 {
+            return;
+        }
+        self.prepare_texts(&pending);
+        for fp in &pending {
+            self.text_ref(fp);
+        }
+        let text = &self.text;
+        if pending.iter().map(|fp| text[fp].len()).sum::<usize>() < 64 * 1024 {
+            return;
+        }
+        let _p = crate::profile::scope("parse.js_prepare");
+        let parsed: Vec<(String, Arc<JsSource>)> = pending
+            .par_iter()
+            .map(|fp| (fp.clone(), Arc::new(JsSource::new(&text[fp]))))
+            .collect();
+        self.js.extend(parsed);
+    }
+
     fn cached_js(&self, fp: &str, source: &str) -> JsSource {
         let Some(dir) = &self.parse_cache else { return JsSource::new(source) };
-        let path_key = sha256_hex(Path::new(fp).canonicalize().unwrap_or_else(|_| PathBuf::from(fp)).to_string_lossy().as_bytes());
+        let path_key = hash_hex(Path::new(fp).canonicalize().unwrap_or_else(|_| PathBuf::from(fp)).to_string_lossy().as_bytes());
         let entry = dir.join(format!("js-{path_key}.json"));
         static PARSER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            sha256_hex(include_bytes!("parsers/js_source.rs"))
+            hash_hex(include_bytes!("parsers/js_source.rs"))
         });
-        let key = ("js-rs-2", VERSION, PARSER.as_str(), sha256_hex(source.as_bytes()));
+        let key = ("js-rs-3", VERSION, PARSER.as_str(), hash_hex(source.as_bytes()));
         // Decode directly into tuples to avoid a second tree of JSON values.
         type Entry<'a> = ((&'a str, &'a str, &'a str, String), Vec<(String, usize, usize)>, Vec<(usize, usize)>);
-        if let Ok(bytes) = fs::read(&entry)
-            && let Ok((stored, records, pairs)) = serde_json::from_slice::<Entry<'_>>(&bytes)
-            && stored == key
-            && records.iter().all(|(text, line, _)| !text.is_empty() && *line > 0)
-            && pairs.iter().all(|&(a, b)| a < b && b < records.len())
-        {
-            let tokens = records.into_iter().map(|(text, line, column)| Token { text, line, column }).collect();
-            return JsSource::from_parts(tokens, pairs.into_iter().collect());
+        let hit = {
+            let _p = crate::profile::scope("parse.js_cache_read");
+            if let Ok(bytes) = fs::read(&entry)
+                && let Ok((stored, records, pairs)) = serde_json::from_slice::<Entry<'_>>(&bytes)
+                && stored == key
+                && records.iter().all(|(text, line, _)| !text.is_empty() && *line > 0)
+                && pairs.iter().all(|&(a, b)| a < b && b < records.len())
+            {
+                let tokens = records.into_iter().map(|(text, line, column)| Token { text, line, column }).collect();
+                Some(JsSource::from_parts(tokens, pairs.into_iter().collect()))
+            } else {
+                None
+            }
+        };
+        if let Some(js) = hit {
+            crate::profile::record("parse.js_cache_hit", 0, 0);
+            return js;
         }
-        let js = JsSource::new(source);
+        let js = {
+            let _p = crate::profile::scope("parse.js_parse");
+            JsSource::new(source)
+        };
+        let _p = crate::profile::scope("parse.js_cache_write");
         let records: Vec<_> = js.tokens.iter().map(|t| (&t.text, t.line, t.column)).collect();
         let pairs: Vec<_> = js.closes.iter().collect();
         let Ok(payload) = serde_json::to_vec(&(key, records, pairs)) else { return js };
@@ -263,13 +375,13 @@ impl FileCache {
             return extract(self);
         };
         static PY_PARSER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            let mut hasher = Sha256::new();
+            let mut hasher = blake3::Hasher::new();
             hasher.update(include_bytes!("parsers/python.rs"));
             hasher.update(b"\0");
             hasher.update(include_bytes!("parsers/py_ast.rs"));
             hasher.update(b"\0");
             hasher.update(include_bytes!("frameworks/fastapi.rs"));
-            format!("{:x}", hasher.finalize())
+            hasher.finalize().to_hex().to_string()
         });
 
         #[derive(serde::Serialize, serde::Deserialize)]
@@ -312,10 +424,13 @@ impl FileCache {
         }
         sorted_files.sort();
         sorted_files.dedup();
-        for fp in &sorted_files {
-            let rel = crate::discovery::rel_path(fp, root);
-            let h = sha256_hex(self.text_ref(fp).as_bytes());
-            file_hashes.push((rel, h));
+        {
+            let _p = crate::profile::scope("cache.py_facts_hash");
+            for fp in &sorted_files {
+                let rel = crate::discovery::rel_path(fp, root);
+                let h = hash_hex(self.text_ref(fp).as_bytes());
+                file_hashes.push((rel, h));
+            }
         }
 
         let services_key: Vec<_> = config
@@ -350,14 +465,14 @@ impl FileCache {
         ))
         .unwrap_or_default();
         let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let root_key = sha256_hex(format!("{}|{parser_mode}", root_canon.to_string_lossy()).as_bytes());
+        let root_key = hash_hex(format!("{}|{parser_mode}", root_canon.to_string_lossy()).as_bytes());
         let entry = dir.join(format!("py-facts-{root_key}.json"));
         let key = (
-            "py-facts-rs-2",
+            "py-facts-rs-3",
             VERSION,
             PY_PARSER.as_str(),
             parser_mode,
-            sha256_hex(cfg_key.as_bytes()),
+            hash_hex(cfg_key.as_bytes()),
             file_hashes,
         );
 
@@ -365,10 +480,18 @@ impl FileCache {
             (&'a str, &'a str, &'a str, &'a str, String, Vec<(String, String)>),
             CachedFacts,
         );
-        if let Ok(bytes) = fs::read(&entry)
-            && let Ok((stored_key, cached)) = serde_json::from_slice::<CacheEntry<'_>>(&bytes)
-            && stored_key == key
-        {
+        let cached_hit = {
+            let _p = crate::profile::scope("cache.py_facts_read");
+            if let Ok(bytes) = fs::read(&entry)
+                && let Ok((stored_key, cached)) = serde_json::from_slice::<CacheEntry<'_>>(&bytes)
+                && stored_key == key
+            {
+                Some(cached)
+            } else {
+                None
+            }
+        };
+        if let Some(cached) = cached_hit {
             self.diagnostics.extend(cached.cache_diagnostics);
             return LayerFacts {
                 routes: cached.routes,
@@ -434,11 +557,14 @@ impl FileCache {
             diagnostics: facts.diagnostics.clone(),
             cache_diagnostics,
         };
-        if let Ok(payload) = serde_json::to_vec(&(&key, &cached)) {
-            let _ = fs::create_dir_all(&dir);
-            let tmp = dir.join(format!("py-facts-{root_key}.json.tmp.{}", std::process::id()));
-            if fs::write(&tmp, payload).is_ok() {
-                let _ = fs::rename(&tmp, &entry);
+        {
+            let _p = crate::profile::scope("cache.py_facts_write");
+            if let Ok(payload) = serde_json::to_vec(&(&key, &cached)) {
+                let _ = fs::create_dir_all(&dir);
+                let tmp = dir.join(format!("py-facts-{root_key}.json.tmp.{}", std::process::id()));
+                if fs::write(&tmp, payload).is_ok() {
+                    let _ = fs::rename(&tmp, &entry);
+                }
             }
         }
         facts
@@ -452,7 +578,9 @@ impl FileCache {
             self.text_ref(fp);
             self.cached_rust(fp, &self.text[fp])
         } else {
-            RustSource::new(self.text_ref(fp))
+            let text = self.text_ref(fp);
+            let _p = crate::profile::scope("parse.rust");
+            RustSource::new(text)
         };
         let rs = Arc::new(rs);
         self.rust.insert(fp.to_string(), Arc::clone(&rs));
@@ -461,7 +589,7 @@ impl FileCache {
 
     fn cached_rust(&self, fp: &str, source: &str) -> RustSource {
         let Some(dir) = &self.parse_cache else { return RustSource::new(source) };
-        let path_key = sha256_hex(
+        let path_key = hash_hex(
             Path::new(fp)
                 .canonicalize()
                 .unwrap_or_else(|_| PathBuf::from(fp))
@@ -470,24 +598,36 @@ impl FileCache {
         );
         let entry = dir.join(format!("rust-{path_key}.json"));
         static PARSER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            sha256_hex(include_bytes!("parsers/rust_lang.rs"))
+            hash_hex(include_bytes!("parsers/rust_lang.rs"))
         });
-        let key = ("rust-rs-1", VERSION, PARSER.as_str(), sha256_hex(source.as_bytes()));
+        let key = ("rust-rs-2", VERSION, PARSER.as_str(), hash_hex(source.as_bytes()));
         type Entry<'a> = (
             (&'a str, &'a str, &'a str, String),
             Vec<(String, usize)>,
             Vec<(usize, usize)>,
         );
-        if let Ok(bytes) = fs::read(&entry)
-            && let Ok((stored, records, pairs)) = serde_json::from_slice::<Entry<'_>>(&bytes)
-            && stored == key
-            && records.iter().all(|(text, line)| !text.is_empty() && *line > 0)
-            && pairs.iter().all(|&(a, b)| a < b && b < records.len())
-        {
-            let tokens = records.into_iter().map(|(text, line)| RustToken { text, line }).collect();
-            return RustSource::from_parts(tokens, pairs.into_iter().collect());
+        let hit = {
+            let _p = crate::profile::scope("parse.rust_cache_read");
+            if let Ok(bytes) = fs::read(&entry)
+                && let Ok((stored, records, pairs)) = serde_json::from_slice::<Entry<'_>>(&bytes)
+                && stored == key
+                && records.iter().all(|(text, line)| !text.is_empty() && *line > 0)
+                && pairs.iter().all(|&(a, b)| a < b && b < records.len())
+            {
+                let tokens = records.into_iter().map(|(text, line)| RustToken { text, line }).collect();
+                Some(RustSource::from_parts(tokens, pairs.into_iter().collect()))
+            } else {
+                None
+            }
+        };
+        if let Some(rs) = hit {
+            return rs;
         }
-        let rs = RustSource::new(source);
+        let rs = {
+            let _p = crate::profile::scope("parse.rust_parse");
+            RustSource::new(source)
+        };
+        let _p = crate::profile::scope("parse.rust_cache_write");
         let records: Vec<_> = rs.tokens.iter().map(|t| (&t.text, t.line)).collect();
         let pairs: Vec<_> = rs.closes.iter().collect();
         let Ok(payload) = serde_json::to_vec(&(key, records, pairs)) else { return rs };
@@ -500,72 +640,105 @@ impl FileCache {
     }
 
     pub(crate) fn prepare_rust(&mut self, files: &[String]) {
-        if self.parse_cache.is_some() || files.len() < 8 {
+        if self.parse_cache.is_some() || files.len() < 4 {
             return;
         }
-        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4);
-        if workers < 2 {
+        let mut seen = HashSet::new();
+        let pending: Vec<String> = files
+            .iter()
+            .filter(|fp| !self.rust.contains_key(fp.as_str()) && seen.insert(fp.as_str()))
+            .cloned()
+            .collect();
+        if pending.len() < 4 {
             return;
         }
-        for fp in files {
+        self.prepare_texts(&pending);
+        for fp in &pending {
             self.text_ref(fp);
         }
         let text = &self.text;
-        if files.iter().map(|fp| text[fp].len()).sum::<usize>() < 128 * 1024 {
+        if pending.iter().map(|fp| text[fp].len()).sum::<usize>() < 64 * 1024 {
             return;
         }
-        let pending: Vec<_> = files.iter().filter(|fp| !self.rust.contains_key(*fp)).collect();
-        std::thread::scope(|scope| {
-            let mut jobs = Vec::new();
-            for chunk in pending.chunks(pending.len().div_ceil(workers).max(1)) {
-                let parse = move || {
-                    chunk
-                        .iter()
-                        .map(|&fp| (fp.clone(), Arc::new(RustSource::new(&text[fp]))))
-                        .collect::<Vec<_>>()
-                };
-                if let Ok(job) = std::thread::Builder::new().spawn_scoped(scope, parse) {
-                    jobs.push(job);
-                }
-            }
-            for job in jobs {
-                self.rust.extend(job.join().expect("Rust parser thread panicked"));
-            }
-        });
+        let _p = crate::profile::scope("parse.rust_prepare");
+        let parsed: Vec<(String, Arc<RustSource>)> = pending
+            .par_iter()
+            .map(|fp| (fp.clone(), Arc::new(RustSource::new(&text[fp]))))
+            .collect();
+        self.rust.extend(parsed);
     }
 
     pub(crate) fn prepare_go(&mut self, files: &[String]) {
-        if files.len() < 8 {
+        if files.len() < 4 {
             return;
         }
-        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4);
-        if workers < 2 {
+        let mut seen = HashSet::new();
+        let pending: Vec<String> = files
+            .iter()
+            .filter(|fp| !self.go.contains_key(fp.as_str()) && seen.insert(fp.as_str()))
+            .cloned()
+            .collect();
+        if pending.len() < 4 {
             return;
         }
         // Keep diagnostics and all downstream fact collection in discovery order.
-        for fp in files {
+        self.prepare_texts(&pending);
+        for fp in &pending {
             self.text_ref(fp);
         }
         let text = &self.text;
-        if files.iter().map(|fp| text[fp].len()).sum::<usize>() < 128 * 1024 {
+        if pending.iter().map(|fp| text[fp].len()).sum::<usize>() < 64 * 1024 {
             return;
         }
-        let pending: Vec<_> = files.iter().filter(|fp| !self.go.contains_key(*fp)).collect();
-        std::thread::scope(|scope| {
-            let mut jobs = Vec::new();
-            for chunk in pending.chunks(pending.len().div_ceil(workers).max(1)) {
-                let parse = move || chunk.iter().map(|&fp| {
-                    (fp.clone(), Arc::new(GoSource::new(&text[fp])))
-                }).collect::<Vec<_>>();
-                // Fall back to shared_go's lazy path when threads are unavailable.
-                if let Ok(job) = std::thread::Builder::new().spawn_scoped(scope, parse) {
-                    jobs.push(job);
+        let _p = crate::profile::scope("parse.go_prepare");
+        let parsed: Vec<(String, Arc<GoSource>)> = pending
+            .par_iter()
+            .map(|fp| (fp.clone(), Arc::new(GoSource::new(&text[fp]))))
+            .collect();
+        self.go.extend(parsed);
+    }
+
+    pub(crate) fn prepare_py_ast(&mut self, files: &[String]) {
+        let mut seen = HashSet::new();
+        let pending: Vec<String> = files
+            .iter()
+            .filter(|fp| !self.ast.contains_key(fp.as_str()) && seen.insert(fp.as_str()))
+            .cloned()
+            .collect();
+        if pending.len() < 4 {
+            return;
+        }
+        self.prepare_texts(&pending);
+        for fp in &pending {
+            self.text_ref(fp);
+        }
+        let text = &self.text;
+        if pending.iter().map(|fp| text[fp].len()).sum::<usize>() < 16 * 1024 {
+            return;
+        }
+        let _p = crate::profile::scope("parse.py_ast_prepare");
+        let parsed: Vec<(String, Result<PyModule, (usize, String)>)> = pending
+            .par_iter()
+            .map(|fp| (fp.clone(), PyModule::parse(&text[fp], fp)))
+            .collect();
+        for (fp, res) in parsed {
+            match res {
+                Ok(module) => {
+                    self.ast.insert(fp, Some(Arc::new(module)));
+                }
+                Err((line, msg)) => {
+                    self.ast.insert(fp.clone(), None);
+                    self.diagnostics.push(Diagnostic {
+                        code: "PY001".into(),
+                        severity: "warning".into(),
+                        message: format!("syntax error: {msg}"),
+                        file: fp,
+                        line,
+                        producer: "python_ast".into(),
+                    });
                 }
             }
-            for job in jobs {
-                self.go.extend(job.join().expect("Go parser thread panicked"));
-            }
-        });
+        }
     }
 
     pub fn read_go(&mut self, fp: &str) -> GoSource {
@@ -576,7 +749,9 @@ impl FileCache {
         if let Some(cached) = self.go.get(fp) {
             return cached.clone();
         }
-        let go = GoSource::new(self.text_ref(fp));
+        let text = self.text_ref(fp);
+        let _p = crate::profile::scope("parse.go");
+        let go = GoSource::new(text);
         let go = Arc::new(go);
         self.go.insert(fp.to_string(), Arc::clone(&go));
         go
@@ -595,7 +770,10 @@ impl FileCache {
             return cached.as_ref().map(Arc::clone);
         }
         self.text_ref(fp);
-        let parsed = PyModule::parse(&self.text[fp], fp);
+        let parsed = {
+            let _p = crate::profile::scope("parse.py_ast");
+            PyModule::parse(&self.text[fp], fp)
+        };
         match parsed {
             Ok(module) => {
                 let module = Arc::new(module);

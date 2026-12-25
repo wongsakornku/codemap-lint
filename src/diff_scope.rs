@@ -387,6 +387,25 @@ pub(crate) fn outline_counterparts(
     for fp in &former_paths {
         changed_topics.extend(topics(fp, &mut previous_cache, &signal));
     }
+    if !changed_topics.publishes.is_empty() || !changed_topics.subscribes.is_empty() {
+        let mut topic_py = Vec::new();
+        let mut topic_js = Vec::new();
+        for fp in &discovered.all_files {
+            let rel = rel_path(fp, &engine.root);
+            if changed.contains(rel.as_str()) || related.contains(&rel) {
+                continue;
+            }
+            if fp.ends_with(".py") {
+                if signal.is_match(engine.cache.text_ref(fp)) {
+                    topic_py.push(fp.clone());
+                }
+            } else if has_ext(fp, JS_TS_EXTS) && !fp.ends_with(".vue") && signal.is_match(engine.cache.text_ref(fp)) {
+                topic_js.push(fp.clone());
+            }
+        }
+        engine.cache.prepare_py_ast(&topic_py);
+        engine.cache.prepare_js(&topic_js);
+    }
     discovered
         .all_files
         .iter()

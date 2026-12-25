@@ -971,6 +971,7 @@ pub fn build_call_graph(facts: &LayerFacts, discovered: &DiscoveredFiles, root: 
             }
         }
     }
+    cache.prepare_py_ast(&py_files);
     let py_locs = index_python(&mut graph, &py_files, root, cache);
     let robot_owners = robot_project
         .as_mut()
@@ -985,8 +986,10 @@ pub fn build_call_graph(facts: &LayerFacts, discovered: &DiscoveredFiles, root: 
         .filter(|fp| js_seen.insert((*fp).clone()))
         .cloned()
         .collect();
+    cache.prepare_js(&js_files);
     let (js_names, js_spans, js_file_defs, js_name_nodes) = index_js_ts(&mut graph, &js_files, &discovered.html_files, root, cache);
     if !discovered.rust_files.is_empty() {
+        cache.prepare_rust(&discovered.rust_files);
         index_rust(&mut graph, &discovered.rust_files, root, cache);
     }
 

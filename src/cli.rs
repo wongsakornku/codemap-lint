@@ -191,6 +191,13 @@ pub(crate) fn retain_errors(result: &mut Value) {
 }
 
 pub fn main() -> i32 {
+    crate::profile::reset();
+    let code = run_main();
+    crate::profile::dump_to_stderr();
+    code
+}
+
+fn run_main() -> i32 {
     let args = Args::parse();
     if matches!(args.command, Some(Command::Update)) {
         eprintln!("codemap-lint: update via your package manager (e.g. uv tool upgrade codemap-lint, pipx upgrade codemap-lint, or pip install -U codemap-lint)");

@@ -1,7 +1,9 @@
+use aho_corasick::AhoCorasick;
+use rayon::prelude::*;
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::cache::FileCache;
 use crate::constants::DEFAULT_API_PREFIXES;
@@ -10,9 +12,20 @@ use crate::frameworks::common::normalize_api_path;
 use crate::models::{ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig};
 use crate::parsers::go_lang::{is_go_identifier, GoSource};
 use crate::parsers::javascript::{
-    dom_def_pats, dom_ref_pats, extract_api_calls_from_lines, extract_js_env_reads, js_block_end_ex, js_def,
+    dom_def_pats, dom_ref_pats, extract_api_calls_pure, extract_api_calls_with_patterns, extract_js_env_reads,
+    js_block_end_ex, js_def, ApiRequestPatterns,
 };
 use crate::parsers::vue_sfc::vue_script_lines;
+
+fn html_signal_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(["hx-", "action", "th:href", "<script"])
+            .unwrap()
+    })
+}
 
 fn landmark_id() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -499,9 +512,9 @@ impl<'a> HtmlParser<'a> {
                 i += 1;
                 continue;
             }
-            if starts_with_at(&chars, i, "<!--") {
+            if chars[i] == '<' && starts_with_at(&chars, i, &['<', '!', '-', '-']) {
                 i += 4;
-                while i < chars.len() && !starts_with_at(&chars, i, "-->") {
+                while i < chars.len() && !(chars[i] == '-' && starts_with_at(&chars, i, &['-', '-', '>'])) {
                     if chars[i] == '\n' {
                         line += 1;
                     }
@@ -539,7 +552,7 @@ impl<'a> HtmlParser<'a> {
                     if in_script {
                         let start_line = line;
                         let mut content = String::new();
-                        while i < chars.len() && !starts_with_ignore_case(&chars, i, "</script") {
+                        while i < chars.len() && !(chars[i] == '<' && starts_with_ignore_case(&chars, i, &['<', '/', 's', 'c', 'r', 'i', 'p', 't'])) {
                             if chars[i] == '\n' {
                                 line += 1;
                             }
@@ -660,17 +673,14 @@ fn htmx_verb(attr: &str) -> Option<&'static str> {
     }
 }
 
-fn starts_with_at(chars: &[char], i: usize, pat: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    chars.get(i..i + p.len()) == Some(p.as_slice())
+fn starts_with_at(chars: &[char], i: usize, pat: &[char]) -> bool {
+    chars.get(i..i + pat.len()) == Some(pat)
 }
 
-fn starts_with_ignore_case(chars: &[char], i: usize, pat: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    if i + p.len() > chars.len() {
-        return false;
-    }
-    chars[i..i + p.len()].iter().zip(p.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b))
+fn starts_with_ignore_case(chars: &[char], i: usize, pat: &[char]) -> bool {
+    chars
+        .get(i..i + pat.len())
+        .is_some_and(|slice| slice.iter().zip(pat).all(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
 fn parse_tag(chars: &[char], start: usize, mut line: usize) -> (String, usize, usize, bool, String, Vec<(String, String)>) {
@@ -679,16 +689,17 @@ fn parse_tag(chars: &[char], start: usize, mut line: usize) -> (String, usize, u
     if closing {
         i += 1;
     }
-    let name_start = i;
-    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '-' || chars[i] == ':') {
-        i += 1;
-    }
-    let tag: String = chars[name_start..i].iter().collect::<String>().to_ascii_lowercase();
     let mut raw = String::from('<');
     if closing {
         raw.push('/');
     }
-    raw.push_str(&chars[name_start..i].iter().collect::<String>());
+    let mut tag = String::new();
+    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '-' || chars[i] == ':') {
+        let ch = chars[i];
+        tag.push(ch.to_ascii_lowercase());
+        raw.push(ch);
+        i += 1;
+    }
     let mut attrs = Vec::new();
     while i < chars.len() && chars[i] != '>' {
         if chars[i] == '\n' {
@@ -707,12 +718,13 @@ fn parse_tag(chars: &[char], start: usize, mut line: usize) -> (String, usize, u
             i += 1;
             continue;
         }
-        let attr_start = i;
+        let mut name = String::new();
         while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '=' && chars[i] != '>' && chars[i] != '/' {
+            let ch = chars[i];
+            name.push(ch.to_ascii_lowercase());
+            raw.push(ch);
             i += 1;
         }
-        let name: String = chars[attr_start..i].iter().collect::<String>().to_ascii_lowercase();
-        raw.push_str(&chars[attr_start..i].iter().collect::<String>());
         while i < chars.len() && chars[i].is_whitespace() {
             if chars[i] == '\n' {
                 line += 1;
@@ -786,6 +798,105 @@ fn parse_tag(chars: &[char], start: usize, mut line: usize) -> (String, usize, u
     (raw, i, line, closing, tag, attrs)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn extract_single_html_facts(
+    rel: &str,
+    src: &str,
+    lines: &[String],
+    prefixes: &[String],
+    api_patterns: &ApiRequestPatterns,
+    need_full: bool,
+    need_find_or_check: bool,
+    collect_js_defs: bool,
+) -> LayerFacts {
+    static WINDOW_DEF_RE: OnceLock<Regex> = OnceLock::new();
+    static FN_DEF_RE: OnceLock<Regex> = OnceLock::new();
+    let window_def = WINDOW_DEF_RE.get_or_init(|| Regex::new(r"window\.([a-zA-Z_][a-zA-Z0-9_]*)\s*=").unwrap());
+    let fn_def = FN_DEF_RE.get_or_init(|| Regex::new(r"(?:async\s+)?function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(").unwrap());
+    let mut facts = LayerFacts::default();
+    if need_find_or_check {
+        let inline_scripts = {
+            let mut parser = HtmlParser {
+                rel,
+                templ: rel.ends_with(".templ"),
+                facts: &mut facts,
+                api_prefixes: prefixes.to_vec(),
+                inline_scripts: HashMap::new(),
+            };
+            if html_signal_ac().is_match(src) || inline_call().is_match(src) {
+                parser.feed(src);
+            }
+            parser.inline_scripts
+        };
+        facts.template_includes.extend(go_template_includes(src).into_iter().map(|(_, target, lineno)| {
+            serde_json::json!({"name": target, "file": rel, "line": lineno})
+        }));
+        if !inline_scripts.is_empty() {
+            let script_lines: Vec<String> = (1..=lines.len())
+                .map(|lineno| inline_scripts.get(&lineno).map(|parts| parts.join("; ")).unwrap_or_default())
+                .collect();
+            facts.api_calls.extend(extract_api_calls_pure(&script_lines, rel, api_patterns));
+        }
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        let lineno = idx + 1;
+        if line.contains("id") {
+            for pat in dom_def_pats() {
+                for caps in pat.captures_iter(line) {
+                    facts.dom_defs.entry(caps[1].to_string()).or_default().push(Location::new(rel, lineno));
+                }
+            }
+        }
+        if need_find_or_check {
+            if line.contains("on") {
+                for caps in event_pat().captures_iter(line) {
+                    if !EVENT_KEYWORDS.contains(&caps[1].as_ref()) {
+                        facts.event_refs.entry(caps[1].to_string()).or_default().push(Location::new(rel, lineno));
+                    }
+                }
+            }
+            if line.contains("getElementById") || line.contains("querySelector") || line.contains("$(") || line.contains("jQuery(") {
+                let mut ids = Vec::new();
+                for pat in dom_ref_pats() {
+                    for caps in pat.captures_iter(line) {
+                        facts.dom_refs.entry(caps[1].to_string()).or_default().push(Location::new(rel, lineno));
+                        ids.push(caps[1].to_string());
+                    }
+                }
+                let mut uniq = Vec::new();
+                for id in &ids {
+                    if !uniq.contains(id) {
+                        uniq.push(id.clone());
+                    }
+                }
+                if uniq.len() >= 2 && (line.contains("||") || line.contains("??")) {
+                    facts.dom_fallback_groups.insert((rel.to_string(), lineno), uniq);
+                }
+            }
+            if line.contains("{%") {
+                for caps in jinja_inc().captures_iter(line) {
+                    facts.template_includes.push(serde_json::json!({"name": caps[2].to_string(), "file": rel, "line": lineno}));
+                }
+            }
+        }
+        if need_full && (line.contains("window.") || line.contains("function")) {
+            for caps in window_def.captures_iter(line) {
+                facts.handler_defs.entry(caps[1].to_string()).or_default().push(Location::new(rel, lineno));
+            }
+            for caps in fn_def.captures_iter(line) {
+                facts.handler_defs.entry(caps[1].to_string()).or_default().push(Location::new(rel, lineno));
+            }
+        }
+        if collect_js_defs {
+            let name = js_def(line);
+            if !name.is_empty() {
+                facts.js_defs.entry(name).or_default().push(Location::new(rel, lineno));
+            }
+        }
+    }
+    facts
+}
+
 pub fn extract_html_facts(
     html_files: &[String],
     root: &Path,
@@ -797,120 +908,114 @@ pub fn extract_html_facts(
     let need_full = mode == "check";
     let need_find_or_check = mode == "check" || mode == "find" || mode == "trace";
     let collect_js_defs = !config.duplicate_helpers.js.is_empty() && need_full;
-    static WINDOW_DEF_RE: OnceLock<Regex> = OnceLock::new();
-    static FN_DEF_RE: OnceLock<Regex> = OnceLock::new();
-    let window_def = WINDOW_DEF_RE.get_or_init(|| Regex::new(r"window\.([a-zA-Z_][a-zA-Z0-9_]*)\s*=").unwrap());
-    let fn_def = FN_DEF_RE.get_or_init(|| Regex::new(r"(?:async\s+)?function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(").unwrap());
+    let api_patterns = ApiRequestPatterns::new(&config.api_prefixes);
     let prefixes = if config.api_prefixes.is_empty() {
         DEFAULT_API_PREFIXES.iter().map(|s| s.to_string()).collect::<Vec<_>>()
     } else {
         config.api_prefixes.clone()
     };
+    let has_vue = html_files.iter().any(|fp| fp.ends_with(".vue"));
+    if html_files.len() >= 8 && !has_vue {
+        cache.prepare_texts(html_files);
+        let inputs: Vec<(String, String, Arc<[String]>)> = html_files
+            .iter()
+            .map(|fp| {
+                let rel = rel_path(fp, root);
+                let src = cache.text_ref(fp).to_owned();
+                let lines = cache.shared_lines(fp);
+                (rel, src, lines)
+            })
+            .collect();
+        let per_file: Vec<LayerFacts> = inputs
+            .par_iter()
+            .map(|(rel, src, lines)| {
+                extract_single_html_facts(
+                    rel,
+                    src,
+                    lines,
+                    &prefixes,
+                    &api_patterns,
+                    need_full,
+                    need_find_or_check,
+                    collect_js_defs,
+                )
+            })
+            .collect();
+        for part in per_file {
+            facts.merge(part);
+        }
+        return facts;
+    }
     for fp in html_files {
         let rel = rel_path(fp, root);
-        let lines = cache.read_lines(fp);
-        if need_find_or_check {
-            let src = cache.read_text(fp);
-            let lower = src.to_lowercase();
-            let inline_scripts = {
-                let mut parser = HtmlParser {
-                    rel: &rel,
-                    templ: rel.ends_with(".templ"),
-                    facts: &mut facts,
-                    api_prefixes: prefixes.clone(),
-                    inline_scripts: HashMap::new(),
-                };
-                if ["hx-", "action", "th:href", "<script"].iter().any(|h| lower.contains(h)) || inline_call().is_match(&src) {
-                    parser.feed(&src);
-                }
-                parser.inline_scripts
-            };
-            facts.template_includes.extend(go_template_includes(&src).into_iter().map(|(_, target, lineno)| {
-                serde_json::json!({"name": target, "file": rel, "line": lineno})
-            }));
-            let is_vue = rel.ends_with(".vue");
-            let script_lines = if is_vue {
-                vue_script_lines(&src)
-            } else {
-                (1..=lines.len())
-                    .map(|lineno| inline_scripts.get(&lineno).map(|parts| parts.join("; ")).unwrap_or_default())
-                    .collect()
-            };
-            if is_vue {
-                for (key, locs) in extract_js_env_reads(&script_lines.join("\n"), &rel, false) {
-                    facts.env_reads.entry(key).or_default().extend(locs);
-                }
-            }
-            facts.api_calls.extend(extract_api_calls_from_lines(
-                &script_lines,
-                &rel,
-                fp,
-                cache,
-                &config.api_prefixes,
-                is_vue,
-                false,
-                None,
-                None,
-                None,
-            ));
-        }
-        for (idx, line) in lines.iter().enumerate() {
-            let lineno = idx + 1;
-            if line.contains("id") {
-                for pat in dom_def_pats() {
-                    for caps in pat.captures_iter(line) {
-                        facts.dom_defs.entry(caps[1].to_string()).or_default().push(Location::new(rel.clone(), lineno));
-                    }
-                }
-            }
+        let lines = cache.shared_lines(fp);
+        if fp.ends_with(".vue") {
+            let mut file_facts = LayerFacts::default();
             if need_find_or_check {
-                if line.contains("on") {
-                    for caps in event_pat().captures_iter(line) {
-                        if !EVENT_KEYWORDS.contains(&caps[1].as_ref()) {
-                            facts.event_refs.entry(caps[1].to_string()).or_default().push(Location::new(rel.clone(), lineno));
-                        }
+                let src = cache.read_text(fp);
+                let inline_scripts = {
+                    let mut parser = HtmlParser {
+                        rel: &rel,
+                        templ: false,
+                        facts: &mut file_facts,
+                        api_prefixes: prefixes.clone(),
+                        inline_scripts: HashMap::new(),
+                    };
+                    if html_signal_ac().is_match(&src) || inline_call().is_match(&src) {
+                        parser.feed(&src);
                     }
+                    parser.inline_scripts
+                };
+                let _ = inline_scripts;
+                file_facts.template_includes.extend(go_template_includes(&src).into_iter().map(|(_, target, lineno)| {
+                    serde_json::json!({"name": target, "file": rel, "line": lineno})
+                }));
+                let script_lines = vue_script_lines(&src);
+                for (key, locs) in extract_js_env_reads(&script_lines.join("\n"), &rel, false) {
+                    file_facts.env_reads.entry(key).or_default().extend(locs);
                 }
-                if line.contains("getElementById") || line.contains("querySelector") || line.contains("$(") || line.contains("jQuery(") {
-                    let mut ids = Vec::new();
-                    for pat in dom_ref_pats() {
-                        for caps in pat.captures_iter(line) {
-                            facts.dom_refs.entry(caps[1].to_string()).or_default().push(Location::new(rel.clone(), lineno));
-                            ids.push(caps[1].to_string());
-                        }
-                    }
-                    let mut uniq = Vec::new();
-                    for id in &ids {
-                        if !uniq.contains(id) {
-                            uniq.push(id.clone());
-                        }
-                    }
-                    if uniq.len() >= 2 && (line.contains("||") || line.contains("??")) {
-                        facts.dom_fallback_groups.insert((rel.clone(), lineno), uniq);
-                    }
-                }
-                if line.contains("{%") {
-                    for caps in jinja_inc().captures_iter(line) {
-                        facts.template_includes.push(serde_json::json!({"name": caps[2].to_string(), "file": rel, "line": lineno}));
-                    }
-                }
+                file_facts.api_calls.extend(extract_api_calls_with_patterns(
+                    &script_lines,
+                    &rel,
+                    fp,
+                    cache,
+                    &api_patterns,
+                    true,
+                    false,
+                    None,
+                    None,
+                    None,
+                ));
             }
-            if need_full && (line.contains("window.") || line.contains("function")) {
-                for caps in window_def.captures_iter(line) {
-                    facts.handler_defs.entry(caps[1].to_string()).or_default().push(Location::new(rel.clone(), lineno));
-                }
-                for caps in fn_def.captures_iter(line) {
-                    facts.handler_defs.entry(caps[1].to_string()).or_default().push(Location::new(rel.clone(), lineno));
-                }
-            }
-            if collect_js_defs {
-                let name = js_def(line);
-                if !name.is_empty() {
-                    facts.js_defs.entry(name).or_default().push(Location::new(rel.clone(), lineno));
-                }
-            }
+            let src_ref = cache.text_ref(fp);
+            let mut line_facts = extract_single_html_facts(
+                &rel,
+                src_ref,
+                &lines,
+                &prefixes,
+                &api_patterns,
+                need_full,
+                need_find_or_check,
+                collect_js_defs,
+            );
+            // Keep Vue script-derived env_reads and api_calls, avoiding duplicate HtmlParser calls.
+            line_facts.env_reads = file_facts.env_reads;
+            line_facts.api_calls = file_facts.api_calls;
+            facts.merge(line_facts);
+        } else {
+            let src = cache.text_ref(fp);
+            let part = extract_single_html_facts(
+                &rel,
+                src,
+                &lines,
+                &prefixes,
+                &api_patterns,
+                need_full,
+                need_find_or_check,
+                collect_js_defs,
+            );
+            facts.merge(part);
         }
     }
-    let _ = HashSet::<String>::new();
     facts
 }

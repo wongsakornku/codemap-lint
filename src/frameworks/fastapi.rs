@@ -261,6 +261,7 @@ impl FastAPIAdapter {
         if !self.detect(files, cache) {
             return facts;
         }
+        cache.prepare_texts(&files.py_files);
         let mut file_routers: HashMap<String, HashMap<String, String>> = HashMap::new();
         let mut flat_routers: HashMap<(String, String), String> = HashMap::new();
         let mut module_to_rel = build_module_map(&files.py_files, root);
@@ -285,10 +286,14 @@ impl FastAPIAdapter {
         };
         let mut factories = HashMap::<Owner, Factory>::new();
 
-        for fp in &files.py_files {
-            if !cache.text_ref(fp).contains("APIRouter") {
-                continue;
-            }
+        let router_files: Vec<String> = files
+            .py_files
+            .iter()
+            .filter(|fp| cache.text_ref(fp).contains("APIRouter"))
+            .cloned()
+            .collect();
+        cache.prepare_py_ast(&router_files);
+        for fp in &router_files {
             let rel = rel_path(fp, root);
             let Some(module) = cache.parse_ast(fp) else { continue };
             let mut routers = HashMap::new();
@@ -339,10 +344,14 @@ impl FastAPIAdapter {
         let mut mounted_prefixes: HashMap<Owner, Vec<String>> = HashMap::new();
         let mut nested_edges: HashMap<Owner, Vec<(Owner, String)>> = HashMap::new();
         let mut child_nodes: HashSet<Owner> = HashSet::new();
-        for fp in &files.py_files {
-            if !cache.text_ref(fp).contains("include_router") {
-                continue;
-            }
+        let include_files: Vec<String> = files
+            .py_files
+            .iter()
+            .filter(|fp| cache.text_ref(fp).contains("include_router"))
+            .cloned()
+            .collect();
+        cache.prepare_py_ast(&include_files);
+        for fp in &include_files {
             let rel = rel_path(fp, root);
             let Some(module) = cache.parse_ast(fp) else { continue };
             let (imports, mod_aliases) = collect_py_imports(&module.suite, &rel, &module_to_rel);
@@ -435,16 +444,26 @@ impl FastAPIAdapter {
             }
         }
 
-        for fp in &files.py_files {
-            let txt = cache.read_text(fp);
-            let has_decorator = fastapi_dec_re().is_match(&txt);
-            let has_add_api = txt.contains("add_api_route");
-            if !has_decorator && !has_add_api {
-                continue;
-            }
+        let dec_candidates: Vec<(String, bool, bool)> = files
+            .py_files
+            .iter()
+            .filter_map(|fp| {
+                let txt = cache.text_ref(fp);
+                let has_decorator = fastapi_dec_re().is_match(txt);
+                let has_add_api = txt.contains("add_api_route");
+                (has_decorator || has_add_api).then(|| (fp.clone(), has_decorator, has_add_api))
+            })
+            .collect();
+        let dec_ast_files: Vec<String> = dec_candidates
+            .iter()
+            .filter(|(_, has_dec, _)| *has_dec)
+            .map(|(fp, _, _)| fp.clone())
+            .collect();
+        cache.prepare_py_ast(&dec_ast_files);
+        for (fp, has_decorator, has_add_api) in &dec_candidates {
             let rel = rel_path(fp, root);
             let svc = route_service_for(&rel, config);
-            if has_decorator {
+            if *has_decorator {
                 if let Some(module) = cache.parse_ast(fp) {
                     let routers = file_routers.get(&rel).cloned().unwrap_or_default();
                     let flask_owners = constructor_receivers(&module.suite, &["Flask", "Blueprint"]);
@@ -513,7 +532,7 @@ impl FastAPIAdapter {
                     });
                 }
             }
-            if has_add_api {
+            if *has_add_api {
                 facts.routes.extend(scan_add_api_routes(fp, &rel, &svc, cache));
             }
         }

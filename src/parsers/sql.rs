@@ -357,6 +357,20 @@ fn strip_leading_sql_comments(raw: &str) -> &str {
 }
 
 pub fn has_sql_signal(src: &str) -> bool {
+    static AC: OnceLock<aho_corasick::AhoCorasick> = OnceLock::new();
+    let ac = AC.get_or_init(|| {
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build([
+                "select", "insert", "update", "delete", "create", "alter", "drop", "truncate",
+                "explain", "with", "analyze", "kill", "start", "replace", "\\x", "\\u", "\\0",
+                "\\1", "\\2", "\\3", "\\4", "\\5", "\\6", "\\7",
+            ])
+            .unwrap()
+    });
+    if !ac.is_match(src) {
+        return false;
+    }
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(

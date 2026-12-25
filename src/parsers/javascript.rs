@@ -1,6 +1,6 @@
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -399,7 +399,7 @@ pub(crate) struct ApiRequestPatterns {
 }
 
 impl ApiRequestPatterns {
-    fn new(prefixes: &[String]) -> Self {
+    pub(crate) fn new(prefixes: &[String]) -> Self {
         let prefs = prefixes_or_default(prefixes);
         let escaped = prefs.iter().map(|p| regex::escape(p)).collect::<Vec<_>>().join("|");
         let call = Regex::new(&format!(
@@ -1266,6 +1266,143 @@ pub fn has_js_api_signal(src: &str, api_prefixes: &[String]) -> bool {
         || (src.contains("class ") && src.contains("fetch") && src.contains("${this."))
 }
 
+pub(crate) fn extract_api_calls_pure(
+    lines: &[String],
+    rel: &str,
+    patterns: &ApiRequestPatterns,
+) -> Vec<ApiCall> {
+    let ApiRequestPatterns { prefixes: api_prefixes, call: call_pat, literal: str_pat } = patterns;
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let lineno = idx + 1;
+        let line = if !in_block && !raw_line.contains("//") && !raw_line.contains("/*") {
+            raw_line.clone()
+        } else {
+            let (stripped, next) = strip_js_comments(raw_line, in_block);
+            in_block = next;
+            stripped
+        };
+        if !api_prefixes.iter().any(|p| line.contains(p)) {
+            continue;
+        }
+        let mut call_matches: HashMap<usize, regex::Captures> = HashMap::new();
+        let mut raw_refs: Vec<(String, usize, &str)> = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for m in call_pat.captures_iter(&line) {
+            let start = m.get(0).unwrap().start();
+            let g1 = m.get(1).unwrap();
+            spans.push((g1.start(), g1.end()));
+            raw_refs.push((g1.as_str().to_string(), start, "call"));
+            call_matches.insert(start, m);
+        }
+        for m in str_pat.captures_iter(&line) {
+            let g1 = m.get(1).unwrap();
+            if spans.iter().any(|(a, b)| *a <= g1.start() && g1.start() < *b) {
+                continue;
+            }
+            raw_refs.push((g1.as_str().to_string(), m.get(0).unwrap().start(), "ref"));
+        }
+        for (raw_cand, start, via) in raw_refs {
+            let pref = find_prefix_idx(&raw_cand, api_prefixes);
+            if pref < 0 {
+                continue;
+            }
+            let mut path = raw_cand[pref as usize..].to_string();
+            let lit_start = if via == "call" {
+                call_matches.get(&start).and_then(|m| m.get(1)).map(|g| g.start().saturating_sub(1)).unwrap_or(usize::MAX)
+            } else if via == "ref" {
+                start
+            } else {
+                usize::MAX
+            };
+            let dyn_url = if lit_start != usize::MAX { concat_url(&line, lit_start) } else { None };
+            let mut method = if via == "call" { infer_fetch_method(lines, idx, start) } else { None };
+            if lit_start != usize::MAX {
+                if let Some(vm) = verb_prefix().captures(&line[..lit_start.min(line.len())]) {
+                    method = Some(vm[1].to_string());
+                }
+            }
+            if let Some(dyn_url) = &dyn_url {
+                let idxp = find_prefix_idx(dyn_url, api_prefixes);
+                if idxp < 0 {
+                    continue;
+                }
+                path = dyn_url[idxp as usize..].to_string();
+            }
+            let mut shown = path.clone();
+            let mut is_rel = true;
+            let mut host = String::new();
+            let mut origin_dynamic = false;
+            let mut via = via.to_string();
+            if via == "ref" {
+                if lit_start != usize::MAX && path_comparison().is_match(&line[..lit_start.min(line.len())]) {
+                    via = "path_ref".into();
+                }
+                if (line.contains("//") || line.contains("${")) && lit_start != usize::MAX {
+                    if let Some(literal) = str_pat.captures(&line[lit_start..]) {
+                        let raw_ref = literal.get(1).unwrap().as_str();
+                        host = api_host(raw_ref);
+                        origin_dynamic = raw_ref.starts_with("${");
+                        is_rel = host.is_empty() && !origin_dynamic;
+                        if is_absolute_url(raw_ref) {
+                            shown = raw_ref.to_string();
+                        }
+                    }
+                }
+            }
+            if via == "call" {
+                if let Some(m) = call_matches.get(&start) {
+                    let raw_full = m.get(1).unwrap().as_str();
+                    host = api_host(raw_full);
+                    let before = &line[start..m.get(1).unwrap().start()];
+                    let callee = before.split('(').next().unwrap_or("").rsplit('.').next().unwrap_or("");
+                    if PATH_PREDICATES.contains(&callee) {
+                        via = "path_ref".into();
+                        method = None;
+                    }
+                    let full_call = m.get(0).unwrap().as_str();
+                    let prefix_part = full_call.find(raw_full).map(|i| &full_call[..i]).unwrap_or("");
+                    origin_dynamic = raw_full.starts_with("${") || prefix_part.contains('+');
+                    is_rel = host.is_empty() && !origin_dynamic;
+                    if is_absolute_url(raw_full) {
+                        shown = raw_full.to_string();
+                    }
+                }
+            }
+            if dyn_url.as_ref().is_some_and(|d| is_absolute_url(d)) {
+                shown = dyn_url.clone().unwrap();
+            }
+            let mut call = ApiCall::new(shown, normalize_api_path(&path), rel, lineno, via);
+            call.method = method;
+            call.is_relative = is_rel;
+            call.dynamic = dyn_url.is_some();
+            call.host = host;
+            call.origin_dynamic = origin_dynamic;
+            out.push(call);
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_api_calls_with_patterns(
+    lines: &[String],
+    rel: &str,
+    fp: &str,
+    cache: &mut FileCache,
+    patterns: &ApiRequestPatterns,
+    is_js_file: bool,
+    include_enclosing_fn: bool,
+    route_literals: Option<&LiteralPositions>,
+    imported: Option<&AxiosClients>,
+    http_wrappers: Option<&HashMap<String, HttpWrapper>>,
+) -> Vec<ApiCall> {
+    extract_api_calls(
+        lines, rel, fp, cache, patterns,
+        ApiScanOptions { is_js_file, include_enclosing_fn, route_literals, imported, http_wrappers },
+    )
+}
+
 pub fn extract_api_calls_from_lines(
     lines: &[String],
     rel: &str,
@@ -1278,9 +1415,9 @@ pub fn extract_api_calls_from_lines(
     imported: Option<&AxiosClients>,
     http_wrappers: Option<&HashMap<String, HttpWrapper>>,
 ) -> Vec<ApiCall> {
-    extract_api_calls(
+    extract_api_calls_with_patterns(
         lines, rel, fp, cache, &ApiRequestPatterns::new(api_prefixes),
-        ApiScanOptions { is_js_file, include_enclosing_fn, route_literals, imported, http_wrappers },
+        is_js_file, include_enclosing_fn, route_literals, imported, http_wrappers,
     )
 }
 
@@ -1558,6 +1695,7 @@ pub fn extract_js_facts(
     static FN_DEF_RE: OnceLock<Regex> = OnceLock::new();
     let window_def = WINDOW_DEF_RE.get_or_init(|| Regex::new(r"window\.([a-zA-Z_][a-zA-Z0-9_]*)\s*=").unwrap());
     let fn_def = FN_DEF_RE.get_or_init(|| Regex::new(r"(?:async\s+)?function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(").unwrap());
+    let api_patterns = ApiRequestPatterns::new(&config.api_prefixes);
     for fp in js_files {
         let rel = rel_path(fp, root);
         let lines = cache.shared_lines(fp);
@@ -1575,12 +1713,12 @@ pub fn extract_js_facts(
                 || wrappers.is_some()
                 || has_js_api_signal(cache.text_ref(fp), &config.api_prefixes));
         if has_signal {
-            facts.api_calls.extend(extract_api_calls_from_lines(
+            facts.api_calls.extend(extract_api_calls_with_patterns(
                 &lines,
                 &rel,
                 fp,
                 cache,
-                &config.api_prefixes,
+                &api_patterns,
                 true,
                 include_enclosing_fn,
                 route_literals.and_then(|m| m.get(&rel)),
@@ -1609,34 +1747,41 @@ pub fn extract_js_facts(
     if !need_full {
         return facts;
     }
-    let assign_pat = Regex::new(r"\bwindow\.([A-Za-z_][A-Za-z0-9_]*)\s*=([^=]|$)").unwrap();
+    static ASSIGN_PAT: OnceLock<Regex> = OnceLock::new();
+    static INLINE_EV_PAT: OnceLock<Regex> = OnceLock::new();
+    static HTML_WORD_PAT: OnceLock<Regex> = OnceLock::new();
+    static WIN_READ_PAT: OnceLock<Regex> = OnceLock::new();
+    static BARE_PAT: OnceLock<Regex> = OnceLock::new();
+    static DECL_PAT: OnceLock<Regex> = OnceLock::new();
+    let assign_pat = ASSIGN_PAT.get_or_init(|| Regex::new(r"\bwindow\.([A-Za-z_][A-Za-z0-9_]*)\s*=([^=]|$)").unwrap());
     for fp in non_vendor_js.iter().chain(html_files.iter()) {
         let rel = rel_path(fp, root);
-        if !cache.read_text(fp).contains("window.") {
+        if !cache.text_ref(fp).contains("window.") {
             continue;
         }
-        for (idx, line) in cache.read_lines(fp).into_iter().enumerate() {
+        let lines = cache.shared_lines(fp);
+        for (idx, line) in lines.iter().enumerate() {
             if line.contains("window.") {
-                for caps in assign_pat.captures_iter(&line) {
+                for caps in assign_pat.captures_iter(line) {
                     facts.window_defs.entry(caps[1].to_string()).or_default().push(Location::new(rel.clone(), idx + 1));
                 }
             }
         }
     }
     if !facts.window_defs.is_empty() {
-        let html_blob = html_files.iter().map(|fp| cache.read_text(fp)).collect::<Vec<_>>().join("\n");
-        let js_blob = non_vendor_js.iter().map(|fp| cache.read_text(fp)).collect::<Vec<_>>().join("\n");
+        let html_blob = html_files.iter().map(|fp| cache.text_ref(fp).to_owned()).collect::<Vec<_>>().join("\n");
+        let js_blob = non_vendor_js.iter().map(|fp| cache.text_ref(fp).to_owned()).collect::<Vec<_>>().join("\n");
         let js_no_assign = assign_pat.replace_all(&js_blob, "").into_owned();
-        let inline_ev = Regex::new(r#"(?i)\bon[a-z]+\s*=\s*["'][^"']*?\b([A-Za-z_][A-Za-z0-9_]*)\("#).unwrap();
+        let inline_ev = INLINE_EV_PAT.get_or_init(|| Regex::new(r#"(?i)\bon[a-z]+\s*=\s*["'][^"']*?\b([A-Za-z_][A-Za-z0-9_]*)\("#).unwrap());
         let js_inline_calls: HashSet<String> = inline_ev.captures_iter(&js_blob).map(|c| c[1].to_string()).collect();
-        let html_words: HashSet<String> = Regex::new(r"[A-Za-z_$][\w$]*").unwrap().find_iter(&html_blob).map(|m| m.as_str().to_string()).collect();
-        let window_reads: HashSet<String> = Regex::new(r"\bwindow\.([A-Za-z_$][\w$]*)").unwrap().captures_iter(&js_no_assign).map(|c| c[1].to_string()).collect();
+        let html_words: HashSet<String> = HTML_WORD_PAT.get_or_init(|| Regex::new(r"[A-Za-z_$][\w$]*").unwrap()).find_iter(&html_blob).map(|m| m.as_str().to_string()).collect();
+        let window_reads: HashSet<String> = WIN_READ_PAT.get_or_init(|| Regex::new(r"\bwindow\.([A-Za-z_$][\w$]*)").unwrap()).captures_iter(&js_no_assign).map(|c| c[1].to_string()).collect();
         let mut bare_counts: HashMap<String, usize> = HashMap::new();
-        for caps in Regex::new(r"(?:^|[^\w$.])([A-Za-z_$][\w$]*)").unwrap().captures_iter(&js_no_assign) {
+        for caps in BARE_PAT.get_or_init(|| Regex::new(r"(?:^|[^\w$.])([A-Za-z_$][\w$]*)").unwrap()).captures_iter(&js_no_assign) {
             *bare_counts.entry(caps[1].to_string()).or_default() += 1;
         }
         let mut decl_counts: HashMap<String, usize> = HashMap::new();
-        for caps in Regex::new(r"(?:\bfunction\s*\*?\s*|\b(?:const|let|var)\s+)([A-Za-z_$][\w$]*)").unwrap().captures_iter(&js_no_assign) {
+        for caps in DECL_PAT.get_or_init(|| Regex::new(r"(?:\bfunction\s*\*?\s*|\b(?:const|let|var)\s+)([A-Za-z_$][\w$]*)").unwrap()).captures_iter(&js_no_assign) {
             *decl_counts.entry(caps[1].to_string()).or_default() += 1;
         }
         for fn_name in facts.window_defs.keys().cloned().collect::<Vec<_>>() {
@@ -1776,33 +1921,52 @@ pub fn find_js_symbols(
     let mut seen_defs = HashSet::new();
     let mut seen_str = HashSet::new();
     let mut seen_prop = HashSet::new();
-    let obj_key_pat = Regex::new(r"(?:^|[{,])\s*([A-Za-z_$][\w$]*)\s*:(?:[^:]|$)").unwrap();
-    let prop_pat = Regex::new(r"\.([A-Za-z_$][A-Za-z0-9_$]{1,63})\b(?:[^(]|$)").unwrap();
-    let str_pat = Regex::new(r#"["']([a-zA-Z_][a-zA-Z0-9_:-]{1,63})["']"#).unwrap();
-    let js_prop = Regex::new(r"\.([A-Za-z_$][A-Za-z0-9_$]{1,63})\b").unwrap();
+    static OBJ_KEYS_PY_RE: OnceLock<Regex> = OnceLock::new();
+    static STR_PAT_RE: OnceLock<Regex> = OnceLock::new();
+    static JS_PROP_RE: OnceLock<Regex> = OnceLock::new();
+    let obj_keys_py = OBJ_KEYS_PY_RE.get_or_init(|| Regex::new(r"(?:^|[{,])\s*([A-Za-z_$][\w$]*)\s*:").unwrap());
+    let str_pat = STR_PAT_RE.get_or_init(|| Regex::new(r#"["']([a-zA-Z_][a-zA-Z0-9_:-]{1,63})["']"#).unwrap());
+    let js_prop = JS_PROP_RE.get_or_init(|| Regex::new(r"\.([A-Za-z_$][A-Za-z0-9_$]{1,63})\b").unwrap());
+    let cs_finder = case_sensitive.then(|| memchr::memmem::Finder::new(query.as_bytes()));
+    let ci_ac = (!case_sensitive && query.is_ascii()).then(|| {
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build([query])
+            .unwrap()
+    });
+    let line_hits = |text: &str| -> bool {
+        if let Some(ref finder) = cs_finder {
+            finder.find(text.as_bytes()).is_some()
+        } else if let Some(ref ac) = ci_ac {
+            ac.is_match(text)
+        } else {
+            text.to_lowercase().contains(&needle)
+        }
+    };
     for fp in files {
         let rel = rel_path(fp, root);
         let is_vue = fp.ends_with(".vue");
         let is_ts = is_vue || has_ext(fp, TS_EXTS);
         let is_js_like = is_ts || has_ext(fp, JS_EXTS);
-        let lines = if is_vue { vue_script_lines(&cache.read_text(fp)) } else { cache.read_lines(fp) };
+        let owned_lines;
+        let shared_lines;
+        let lines: &[String] = if is_vue {
+            owned_lines = vue_script_lines(cache.text_ref(fp));
+            &owned_lines
+        } else {
+            shared_lines = cache.shared_lines(fp);
+            &shared_lines
+        };
         let mut in_block = false;
         for (idx, raw) in lines.iter().enumerate() {
             let lineno = idx + 1;
             let (code, next) = if is_js_like { strip_js_comments(raw, in_block) } else { (raw.clone(), false) };
             in_block = next;
-            let hay = if case_sensitive { raw.clone() } else { raw.to_lowercase() };
-            if !hay.contains(&needle) {
+            if !line_hits(raw) {
                 continue;
             }
             if is_js_like {
-                let mut keys = HashSet::new();
-                for caps in obj_key_pat.captures_iter(&code) {
-                    keys.insert(caps[1].to_string());
-                }
-                // Python uses findall on `(?:^|[{,])\s*KEY\s*:(?!:)`
-                let obj_keys_py = Regex::new(r"(?:^|[{,])\s*([A-Za-z_$][\w$]*)\s*:").unwrap();
-                keys.clear();
+                let mut keys = BTreeSet::new();
                 for caps in obj_keys_py.captures_iter(&code) {
                     let end = caps.get(0).unwrap().end();
                     if code[end..].starts_with(':') {
@@ -1823,7 +1987,7 @@ pub fn find_js_symbols(
                 js_def(&code)
             };
             if name.is_empty() && is_ts && code.contains('=') && code.contains('(') {
-                if let Some((ml, _)) = match_multiline_ts_arrow(&lines, idx) {
+                if let Some((ml, _)) = match_multiline_ts_arrow(lines, idx) {
                     name = ml;
                 }
             }
@@ -1831,7 +1995,7 @@ pub fn find_js_symbols(
                 defs.push(json!({"name": name, "file": rel, "line": lineno}));
             }
             let cleaned = js_line_str_clean(&code);
-            let mut found_props = HashSet::new();
+            let mut found_props = BTreeSet::new();
             for caps in js_prop.captures_iter(&cleaned) {
                 let end = caps.get(0).unwrap().end();
                 if cleaned[end..].trim_start().starts_with('(') {
@@ -1845,8 +2009,8 @@ pub fn find_js_symbols(
                 }
             }
             if !api_prefixes.iter().any(|p| code.contains(p)) {
-                let cleaned_attr = html_attr_str().replace_all(&code, "").into_owned();
-                let mut found_str = HashSet::new();
+                let cleaned_attr = html_attr_str().replace_all(&code, "");
+                let mut found_str = BTreeSet::new();
                 for caps in str_pat.captures_iter(&cleaned_attr) {
                     found_str.insert(caps[1].to_string());
                 }
@@ -1883,23 +2047,30 @@ pub fn find_js_symbols(
             let is_vue = fp.ends_with(".vue");
             let is_js_like = is_vue || has_ext(fp, JS_TS_EXTS);
             let mut in_block = false;
-            let scan_lines = if is_vue { vue_script_lines(&cache.read_text(fp)) } else { cache.read_lines(fp) };
+            let owned_lines;
+            let shared_lines;
+            let scan_lines: &[String] = if is_vue {
+                owned_lines = vue_script_lines(cache.text_ref(fp));
+                &owned_lines
+            } else {
+                shared_lines = cache.shared_lines(fp);
+                &shared_lines
+            };
             for (idx, raw) in scan_lines.iter().enumerate() {
                 let lineno = idx + 1;
                 let (code, next) = if is_js_like { strip_js_comments(raw, in_block) } else { (raw.clone(), false) };
                 in_block = next;
-                let hay = if case_sensitive { code.clone() } else { code.to_lowercase() };
-                if !hay.contains(&needle) {
+                if !line_hits(&code) {
                     continue;
                 }
                 let cleaned = js_line_str_clean(&code);
-                let def_here = def_names_by_loc.get(&(rel.clone(), lineno)).cloned().unwrap_or_default();
-                let mut found = HashSet::new();
+                let def_here = def_names_by_loc.get(&(rel.clone(), lineno));
+                let mut found = BTreeSet::new();
                 for caps in call_pat.captures_iter(&cleaned) {
                     found.insert(caps[1].to_string());
                 }
                 for n in found {
-                    if def_here.contains(&n) {
+                    if def_here.is_some_and(|set| set.contains(&n)) {
                         continue;
                     }
                     calls.push(json!({"name": n, "file": rel, "line": lineno}));
@@ -1915,7 +2086,6 @@ pub fn find_js_symbols(
         }
     }
     let mut trunc = serde_json::Map::new();
-    let _ = prop_pat;
     json!({
         "definitions": cap_results(defs, limit, "js_defs", &mut trunc, &q, query, false),
         "calls": cap_results(calls, limit, "js_calls", &mut trunc, &q, query, false),
