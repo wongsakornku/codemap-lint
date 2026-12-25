@@ -210,7 +210,7 @@ class DiscoveryTests(FakeRepoTestCase):
 
         buf = io.StringIO()
         with redirect_stdout(buf):
-            rc = cli.main(["--root", str(self.root), "--check", "-q"])
+            rc = cli.main(["--root", str(self.root), "--check", "--full", "-q"])
         self.assertEqual(rc, 2)
         self.assertIn("SKIPPED", buf.getvalue())
         self.assertIn("info nested_git_repos:", buf.getvalue())

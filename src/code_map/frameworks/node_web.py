@@ -49,7 +49,7 @@ class Mount(NamedTuple):
     module: str
     name: str
     prefix: str
-    plugin: bool = False
+    factory: str = ""
 
 
 class Route(NamedTuple):
@@ -274,7 +274,7 @@ class NodeModule:
         self.functions: dict[str, tuple[str, int, int]] = {}
         self.packages: dict[str, tuple[str, str]] = {}
         for binding in js.bindings():
-            if binding.module in _PACKAGES:
+            if binding.module in (*_PACKAGES, "@fastify/autoload", "fastify-plugin", "node:path", "path"):
                 self.packages[binding.local] = (binding.module, binding.member)
             elif target := resolve_module(rel, binding.module, sources):
                 self.imports[binding.local] = (target, binding.member)
@@ -383,7 +383,8 @@ class NodeModule:
             if (package, member) == ("express", "Router"):
                 self.express_routers.add(name)
             tail = js.closes[after] + 1
-            self.chains[tail] = name
+            if js.text(tail) == ".":
+                self.chains[tail] = name
             if package == "hono" and js.words(tail, tail + 3) == (".", "basePath", "("):
                 args = js.parts(tail + 2)
                 if args and (path := js.literal(args[0])):
@@ -404,6 +405,68 @@ class NodeModule:
             if module := resolve_module(self.rel, js_arg, self.sources):
                 return module, "default"
         return None
+
+    def _autoload_mounts(self, owner: Owner, span: tuple[int, int]) -> Iterator[Mount]:
+        js = self.js
+        fields = js.properties(span[0])
+        start, end = fields.get("dir", (0, 0))
+        after = start + 1
+        package, member = self.packages.get(js.text(start), ("", ""))
+        if js.words(after, after + 2) == (".", "join"):
+            member = "join"
+            after += 2
+        if package not in ("path", "node:path") or member != "join" or js.closes.get(after) != end - 1:
+            return
+        parts = js.parts(after)
+        if len(parts) < 2 or js.words(*parts[0]) not in (("__dirname",), ("import", ".", "meta", ".", "dirname")):
+            return
+        dirs = [part.literal() if (part := js.literal(arg)) else None for arg in parts[1:]]
+        if any(part is None or part.startswith("/") for part in dirs):
+            return
+        directory = posixpath.normpath(posixpath.join(posixpath.dirname(self.rel), *(part or "" for part in dirs)))
+        if directory in ("..", ".") or directory.startswith("../"):
+            return
+        nested_prefix = js.properties(fields.get("options", (0, 0))[0]).get("prefix", (0, 0))
+        prefix = js.literal(nested_prefix)
+        folder_prefix = js.words(*fields.get("dirNameRoutePrefix", (0, 0))) != ("false",)
+        candidates: dict[str, list[str]] = defaultdict(list)
+        for rel in self.sources:
+            if rel.startswith(directory + "/"):
+                candidates[posixpath.dirname(rel)].append(rel)
+        for folder, raw_paths in sorted(candidates.items()):
+            paths = sorted(
+                rel for rel in raw_paths
+                if posixpath.basename(rel).split(".", 1)[0] != "autohooks" and not rel.endswith(".d.ts")
+            )
+            if not paths:
+                continue
+            indexes = [rel for rel in paths if posixpath.basename(rel).startswith("index.")]
+            relative = posixpath.relpath(folder, directory)
+            suffix = "/" + relative if folder_prefix and relative != "." else ""
+            for rel in indexes[:1] or paths:
+                yield Mount(owner, rel, "default", join_url_prefix(prefix.literal() or "" if prefix else "", suffix), "fastify")
+
+    def _express_factory_mounts(self) -> Iterator[Mount]:
+        if not any(package == "express" and name not in self.express_routers
+                   for name, package in self.receivers.items()):
+            return
+        js = self.js
+        for i, token in enumerate(js.tokens):
+            if token.text == "require" and js.text(i + 1) == "(" and i + 1 in js.closes:
+                opening = js.closes[i + 1] + 1
+            elif token.text in self.imports and js.text(i - 1) not in (".", "function", "new"):
+                opening = i + 1
+            else:
+                continue
+            if js.text(opening) != "(" or opening not in js.closes:
+                continue
+            args = js.parts(opening)
+            if not args or args[0][1] != args[0][0] + 1:
+                continue
+            app = js.text(args[0][0])
+            if self.receivers.get(app) == "express" and app not in self.express_routers:
+                if target := self.target((i, opening)):
+                    yield Mount((self.rel, app), *target, "", "express")
 
     def _calls(self) -> Iterator[tuple[int, str, int]]:
         js = self.js
@@ -453,7 +516,7 @@ class NodeModule:
         routes: dict[Owner, list[Route]],
         mounts: list[Mount],
         literals: LiteralPositions,
-        active_plugins: set[str],
+        active_plugins: Mapping[str, str],
     ) -> None:
         js = self.js
         for path in self.base_paths.values():
@@ -469,7 +532,7 @@ class NodeModule:
             package = self.receivers.get(receiver)
             for local, start, end in scopes.get(receiver, ()):
                 if start < i < end:
-                    name, package = local, "fastify"
+                    name, package = local, active_plugins[local]
                     break
             if not package:
                 continue
@@ -522,12 +585,20 @@ class NodeModule:
                 prefix = js.properties(args[1][0]).get("prefix", (0, 0)) if len(args) > 1 else (0, 0)
                 path = js.literal(prefix)
                 target = self.target(args[0])
+                first, end = args[0]
+                imported, _ = self.packages.get(js.text(first), ("", ""))
+                if imported == "@fastify/autoload" and end == first + 1 and len(args) > 1:
+                    mounts.extend(self._autoload_mounts(owner, args[1]))
+                    continue
+                if imported == "fastify-plugin" and js.closes.get(first + 1) == end - 1:
+                    wrapped = js.parts(first + 1)
+                    target = self.target(wrapped[0]) if wrapped else None
                 if not target and (body := _function_body(js, args[0][0])) and body[2] == args[0][1] - 1:
                     inline = f"<plugin:{opening}>"
                     self.functions[inline] = body
                     target = ("", inline)
                 if target:
-                    mounts.append(Mount(owner, *target, (path.literal() or "") if path else "", plugin=True))
+                    mounts.append(Mount(owner, *target, (path.literal() or "") if path else "", "fastify"))
             if path and (methods or verb in ("use", "route", "register")):
                 literals.setdefault(path.line, set()).add(path.column)
             raw_path = path.literal() if path else None
@@ -572,15 +643,23 @@ class NodeModule:
         return [token.literal() or "" for part in spans if (token := self.js.literal(part))]
 
 
-def outline_node_routes(rel: str, src: str, js: JSSource) -> list[OutlineItem]:
+def outline_node_routes(
+    rel: str, src: str, js: JSSource, literals: LiteralPositions | None = None,
+    *, resolved: tuple[RouteDef, ...] = (),
+) -> list[OutlineItem]:
     """Extract Express/Fastify/Hono and raw Node HTTP route entries for --outline."""
     items: list[OutlineItem] = []
-    if _maybe_imports_framework(src) and _has_framework_import(js):
+    if literals is None:
+        literals = {}
+    if resolved or (_maybe_imports_framework(src) and _has_framework_import(js)):
         module = NodeModule(rel, js, {rel: rel})
         routes: dict[Owner, list[Route]] = defaultdict(list)
         mounts: list[Mount] = []
-        literals: LiteralPositions = {}
-        module.collect_routes(routes, mounts, literals, set())
+        # Recover local call spans and mark declaration literals for mounted Fastify plugins.
+        active = {}
+        if resolved and (entry := module.exports.get("default")) in module.functions:
+            active[entry] = "fastify"
+        module.collect_routes(routes, mounts, literals, active)
         for (_, name), owner_routes in routes.items():
             base = module.base_paths.get(name)
             prefix = base.literal() or "" if base else ""
@@ -589,8 +668,15 @@ def outline_node_routes(rel: str, src: str, js: JSSource) -> list[OutlineItem]:
                 path = join_url_prefix(prefix, local_path) if prefix else local_path
                 items.append(OutlineItem("route", f"{route.method} {path}", route.line, route.end_line or route.line))
     if _maybe_raw_http_server(src) and _has_raw_http_server(js):
-        for route in _extract_raw_http_routes(js, {}):
+        for route in _extract_raw_http_routes(js, literals):
             items.append(OutlineItem("route", f"{route.method} {route.path}", route.line, route.end_line or route.line))
+    if resolved:
+        end_lines = {item.start_line: item.end_line for item in items}
+        items = [
+            OutlineItem("route", f"{route.method} {route.path}", route.line,
+                        end_lines.get(route.line, route.handler_end_line or route.line))
+            for route in resolved
+        ]
     return items
 
 
@@ -631,6 +717,7 @@ class NodeWebAdapter:
                 package_dirs.add(posixpath.dirname(manifest))
                 entries.update(_fastify_entries(manifest, cache.read_text(fp), file_paths))
         positions = route_literals if route_literals is not None else {}
+        has_framework = bool(entries)
         for rel, fp in file_paths.items():
             src = cache.read_text(fp)
             if _maybe_raw_http_server(src) and _has_raw_http_server(js := cache.read_js(fp)):
@@ -648,12 +735,10 @@ class NodeWebAdapter:
                         handler_line=route.handler_line,
                         handler_end_line=route.handler_end_line,
                     ))
+            if not has_framework and _maybe_imports_framework(src) and _has_framework_import(cache.read_js(fp)):
+                has_framework = True
         # Relative imports may lead to plugin modules which have no framework import of their own.
-        if not entries and not any(
-            _has_framework_import(cache.read_js(fp))
-            for fp in file_paths.values()
-            if _maybe_imports_framework(cache.read_text(fp))
-        ):
+        if not has_framework:
             return facts
         modules = {
             rel: NodeModule(rel, cache.read_js(fp), file_paths)
@@ -674,34 +759,35 @@ class NodeWebAdapter:
             hono_files.update(rel for rel, module in modules.items() if "hono" in module.receivers.values())
 
         # Start at actual Fastify instances and activate only plugins passed to register().
-        active_plugins: dict[str, set[str]] = defaultdict(set)
+        active_plugins: dict[str, dict[str, str]] = defaultdict(dict)
         for rel in sorted(entries):
             if (module := modules.get(rel)) and (entry := module.exports.get("default")) in module.functions:
-                active_plugins[rel].add(entry)
+                active_plugins[rel][entry] = "fastify"
         pending = list(modules)
-        scanned: dict[str, frozenset[str]] = {}
+        scanned: dict[str, frozenset[tuple[str, str]]] = {}
         collected_mounts: dict[str, list[Mount]] = {}
         while pending:
             rel = pending.pop()
-            active = frozenset(active_plugins[rel])
+            active = frozenset(active_plugins[rel].items())
             if scanned.get(rel) == active:
                 continue
             scanned[rel] = active
             module = modules[rel]
-            for owner in [(rel, name) for name in (*module.receivers, *active)]:
+            for owner in [(rel, name) for name in (*module.receivers, *active_plugins[rel])]:
                 routes.pop(owner, None)
             mounts: list[Mount] = []
             literals: LiteralPositions = {}
             module.collect_routes(routes, mounts, literals, active_plugins[rel])
+            mounts.extend(module._express_factory_mounts())
             if route_literals is not None and literals:
                 positions[rel] = literals
             collected_mounts[rel] = mounts
             for mount in mounts:
-                if mount.plugin:
+                if mount.factory:
                     target = resolve(rel, mount)
                     child, name = target
                     if child in modules and name in modules[child].functions and name not in active_plugins[child]:
-                        active_plugins[child].add(name)
+                        active_plugins[child][name] = mount.factory
                         pending.append(child)
 
         children: dict[Owner, list[tuple[Owner, str]]] = defaultdict(list)
@@ -710,7 +796,7 @@ class NodeWebAdapter:
         for rel, mounts in collected_mounts.items():
             for mount in mounts:
                 target = resolve(rel, mount)
-                if target in owners:
+                if target in owners and (not mount.factory or active_plugins[target[0]].get(target[1]) == mount.factory):
                     children[mount.parent].append((target, mount.prefix))
                     incoming.add(target)
 

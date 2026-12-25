@@ -175,6 +175,17 @@ def _go_parser_digest() -> str | None:
 
 
 @lru_cache(maxsize=1)
+def _rust_parser_digest() -> str | None:
+    from code_map.parsers import rust_lang
+
+    try:
+        source = inspect.getsource(rust_lang)
+    except (OSError, TypeError):
+        return None
+    return hashlib.sha256(source.encode()).hexdigest()
+
+
+@lru_cache(maxsize=1)
 def _html_parser_digest() -> str | None:
     from code_map.parsers import html_templates, javascript, vue_sfc
 
@@ -434,9 +445,9 @@ def deserialize_layer_facts(data: Any) -> LayerFacts | None:
 class FileCache:
     """Caches source text, parser results, and per-file diagnostics for one invocation."""
 
-    def __init__(self, parse_cache: Path | None = None) -> None:
+    def __init__(self, parse_cache: Path | None = None, *, source_text: dict[str, str] | None = None) -> None:
         self._parse_cache = parse_cache
-        self._text: dict[str, str] = {}
+        self._text: dict[str, str] = dict(source_text or ())
         self._lowercase: dict[str, str] = {}
         self._lines: dict[str, list[str]] = {}
         self._ast: dict[str, Optional[ast.AST]] = {}
@@ -541,8 +552,97 @@ class FileCache:
         from code_map.parsers.rust_lang import RustSource
 
         if fp not in self._rust:
-            self._rust[fp] = RustSource(self.read_text(fp))
+            self._rust[fp] = RustSource(self.read_text(fp)) if self._parse_cache is None else self._cached_rust(fp)
         return self._rust[fp]
+
+    def _cached_rust(self, fp: str) -> RustSource:
+        from code_map.parsers.rust_lang import RustSource, RustToken
+
+        assert self._parse_cache is not None
+        digest = _rust_parser_digest()
+        if digest is None:
+            return RustSource(self.read_text(fp))
+        try:
+            st = os.stat(fp)
+        except OSError:
+            return RustSource(self.read_text(fp))
+        # A text snapshot already read by another parser may predate this stat.
+        stamp = None if fp in self._text else _source_stamp(st)
+        path_key = hashlib.sha256(str(Path(fp).absolute()).encode(errors="surrogatepass")).hexdigest()
+        entry = self._parse_cache / f"rust-{path_key}.json"
+        prefix = ["rust-1", __version__, list(sys.version_info[:3]), digest]
+        source: str | None = None
+        content_sha: str | None = None
+        try:
+            with entry.open("rb") as handle:
+                entry_mtime_ns = os.fstat(handle.fileno()).st_mtime_ns
+                stored_meta, records, pairs = json.loads(handle.read())
+            if (
+                isinstance(stored_meta, list)
+                and len(stored_meta) == 6
+                and stored_meta[:4] == prefix
+                and isinstance(records, list)
+                and isinstance(pairs, list)
+            ):
+                matched = (
+                    stamp is not None
+                    and _stamp_matches(stored_meta[4], stamp)
+                    and not _needs_content_hash(st, entry_mtime_ns)
+                )
+                if not matched:
+                    source = self.read_text(fp)
+                    content_sha = hashlib.sha256(source.encode()).hexdigest()
+                    matched = stored_meta[5] == content_sha
+                if matched:
+                    tokens: list[RustToken] = []
+                    valid = True
+                    for record in records:
+                        tok = RustToken(*record)
+                        if not (isinstance(tok.text, str) and tok.text and type(tok.line) is int and tok.line >= 1):
+                            valid = False
+                            break
+                        tokens.append(tok)
+                    if valid:
+                        n_tokens = len(tokens)
+                        closes: dict[int, int] = {}
+                        for a, b in pairs:
+                            if not (type(a) is int and type(b) is int and 0 <= a < b < n_tokens):
+                                valid = False
+                                break
+                            closes[a] = b
+                        if valid:
+                            return RustSource.from_tokens(tokens, closes)
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass
+
+        if source is None:
+            source = self.read_text(fp)
+        if content_sha is None:
+            content_sha = hashlib.sha256(source.encode()).hexdigest()
+        rs = RustSource(source)
+        meta = [*prefix, stamp, content_sha]
+        try:
+            atomic_write_text(
+                entry, json.dumps([meta, rs.tokens, list(rs.closes.items())], separators=(",", ":")), fsync=False,
+            )
+        except OSError:
+            pass
+        return rs
+
+    def fork_with_overrides(
+        self, overrides: dict[str, str], *, exclude_paths: set[str] | None = None,
+    ) -> FileCache:
+        """Clone cached unchanged entries while overriding or excluding modified paths."""
+        cloned = FileCache(parse_cache=None, source_text=overrides)
+        blocked = set(overrides) if exclude_paths is None else (set(overrides) | exclude_paths)
+        for attr in ("_text", "_lowercase", "_lines", "_ast", "_go", "_rust", "_robot", "_js", "_js_spans"):
+            src = getattr(self, attr)
+            if src:
+                dst = getattr(cloned, attr)
+                for k, v in src.items():
+                    if k not in blocked:
+                        dst[k] = v
+        return cloned
 
     def _cached_go(self, fp: str) -> GoSource:
         from code_map.parsers.go_lang import GoSource, GoToken

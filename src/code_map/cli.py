@@ -5,6 +5,7 @@ import argparse
 import sys
 from dataclasses import asdict
 from pathlib import Path
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from code_map import __version__
@@ -13,6 +14,7 @@ from code_map.discovery import find_project_root, unsafe_auto_root_reason
 from code_map.formatters.json_fmt import format_json
 
 if TYPE_CHECKING:
+    from code_map.core.diff_scope import DiffScope
     from code_map.core.engine import CodeMapEngine
 
 
@@ -27,12 +29,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--parse-cache", type=Path, metavar="DIR", help="Reuse parsed source facts across commands in DIR")
     ap.add_argument("--explain-config", action="store_true", help="Show the selected config and effective output limit")
     ap.add_argument("--doctor", action="store_true", help="Inspect discovered files, adapters, plugins, cache, and diagnostics")
-    ap.add_argument("--outline", default="", metavar="PATH", help="Print compact symbol/line-range outline for a file or directory")
+    ap.add_argument("--outline", nargs="?", const=".", default="", metavar="PATH",
+                    help="Show structural signatures and hooks (PATH defaults to project root)")
     ap.add_argument(
         "--detail",
         choices=("structure", "signatures", "docs"),
         default=None,
-        help="Detail level for --outline (structure, signatures, or docs)",
+        help="Detail level for --outline --full or --json (structure, signatures, or docs)",
     )
     ap.add_argument(
         "--sql", nargs="?", const="", default=None, metavar="FILTER",
@@ -50,13 +53,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--direction", choices=("downstream", "upstream", "both"),
                     help="Direction for --trace without --to (default: downstream)")
     ap.add_argument("--check", action="store_true", help="Check cross-layer wiring contracts (default mode)")
+    ap.add_argument("--full", "-v", "--verbose", action="store_true", help="Show detailed text for --outline and --check")
+    ap.add_argument("--compact", action="store_true", help="Compatibility flag for the default compact text output")
+    ap.add_argument("--budget", type=int, metavar="TOKENS", help="Limit --outline text to approximately TOKENS tokens")
     ap.add_argument(
         "--diff",
         nargs="?",
         const="",
         default=None,
         metavar="REF",
-        help="Show cross-layer blast radius for git changes (working tree vs HEAD, or vs REF)",
+        help="Show Git impact, or scope --outline/--check to changes vs HEAD or REF",
     )
     ap.add_argument(
         "--min-confidence",
@@ -64,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="low",
         help="Minimum confidence level for --check request findings (default: low)",
     )
-    ap.add_argument("--hotspots", action="store_true", help="Include 90-day git change hotspots in --check")
+    ap.add_argument("--hotspots", action="store_true", help="Include 90-day git change hotspots in --check --full or --json")
     ap.add_argument(
         "--check-docs",
         nargs="*",
@@ -73,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Check backticked names/paths/routes/#ids in docs (AGENTS.md, CLAUDE.md, docs/*.md)",
     )
     ap.add_argument("--limit", type=int,
-                    help="Max SQL results or items per --find or text --check info section (0 = unlimited)")
+                    help="Max outline files, SQL results, or items per --find or --check --full info section (0 = unlimited)")
     ap.add_argument("--all", action="store_true", help="Lift result limits (alias for --limit 0)")
     ap.add_argument("--kind", action="append", choices=("definition", "caller", "route", "text"),
                     help="Show only this kind of --find result (repeatable)")
@@ -113,6 +119,9 @@ def _update_mixed(args: argparse.Namespace) -> bool:
         args.depth != 4,
         args.direction is not None,
         args.check,
+        args.full,
+        args.compact,
+        args.budget is not None,
         args.diff is not None,
         args.min_confidence != "low",
         args.hotspots,
@@ -173,6 +182,11 @@ def main(argv: list[str] | None = None) -> int:
         return _input_error("--path requires --find", args.as_json)
     if args.detail and not args.outline:
         return _input_error("--detail requires --outline", args.as_json)
+    if args.budget is not None:
+        if not args.outline or args.as_json or args.check_docs is not None:
+            return _input_error("--budget requires text output from --outline", args.as_json)
+        if args.budget < 0:
+            return _input_error("--budget must be a non-negative integer", args.as_json)
     if args.limit is not None and args.limit < 0:
         return _input_error("--limit must be a non-negative integer", args.as_json)
     if args.depth < 0:
@@ -246,13 +260,32 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if res.get("missing") else 0
 
     if args.outline:
-        res = engine.outline(args.outline, detail=args.detail or "structure", limit=limit)
+        scope = None
+        if args.diff is not None:
+            scope = _load_diff_scope(root, args.diff, args.as_json)
+            if scope is None:
+                return 1
+        compact = not (args.full or args.as_json)
+        views = ((args.detail or "structure", compact),)
+        if args.full and args.budget is not None:
+            views += (("signatures", True),)
+        res, *fallback = engine.outline_views(args.outline, views=views, limit=limit, scope=scope)
         if args.as_json:
             print(format_json(res))
         else:
+            from code_map.formatters.compact import format_budget_outline, format_compact_outline, outline_fits
             from code_map.formatters.text import format_outline
 
-            print(format_outline(res))
+            output = format_compact_outline(res) if compact else format_outline(res)
+            if args.budget is not None and not (res.get("error") or res.get("skipped")):
+                if not outline_fits(output, args.budget):
+                    if not compact:
+                        output = format_compact_outline(fallback[0])
+                    output = format_budget_outline(
+                        fallback[0] if fallback else res, output, args.budget, from_full=not compact,
+                    )
+            if output:
+                print(output)
         return 1 if res.get("error") else 0
 
     if args.doctor:
@@ -265,7 +298,12 @@ def main(argv: list[str] | None = None) -> int:
             print(format_doctor(res))
         return 0
 
-    if args.diff is not None:
+    scope = None
+    if args.diff is not None and args.check:
+        scope = _load_diff_scope(root, args.diff, args.as_json)
+        if scope is None:
+            return 1
+    elif args.diff is not None:
         res = engine.diff(args.diff, min_confidence=args.min_confidence, limit=limit)
         if args.as_json:
             print(format_json(res))
@@ -274,12 +312,14 @@ def main(argv: list[str] | None = None) -> int:
 
             print(format_diff(res))
         if res.get("error"):
+            if res.get("scan_coverage", {}).get("reason") == "git_unavailable":
+                print(f"codemap-lint: warning: {res['error']}", file=sys.stderr)
             return 1
         if args.strict and res.get("wiring_error_count", 0) > 0:
             return 1
         return 0
 
-    if args.sql is not None:
+    if args.sql is not None and scope is None:
         res = engine.extract_sql(args.sql, limit=limit, case_sensitive=args.case_sensitive)
         if args.as_json:
             print(format_json(res, compact=False))
@@ -289,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:
             print(format_sql(res))
         return 0
 
-    if args.trace:
+    if args.trace and scope is None:
         res = engine.trace(args.trace, to=args.to, max_depth=args.depth, direction=args.direction or "downstream")
         if args.as_json:
             print(format_json(res))
@@ -306,24 +346,39 @@ def main(argv: list[str] | None = None) -> int:
     # A one-shot CLI scan retains its ASTs and tokens until output is complete.
     # Collecting these live objects every few thousand allocations is expensive.
     if argv is not None or sys.implementation.name != "cpython":
-        return _find_or_check(engine, args, limit)
+        return _find_or_check(engine, args, limit, scope)
     import gc
 
     thresholds = gc.get_threshold()
     if not 0 < thresholds[0] < 500_000:
-        return _find_or_check(engine, args, limit)
+        return _find_or_check(engine, args, limit, scope)
     try:
         gc.set_threshold(500_000, *thresholds[1:])
-        return _find_or_check(engine, args, limit)
+        return _find_or_check(engine, args, limit, scope)
     finally:
         del engine
         gc.set_threshold(*thresholds)
 
 
-def _find_or_check(engine: CodeMapEngine, args: argparse.Namespace, limit: int) -> int:
+def _load_diff_scope(root: Path, ref: str, as_json: bool) -> DiffScope | None:
+    from code_map.core.diff_scope import DiffScope
+    from code_map.core.hotspots import git_diff_files
+
+    diff = git_diff_files(root, ref)
+    if error := diff.get("error"):
+        print(f"codemap-lint: warning: {error}; diff scope unavailable", file=sys.stderr)
+        if as_json:
+            print(format_json({"error": error, "ref": diff["ref"]}))
+        return None
+    return DiffScope(diff["ref"], diff["files"])
+
+
+def _find_or_check(
+    engine: CodeMapEngine, args: argparse.Namespace, limit: int, scope: DiffScope | None = None,
+) -> int:
     from code_map.core.engine import ERROR_KEYS, INFO_KEYS
 
-    if args.find:
+    if args.find and scope is None:
         queries = [q.strip() for q in args.find.split(",") if q.strip()] or [args.find]
         results = engine.find_many(
             queries,
@@ -344,10 +399,23 @@ def _find_or_check(engine: CodeMapEngine, args: argparse.Namespace, limit: int) 
         return 1 if any(r.get("error") for r in results) else 0
 
     # Default or --check
-    res = engine.check(min_confidence=args.min_confidence, hotspots=args.hotspots)
+    compact = not (args.full or args.as_json)
+    started = perf_counter() if compact else 0.0
+    res = engine.check(
+        min_confidence=args.min_confidence, hotspots=args.hotspots and not compact, include_scan_count=compact,
+        scope=scope,
+    )
+    elapsed_ms = round((perf_counter() - started) * 1000) if compact else 0
     plugin_errors = any(item.get("severity") == "error" for item in res.get("plugin_findings", ()))
     has_errors = any(bool(res.get(k)) for k in ERROR_KEYS) or plugin_errors
     has_info = any(bool(res.get(k)) for k in INFO_KEYS)
+    status = 2 if res.get("skipped") else int(has_errors or (args.strict and has_info))
+    if compact:
+        from code_map.formatters.compact import format_compact_check
+
+        print(format_compact_check(res, elapsed_ms, strict=args.strict, errors_only=args.errors_only))
+        return status
+
     hidden = set(INFO_KEYS) | {"coverage", "scan_coverage", "diagnostics", "hotspots"}
     if args.errors_only:
         effective_hidden = hidden - {"nested_git_repos"} if res.get("skipped") else hidden
@@ -366,11 +434,7 @@ def _find_or_check(engine: CodeMapEngine, args: argparse.Namespace, limit: int) 
         from code_map.formatters.text import format_check
 
         print(format_check(out_res, info_limit=limit))
-    if res.get("skipped"):
-        return 2
-    if has_errors or (args.strict and has_info):
-        return 1
-    return 0
+    return status
 
 
 def run() -> NoReturn:

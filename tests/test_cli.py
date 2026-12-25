@@ -76,6 +76,16 @@ class CLITests(FakeRepoTestCase):
         path = self._run_cli("--trace", view["node"], "--to", service["node"], "--json")
         self.assertEqual(path.returncode, 0, path.stdout + path.stderr)
         self.assertEqual([edge["kind"] for edge in json.loads(path.stdout)["path"]], ["calls", "fetches", "handles", "calls"])
+        self.write("web/view.templ", 'templ View() { <button hx-post="/api/scan">Scan</button> }\n')
+        for path, hooks in (
+            (".", ("POST /api/scan", "hx-post -> POST /api/scan")),
+            ("api/router.go", ("POST /api/scan",)),
+            ("web/view.templ", ("hx-post -> POST /api/scan",)),
+        ):
+            outline = self._run_cli("--outline", path)
+            self.assertEqual(outline.returncode, 0, outline.stderr)
+            for hook in hooks:
+                self.assertIn(f"  {hook}\n", outline.stdout)
 
     def test_sql_inventory_reports_inline_queries_and_stable_json_fields(self) -> None:
         self.write("db/001.sql", 'CREATE TABLE orders (id INTEGER);\n')
@@ -228,13 +238,13 @@ class CLITests(FakeRepoTestCase):
             def ping(): return {}
             """,
         )
-        routes_only = self._run_cli("--check")
+        routes_only = self._run_cli("--check", "--full")
         self.assertEqual(routes_only.returncode, 0)
         self.assertIn("1 route paths, 0/0 requests matched by path", routes_only.stdout)
 
         self.write("static/app.js", "fetch('/api/ping');\n")
 
-        clean = self._run_cli("--check")
+        clean = self._run_cli("--check", "--full")
         self.assertEqual(clean.returncode, 0)
         self.assertIn("OK (0 wiring issues)", clean.stdout)
         self.assertIn("1/1 requests matched by path, 0 unresolved origins", clean.stdout)
@@ -245,6 +255,192 @@ class CLITests(FakeRepoTestCase):
         self.assertEqual(broken.returncode, 1)
         data = json.loads(broken.stdout)
         self.assertEqual(data["unmapped_fetches"][0]["norm"], "/api/broken")
+
+    def test_compact_check_default_and_output_flags(self) -> None:
+        self.write("app.py", '''
+            from fastapi import FastAPI
+            app = FastAPI()
+            @app.get("/api/ping")
+            def ping():
+                return {}
+        ''')
+        self.write("static/index.html", '<button id="save">Save</button>\n')
+        self.write("static/app.js", "fetch('/api/ping');\n")
+        clean = self._run_cli("--check")
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertRegex(clean.stdout, r"\AOK \(3 files, 0 issues, \d+ms\)\n\Z")
+        implicit = self._run_cli()
+        self.assertEqual(implicit.returncode, 0, implicit.stderr)
+        self.assertRegex(implicit.stdout, r"\AOK \(3 files, 0 issues, \d+ms\)\n\Z")
+
+        self.write("static/index.html", '<button id="save" onclick="saveOrder()">Save</button>\n')
+        self.write("static/app.js", "fetch('/api/v2/save', {method: 'POST'});\n")
+        for flags in ((), ("--compact",)):
+            with self.subTest(flags=flags):
+                failed = self._run_cli("--check", *flags)
+                self.assertEqual(failed.returncode, 1, failed.stderr)
+                header, *issues = failed.stdout.splitlines()
+                self.assertRegex(header, r"^FAIL \(2 issues, \d+ms\)$")
+                self.assertEqual(issues, [
+                    "[DOM->JS] static/index.html:1 saveOrder() (no handler)",
+                    "[JS->API] static/app.js:1 POST /api/v2/save (no matching route)",
+                ])
+
+        full = self._run_cli("--check", "--full")
+        self.assertEqual(full.returncode, 1)
+        self.assertIn("missing_onclick_handlers:\n", full.stdout)
+        self.assertIn("API coverage:", full.stdout)
+        for flags in (("--verbose",), ("-v",), ("--full", "--compact")):
+            with self.subTest(flags=flags):
+                result = self._run_cli("--check", *flags)
+                self.assertEqual((result.returncode, result.stdout), (full.returncode, full.stdout))
+        as_json = self._run_cli("--check", "--json")
+        self.assertEqual(self._run_cli("--check", "--json", "--full", "--compact").stdout, as_json.stdout)
+
+    def test_compact_outline_default_and_output_flags(self) -> None:
+        self.write("app/api/orders.py", '''
+            from fastapi import FastAPI
+            app = FastAPI()
+            BATCH_SIZE = 4
+
+            @app.post("/orders")
+            def create_order():
+                """Create an order."""
+                bus.emit("order.created")
+                def never_called():
+                    bus.emit("other.event")
+
+            @app.get("/orders/{id}")
+            def get_order(id: int):
+                return {}
+        ''')
+        self.write("static/orders.js", '''
+            // Example: fetch('/not-a-request');
+            document.querySelector('#submit-order').addEventListener('click', () => {
+                return fetch('/orders', { method: 'POST' });
+            });
+            fetch('/health');
+        ''')
+        expected = (
+            "app/api/orders.py:\n"
+            "  POST /orders -> create_order() [emits: order.created]\n"
+            "  GET /orders/{id} -> get_order(id: int)\n"
+            "static/orders.js:\n"
+            "  #submit-order -> POST /orders\n"
+            "  -> GET /health\n"
+        )
+        for flags in ((), ("--compact",), ("--detail", "docs")):
+            with self.subTest(flags=flags):
+                outline = self._run_cli("--outline", ".", *flags)
+                self.assertEqual(outline.returncode, 0, outline.stderr)
+                self.assertEqual(outline.stdout, expected)
+
+        full = self._run_cli("--outline", ".", "--full", "--detail", "docs")
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertIn("## app/api/orders.py (", full.stdout)
+        self.assertIn("# Create an order.", full.stdout)
+        self.assertEqual(self._run_cli("--outline", ".", "--verbose", "--detail", "docs").stdout, full.stdout)
+
+    def test_compact_outline_keeps_inline_requests_and_unicode_listener_links(self) -> None:
+        self.write("server.js", '''
+            const express = require('express');
+            const app = express();
+            /* ไทย */ app.get('/api/route', () => fetch('/api/upstream'));
+            const ไทย = 1; fetch('/api/report/' + orderId);
+        ''')
+        listener = (
+            'const label = "a\u2028b"; '
+            'document.querySelector("#save").addEventListener("click", () => fetch("/api/orders"));'
+        )
+        self.write("client.js", listener + "\n")
+        self.write("client.vue", "<script>" + listener + "</script>\n")
+        server = self._run_cli("--outline", "server.js")
+        self.assertEqual(server.returncode, 0, server.stderr)
+        self.assertEqual(server.stdout, "server.js:\n  GET /api/route\n  -> GET /api/upstream\n  -> GET /api/report/{}\n")
+        for name in ("client.js", "client.vue"):
+            with self.subTest(name=name):
+                result = self._run_cli("--outline", name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"{name}:\n  #save -> GET /api/orders\n")
+
+    def test_outline_budget_degrades_to_bridges_then_summary(self) -> None:
+        self.write("api.py", '''
+            from fastapi import FastAPI
+            app = FastAPI()
+
+            @app.post("/api/orders")
+            def create_order():
+                """Create an order and notify other components."""
+                bus.emit("order.created")
+
+            def prepare_internal_order_validation_before_export():
+                pass
+
+            def serialize_internal_order_details_for_background_processing():
+                pass
+        ''')
+        self.write("internal.py", "def transform_order_into_internal_representation():\n    pass\n")
+        self.write("static/orders.js", (
+            "document.querySelector('#save-order').addEventListener('click', "
+            "() => fetch('/api/orders', { method: 'POST' }));\n"
+        ))
+        self.write("static/página.html", '<button id="save-order">Save</button>\n')
+
+        def run(*flags: str) -> str:
+            result = self._run_cli("--outline", *flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        compact = run()
+        full_flags = ("--full", "--detail", "docs")
+        full = run(*full_flags)
+        self.assertEqual(run("--budget", str(len(compact) // 4)), compact)
+        self.assertEqual(run(*full_flags, "--budget", str(len(full) // 4)), full)
+        bridges = (
+            "api.py:\n  POST /api/orders -> create_order() [emits: order.created]\n"
+            "static/orders.js:\n  #save-order -> POST /api/orders\n"
+            "static/página.html:\n  #save-order\n"
+        )
+        summary_prefix = "3 files, 3 bridges\napi.py\nstatic/orders.js\n"
+        for budget, level, body, flags in (
+            (93, 0, compact, full_flags),
+            (47, 1, bridges, ()),
+            (47, 1, bridges, full_flags),
+            (46, 2, summary_prefix + "static/página.html\n", ()),
+            (24, 2, summary_prefix + "static/página.html\n", ()),
+            (22, 2, summary_prefix, ()),
+            (8, 2, "", ()),
+            (0, 2, "", ()),
+        ):
+            with self.subTest(budget=budget, flags=flags):
+                actual = run(*flags, "--budget", str(budget))
+                used = len(actual) // 4
+                self.assertEqual(actual, f"{body}... [budget: {used}/{budget} tok, level: {level}]\n")
+                if budget:
+                    self.assertLessEqual(used, budget)
+                else:
+                    self.assertEqual(used, 8)
+
+        limited = run("--limit", "1", "--budget", "30")
+        self.assertIn("+3 files (--all)]", limited)
+        self.assertLessEqual(len(limited) // 4, 30)
+        self.assertEqual(run("--limit", "1", "--budget", "8"), "... [budget: 8/8 tok, level: 2]\n")
+
+        for flags in (
+            ("--check", "--budget", "40"),
+            ("--outline", "--json", "--budget", "40"),
+            ("--outline", "--budget", "-1"),
+            ("--check-docs", "--outline", "--budget", "40"),
+        ):
+            with self.subTest(flags=flags):
+                self.assertEqual(self._run_cli(*flags).returncode, 2)
+
+    def test_compact_check_strict_includes_info(self) -> None:
+        self.write(".env.example", "UNUSED=1\n")
+        report = self._run_cli("--check", "--strict")
+        self.assertEqual(report.returncode, 1, report.stderr)
+        self.assertRegex(report.stdout, r"\AFAIL \(1 issue, \d+ms\)\n")
+        self.assertIn("[CODE->ENV] UNUSED (unused declaration)\n", report.stdout)
 
     def test_project_output_limit_and_explain_config_follow_root_and_cli(self) -> None:
         self.write("one/.codemap.toml", "[output]\nlimit = 1\n")
@@ -505,7 +701,7 @@ class CLITests(FakeRepoTestCase):
         without_cfg = self._run_cli("--check")
         self.assertEqual(without_cfg.returncode, 1)
 
-        with_cfg = self._run_cli("--config", str(ext_cfg), "--check")
+        with_cfg = self._run_cli("--config", str(ext_cfg), "--check", "--full")
         self.assertEqual(with_cfg.returncode, 0)
         self.assertIn("OK (0 wiring issues)", with_cfg.stdout)
 
@@ -521,12 +717,13 @@ class CLITests(FakeRepoTestCase):
                 self.assertEqual(found.returncode, 0)
                 self.assertIn("(no matches in scanned files)", found.stdout)
 
-        empty = self._run_cli("--outline", "empty.py")
+        self.assertEqual(self._run_cli("--outline", "empty.py").stdout, "empty.py:\n")
+        empty = self._run_cli("--outline", "empty.py", "--full")
         self.assertEqual(empty.returncode, 0)
         self.assertIn("(no symbols found)", empty.stdout)
         self.assertNotIn("fallback", empty.stdout)
 
-        fallback = self._run_cli("--outline", "src/sample.xyz")
+        fallback = self._run_cli("--outline", "src/sample.xyz", "--full")
         self.assertEqual(fallback.returncode, 0)
         self.assertIn("(used JavaScript fallback parser)", fallback.stdout)
         self.assertIn("(no symbols found)", fallback.stdout)
@@ -572,13 +769,13 @@ class CLITests(FakeRepoTestCase):
         self.assertEqual(json.loads(chk.stdout), {"coverage": {
             "route_paths": 0, "checked_requests": 0, "matched_paths": 0, "unresolved_origins": 0,
         }})
-        empty_api = self._run_cli("--check")
+        empty_api = self._run_cli("--check", "--full")
         self.assertEqual(empty_api.returncode, 0)
         self.assertIn("API coverage: no routes or requests detected", empty_api.stdout)
 
     def test_cli_reports_unresolved_origins_without_a_local_path_check(self) -> None:
         self.write("client.js", "import axios from 'axios';\naxios.get('/api/remote', {baseURL: host});\n")
-        checked = self._run_cli("--check")
+        checked = self._run_cli("--check", "--full")
         self.assertEqual(checked.returncode, 0)
         self.assertIn("0/0 requests matched by path, 1 unresolved origins", checked.stdout)
         self.assertIn("info unresolved_api_origins:", checked.stdout)
@@ -661,7 +858,7 @@ class CLITests(FakeRepoTestCase):
         self.write("mod.py", "def my_helper():\n    return 1\n")
         self.write(".env.example", "DEAD_VAR=1\n")
 
-        quiet_chk = self._run_cli("--check", "--errors-only")
+        quiet_chk = self._run_cli("--check", "--full", "--errors-only")
         self.assertEqual(quiet_chk.returncode, 0)
         self.assertEqual(quiet_chk.stdout.strip(), "OK (0 wiring issues)")
 
@@ -679,16 +876,16 @@ class CLITests(FakeRepoTestCase):
         self.write("mod.py", "def helper(): return 1\n")
         self.write(".env.example", "".join(f"UNUSED_{n:02}=1\n" for n in range(41)))
 
-        default = self._run_cli("--check", "--strict")
+        default = self._run_cli("--check", "--full", "--strict")
         self.assertEqual(default.returncode, 1)
         self.assertIn("unused_env_example +1", default.stdout)
         self.assertNotIn("UNUSED_40", default.stdout)
-        full = self._run_cli("--check", "--all", "--strict")
+        full = self._run_cli("--check", "--full", "--all", "--strict")
         self.assertEqual(full.returncode, 1)
         self.assertIn("UNUSED_40", full.stdout)
 
         self.write("static/app.js", "fetch('/api/one');\nfetch('/api/two');\n")
-        limited = self._run_cli("--check", "--limit", "1")
+        limited = self._run_cli("--check", "--full", "--limit", "1")
         self.assertEqual(limited.returncode, 1)
         self.assertIn("/api/one", limited.stdout)
         self.assertIn("/api/two", limited.stdout)
@@ -741,8 +938,8 @@ class CLITests(FakeRepoTestCase):
             [("POST", "/api/remote"), ("GET", "/api/remote/typo"), ("GET", "/api/locall"), ("GET", "/api/referenced")],
         )
         self.assertEqual([(call["method"], call["norm"]) for call in data["method_mismatches"]], [("POST", "/api/local")])
-        self.assertIn("  remote-service\n    GET /api/remote:", self._run_cli("--check").stdout)
-        self.assertNotIn("external_api_requests", self._run_cli("--check", "-q").stdout)
+        self.assertIn("  remote-service\n    GET /api/remote:", self._run_cli("--check", "--full").stdout)
+        self.assertNotIn("external_api_requests", self._run_cli("--check", "--full", "-q").stdout)
 
     def test_check_external_api_invalid_config(self) -> None:
         self.write(".codemap.toml", '[external_api]\n"GET /api/*" = "remote-service"\n')
@@ -826,3 +1023,21 @@ class CLITests(FakeRepoTestCase):
         bad_update = self._run_cli("update", "--path", "src")
         self.assertEqual(bad_update.returncode, 2)
         self.assertIn("update takes no other options", bad_update.stderr)
+
+    def test_robot_outline_full_signatures_no_duplicate_name(self) -> None:
+        self.write(
+            "suite.robot",
+            "*** Keywords ***\n"
+            "Fetch ${who} Profile\n"
+            "    [Arguments]    ${extra}\n"
+            "    No Operation\n\n"
+            "*** Test Cases ***\n"
+            "Check User\n"
+            "    Fetch alice Profile    full\n",
+        )
+        res = self._run_cli("--outline", "suite.robot", "--full", "--detail", "signatures")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Fetch ${who} Profile    ${extra}", res.stdout)
+        self.assertNotIn("Fetch ${who} ProfileFetch ${who} Profile", res.stdout)
+        self.assertIn("Check User", res.stdout)
+        self.assertNotIn("Check UserCheck User", res.stdout)

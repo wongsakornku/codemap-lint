@@ -10,6 +10,90 @@ from tests.helpers import FakeRepoTestCase
 
 
 class NodeWebIntegrationTests(FakeRepoTestCase):
+    def test_fastify_autoload_activates_typebox_plugins_and_both_outlines(self) -> None:
+        self.write("src/server.ts", """
+            import Fastify from 'fastify'
+            import fp from 'fastify-plugin'
+            import service from './app.js'
+            const app = Fastify()
+            app.register(fp(service))
+            """)
+        self.write("src/app.ts", """
+            import path from 'node:path'
+            import autoload from '@fastify/autoload'
+            export default async function (server: FastifyInstance) {
+                server.register(autoload, { dir: path.join(import.meta.dirname, 'routes') })
+            }
+            """)
+        self.write("src/routes/api/index.ts", """
+            import { FastifyInstance } from 'fastify'
+            export default async function (server: FastifyInstance) {
+                server.get('/', handler)
+            }
+            """)
+        tasks = "src/routes/api/tasks/index.ts"
+        self.write(tasks, """
+            import { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox'
+            const plugin: FastifyPluginAsyncTypebox = async (server) => {
+                server.get('/', handler)
+                server.get('/:id', handler)
+            }
+            export default plugin
+            """)
+        self.write("src/routes/api/tasks/unused.ts", """
+            export default (server) => { server.get('/ignored', handler) }
+            """)
+        self.write("src/routes/api/autohooks.ts", """
+            export default (server) => { server.get('/ignored', handler) }
+            """)
+        self.write("src/unrelated/index.ts", """
+            export default (server) => { server.get('/ignored', handler) }
+            """)
+        self.write("client.js", "fetch('/api/tasks'); fetch('/api/tasks/42'); fetch('/api/tasks/ignored/1');\n")
+        engine = CodeMapEngine(self.root)
+        self.assertEqual([call["norm"] for call in engine.check()["unmapped_fetches"]], ["/api/tasks/ignored/1"])
+        self.assertFalse(engine.find("ignored", kinds=["route"]).get("routes"))
+        for compact in (True, False):
+            outline = engine.outline(tasks, compact=compact)
+            self.assertEqual(
+                [(item["name"], item["lines"]) for item in outline["items"] if item["kind"] == "route"],
+                [("GET /api/tasks/", "3"), ("GET /api/tasks/:id", "4")],
+            )
+            self.assertFalse(outline.get("hooks"))
+            api_outline = engine.outline("src/routes/api/index.ts", compact=compact)
+            self.assertEqual([item["name"] for item in api_outline["items"] if item["kind"] == "route"], ["GET /api/"])
+
+    def test_express_require_factory_mounts_its_router(self) -> None:
+        self.write("server.js", """
+            const express = require('express')
+            const app = express()
+            require('./routes')(app)
+            """)
+        routes = "routes/index.js"
+        self.write(routes, """
+            const express = require('express')
+            const register = (app) => {
+                const router = express.Router()
+                router.post('/todos', handler)
+                app.use('/api', router)
+            }
+            module.exports = register
+            """)
+        self.write("unused.js", """
+            module.exports = function (app) { app.post('/unbound', handler) }
+            """)
+        self.write("client.js", """
+            fetch('/api/todos', {method: 'POST'})
+            fetch('/api/unused', {method: 'POST'})
+            """)
+        engine = CodeMapEngine(self.root)
+        self.assertEqual([call["norm"] for call in engine.check()["unmapped_fetches"]], ["/api/unused"])
+        route = engine.find("/api/todos", exact=True)["routes"][0]
+        self.assertEqual((route["method"], route["file"], route["line"]), ("POST", routes, 4))
+        self.assertFalse(route.get("mount_unresolved"))
+        self.assertFalse(engine.find("/todos", exact=True).get("routes"))
+        self.assertFalse(engine.find("/unbound", exact=True).get("routes"))
+
     def test_regex_literals_preserve_following_routes_and_requests(self) -> None:
         self.write("server.js", r"""
             const express = require('express');
@@ -210,6 +294,33 @@ class NodeWebIntegrationTests(FakeRepoTestCase):
         self.assertEqual([call["method"] for call in engine.find("/api/orders/2", exact=True)["fetches"]], ["PATCH"])
         self.assertEqual([call["method"] for call in engine.find("/api/orders/4", exact=True)["fetches"]], ["PATCH"])
         self.assertFalse(engine.find("/api/decoy", exact=True).get("routes"))
+
+    def test_fastify_autoload_skips_dts_before_index_selection(self) -> None:
+        self.write(
+            "app.js",
+            """
+            const Fastify = require('fastify');
+            const AutoLoad = require('@fastify/autoload');
+            const path = require('path');
+            const app = Fastify();
+            app.register(AutoLoad, { dir: path.join(__dirname, 'routes') });
+            """,
+        )
+        self.write("routes/users/index.d.ts", "export default function(f: any): Promise<void>;\n")
+        self.write(
+            "routes/users/index.js",
+            "module.exports = async function (fastify) { fastify.get('/list', async () => []); };\n",
+        )
+        self.write("routes/items/index.d.ts", "export {};\n")
+        self.write(
+            "routes/items/items.js",
+            "module.exports = async function (fastify) { fastify.get('/all', async () => []); };\n",
+        )
+        engine = CodeMapEngine(self.root)
+        user_routes = engine.find("/users/list", exact=True).get("routes", [])
+        item_routes = engine.find("/items/all", exact=True).get("routes", [])
+        self.assertEqual([(r["method"], r["file"]) for r in user_routes], [("GET", "routes/users/index.js")])
+        self.assertEqual([(r["method"], r["file"]) for r in item_routes], [("GET", "routes/items/items.js")])
 
     def test_hono_base_path_sub_app_methods_and_env(self) -> None:
         self.write(

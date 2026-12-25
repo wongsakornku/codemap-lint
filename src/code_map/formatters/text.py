@@ -38,7 +38,12 @@ def _format_outline_item(it: dict[str, Any]) -> list[str]:
     suffix = f"\t{it['route']}" if it.get("route") else ""
     modifier = "suspend " if it.get("suspend") else ""
     sig = it.get("signature", "")
-    name = f"{it['name']} {sig}" if sig.startswith("async ") else f"{it['name']}{sig}"
+    if it["kind"].startswith("robot_"):
+        name = sig or it["name"]
+    elif sig.startswith("async "):
+        name = f"{it['name']} {sig}"
+    else:
+        name = f"{it['name']}{sig}"
     doc = f"\t# {it['doc']}" if it.get("doc") else ""
     out = [f"{it['lines']}\t{modifier}{it['kind']}\t{name}{suffix}{doc}"]
     out.extend(_context_lines(it.get("operators", []), []))
@@ -57,6 +62,9 @@ def format_outline(res: dict[str, Any]) -> str:
             lines.append("  (no symbols found)")
             return "\n".join(lines)
         for entry in files:
+            if entry.get("deleted"):
+                lines.append(f"## {entry['file']} (deleted)")
+                continue
             lines.append(f"## {entry['file']} ({entry['total_lines']} lines)")
             for it in entry.get("items", []):
                 lines.extend(_format_outline_item(it))
@@ -469,6 +477,10 @@ def format_check(res: dict[str, Any], info_limit: int = 40) -> str:
         lines.append("missing_dom_ids:")
         for el_id, locs in res["missing_dom_ids"].items():
             lines.append(f"  #{el_id}: {format_locs(locs)}")
+    if res.get("doc_issues"):
+        lines.append("doc_issues:")
+        for item in res["doc_issues"]:
+            lines.append(f"  {item['file']}:{item['line']} `{item['token']}` (missing {item['kind']})")
 
     skipped = res.get("skipped")
     has_plugin_errors = any(item.get("severity") == "error" for item in res.get("plugin_findings") or ())

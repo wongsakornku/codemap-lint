@@ -1063,6 +1063,79 @@ def extract_api_calls_from_lines(
     return sorted(out, key=lambda call: call.line) if client_literals or http_wrappers else out
 
 
+def outline_js_hooks(
+    lines: list[str],
+    rel: str,
+    fp: str,
+    cache: FileCache,
+    api_prefixes: tuple[str, ...],
+    route_literals: LiteralPositions,
+) -> list[str]:
+    """Summarize requests and direct DOM listener registrations in this file."""
+    if not rel.endswith(".vue"):
+        # Lexer positions are relative to LF lines, including inside Unicode string literals.
+        lines = cache.read_text(fp).split("\n")
+    prefixes = (*api_prefixes, "/")
+    requests = [
+        call for call in extract_api_calls_from_lines(
+            lines, rel, fp, cache, prefixes, is_js_file=True, include_enclosing_fn=False,
+            route_literals=route_literals,
+        )
+        if call.via == "call" and call.method
+    ]
+    hooks: list[str] = []
+    linked: set[tuple[int, str | None, str]] = set()
+    if any("addEventListener" in line for line in lines):
+        js = JSSource("\n".join(lines)) if rel.endswith(".vue") else cache.read_js(fp)
+        for index, token in enumerate(js.tokens):
+            if token.text not in ("getElementById", "querySelector"):
+                continue
+            opening = js.call_opening(index + 1)
+            if opening < 0 or js.closes[opening] != opening + 2:
+                continue
+            selector = js.tokens[opening + 1].literal()
+            if not selector:
+                continue
+            if token.text == "getElementById":
+                selector = f"#{selector}"
+            if not re.fullmatch(r"#[A-Za-z][\w-]*", selector):
+                continue
+            after = js.closes[opening] + 1
+            if js.text(after) == "?":
+                after += 1
+            if js.words(after, after + 3) != (".", "addEventListener", "("):
+                continue
+            args = js.parts(after + 2)
+            if len(args) < 2 or not (event := js.literal(args[0])):
+                continue
+            start, end = args[1]
+            if end == start + 1 and is_identifier(js.text(start)):
+                hooks.append(f"{selector} -> {js.text(start)}()")
+                continue
+            if js.text(start) not in {"(", "async", "function"} and js.text(start + 1) != "=>":
+                continue
+            first, last = js.tokens[start], js.tokens[end - 1]
+            callback = lines[first.line - 1 : last.line]
+            callback[-1] = callback[-1][: last.column + len(last.text)]
+            callback[0] = callback[0][first.column :]
+            targets = [
+                call for call in extract_api_calls_from_lines(
+                    callback, rel, fp, cache, prefixes, is_js_file=False, include_enclosing_fn=False,
+                )
+                if call.via == "call" and call.method
+            ]
+            if not targets:
+                hooks.append(f"{selector} -> {event.literal()}")
+            for call in targets:
+                linked.add((first.line + call.line - 1, call.method, call.raw))
+                hooks.append(f"{selector} -> {call.method} {call.raw}")
+    hooks.extend(
+        f"-> {call.method} {call.raw}" for call in requests
+        if (call.line, call.method, call.raw) not in linked
+    )
+    return list(dict.fromkeys(hooks))
+
+
 def find_js_symbols(
     query: str,
     files: list[str],

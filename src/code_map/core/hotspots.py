@@ -38,63 +38,58 @@ def git_change_counts(root: Path, *, since_days: int = 90) -> dict[str, int]:
 
 def _run_git(root: Path, args: list[str]) -> subprocess.CompletedProcess[str] | None:
     try:
-        return subprocess.run(
+        proc = subprocess.run(
             ["git", "-C", str(root), *args],
             capture_output=True,
-            text=True,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
+    # Text mode translates carriage returns even inside NUL-delimited Git paths.
+    return subprocess.CompletedProcess(
+        proc.args, proc.returncode,
+        proc.stdout.decode("utf-8", errors="surrogateescape"),
+        proc.stderr.decode("utf-8", errors="surrogateescape"),
+    )
 
 
 def _parse_name_status(output: str) -> list[dict[str, str]]:
     entries: list[dict[str, str]] = []
-    for raw in output.splitlines():
-        line = raw.rstrip("\r\n")
-        if not line:
-            continue
-        parts = line.split("\t")
-        code = parts[0].strip()
-        if not code:
-            continue
-        status = code[0]
-        if status in ("R", "C") and len(parts) >= 3:
-            old_path = parts[1].replace("\\", "/")
-            new_path = parts[2].replace("\\", "/")
-            entries.append({"file": new_path, "status": status, "old_file": old_path})
-        elif len(parts) >= 2:
-            path = parts[1].replace("\\", "/")
-            entries.append({"file": path, "status": status})
+    fields = iter(output.split("\0"))
+    for code in fields:
+        if not code or not (path := next(fields, "")):
+            break
+        if code[0] in ("R", "C"):
+            if not (new_path := next(fields, "")):
+                break
+            entries.append({"file": new_path, "status": code[0], "old_file": path})
+        else:
+            entries.append({"file": path, "status": code[0]})
     return entries
 
 
 def _parse_porcelain(output: str, prefix: str) -> list[dict[str, str]]:
     entries: list[dict[str, str]] = []
-    for raw in output.splitlines():
-        line = raw.rstrip("\r\n")
+    fields = iter(output.split("\0"))
+    for line in fields:
         if len(line) < 4:
             continue
         xy = line[:2]
-        path_part = line[3:].replace("\\", "/")
+        path_part = line[3:]
+        old_file = next(fields, "") if "R" in xy or "C" in xy else ""
         if xy == "??" or "A" in xy:
             status = "A"
-            old_file = ""
-        elif "R" in xy and " -> " in path_part:
-            old_file, path_part = path_part.split(" -> ", 1)
-            status = "R"
+        elif old_file:
+            status = "R" if "R" in xy else "C"
         elif "D" in xy:
             status = "D"
-            old_file = ""
         else:
             status = "M"
-            old_file = ""
         if prefix:
             if not path_part.startswith(prefix):
                 continue
             path_part = path_part[len(prefix):]
-            if old_file and old_file.startswith(prefix):
-                old_file = old_file[len(prefix):]
+            old_file = old_file[len(prefix):] if old_file.startswith(prefix) else ""
         if not path_part:
             continue
         entry: dict[str, str] = {"file": path_part, "status": status}
@@ -122,7 +117,7 @@ def git_diff_files(root: Path, ref: str = "") -> dict[str, Any]:
     toplevel_proc = _run_git(root, ["rev-parse", "--show-toplevel"])
     prefix = ""
     if toplevel_proc is not None and toplevel_proc.returncode == 0:
-        git_root = Path(toplevel_proc.stdout.strip()).resolve()
+        git_root = Path(toplevel_proc.stdout.removesuffix("\n")).resolve()
         resolved_root = root.resolve()
         if resolved_root != git_root:
             try:
@@ -136,7 +131,7 @@ def git_diff_files(root: Path, ref: str = "") -> dict[str, Any]:
     if not ref:
         head_proc = _run_git(root, ["rev-parse", "--verify", "HEAD"])
         if head_proc is not None and head_proc.returncode == 0:
-            diff_proc = _run_git(root, ["-c", "core.quotepath=false", "diff", "--name-status", "--relative", "HEAD", "--"])
+            diff_proc = _run_git(root, ["diff", "--name-status", "-z", "--relative", "HEAD", "--"])
             if diff_proc is None or diff_proc.returncode != 0:
                 return {
                     "ref": "HEAD",
@@ -144,20 +139,19 @@ def git_diff_files(root: Path, ref: str = "") -> dict[str, Any]:
                     "reason": "invalid_git_ref",
                 }
             raw_entries.extend(_parse_name_status(diff_proc.stdout))
-            untracked_proc = _run_git(root, ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"])
+            untracked_proc = _run_git(root, ["ls-files", "-z", "--others", "--exclude-standard"])
             if untracked_proc is not None and untracked_proc.returncode == 0:
                 seen_paths = {entry["file"] for entry in raw_entries}
-                for raw in untracked_proc.stdout.splitlines():
-                    path = raw.strip().replace("\\", "/")
+                for path in untracked_proc.stdout.split("\0"):
                     if path and path not in seen_paths:
                         raw_entries.append({"file": path, "status": "A"})
                         seen_paths.add(path)
         else:
-            status_proc = _run_git(root, ["-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all"])
+            status_proc = _run_git(root, ["status", "--porcelain", "-z", "--untracked-files=all"])
             if status_proc is not None and status_proc.returncode == 0:
                 raw_entries.extend(_parse_porcelain(status_proc.stdout, prefix))
     else:
-        diff_proc = _run_git(root, ["-c", "core.quotepath=false", "diff", "--name-status", "--relative", ref, "--"])
+        diff_proc = _run_git(root, ["diff", "--name-status", "-z", "--relative", ref, "--"])
         if diff_proc is None or diff_proc.returncode != 0:
             return {
                 "ref": ref,
@@ -173,3 +167,11 @@ def git_diff_files(root: Path, ref: str = "") -> dict[str, Any]:
             dedup[path] = entry
     changed = [dedup[k] for k in sorted(dedup)]
     return {"ref": ref or "HEAD", "files": changed}
+
+
+def git_previous_text(root: Path, ref: str, path: str) -> str | None:
+    """Read a former project-relative file without changing the worktree."""
+    proc = _run_git(root, ["show", "--no-textconv", f"{ref}:./{path}"])
+    if proc is not None and proc.returncode == 0 and "\0" not in proc.stdout:
+        return proc.stdout.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+    return None

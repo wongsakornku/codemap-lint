@@ -106,16 +106,17 @@ class GoSource:
         tokens_append = tokens.append
         delims_get = _DELIMITERS.get
         token_cls = GoToken
-        count = source.count
+        find_nl = source.find
+        next_nl = find_nl("\n")
         stack: list[tuple[str, int]] = []
         stack_append = stack.append
         stack_pop = stack.pop
-        line, offset = 1, 0
+        line = 1
         for match in _TOKEN.finditer(source):
             start = match.start()
-            if start > offset:
-                line += count("\n", offset, start)
-            offset = start
+            while 0 <= next_nl < start:
+                line += 1
+                next_nl = find_nl("\n", next_nl + 1)
             if match.lastindex:
                 continue
             value = match[0]
@@ -161,7 +162,10 @@ class GoSource:
 
     def _imports(self) -> Iterator[GoImport]:
         for i, token in enumerate(self.tokens):
-            if token.text != "import":
+            text = token.text
+            if text in ("func", "type", "var", "const"):
+                break
+            if text != "import":
                 continue
             grouped = self.text(i + 1) == "("
             start = i + (2 if grouped else 1)
@@ -296,8 +300,9 @@ def _receiver_type(go: GoSource, start: int, end: int) -> str:
     return name
 
 
-def outline_go(lines: list[str]) -> list[OutlineItem]:
-    go = GoSource("\n".join(lines))
+def outline_go(lines: list[str], *, go: GoSource | None = None) -> list[OutlineItem]:
+    if go is None:
+        go = GoSource("\n".join(lines))
     return [
         OutlineItem(decl.kind, decl.name, go.tokens[decl.start].line, go.tokens[decl.end].line)
         for decl in go.declarations()

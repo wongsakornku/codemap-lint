@@ -37,6 +37,7 @@ from code_map.core.models import (
 from code_map.discovery import discover_files, find_nested_git_repos, is_robot_artifact, rel_path
 
 if TYPE_CHECKING:
+    from code_map.core.diff_scope import DiffScope
     from code_map.parsers.js_source import LiteralPositions
 
 MIN_QUERY_LEN = 3
@@ -48,6 +49,7 @@ ERROR_KEYS: tuple[str, ...] = (
     "cross_port_fetches",
     "missing_onclick_handlers",
     "missing_dom_ids",
+    "doc_issues",
 )
 
 INFO_KEYS: tuple[str, ...] = (
@@ -218,13 +220,17 @@ def _apply_outline_detail(
     detail: str,
     *,
     is_python: bool = False,
+    compact: bool = False,
 ) -> list[OutlineItem]:
     if detail == "structure":
         return items
     out: list[OutlineItem] = []
     for it in items:
-        if detail == "signatures" and it.kind not in _SIGNATURE_OUTLINE_KINDS:
-            continue
+        if detail == "signatures":
+            if compact and it.kind == "const":
+                continue
+            if not compact and it.kind not in _SIGNATURE_OUTLINE_KINDS:
+                continue
         if not is_python:
             sig = it.signature
             doc = it.doc
@@ -438,6 +444,29 @@ def _has_structured(res: dict[str, Any]) -> bool:
     ):
         return True
     return any(v for sec in ("js", "python", "java", "go", "rust", "robot") for k, v in (res.get(sec) or {}).items() if k != "truncated")
+
+
+def _outline_web_hook_rows(facts: LayerFacts) -> dict[str, list[str]]:
+    hooks: dict[str, set[str]] = {}
+    for route in facts.routes:
+        if route.file.endswith(".go"):
+            suffix = " [unresolved mount]" if route.mount_unresolved else ""
+            hooks.setdefault(route.file, set()).add(f"{route.method} {route.path}{suffix}")
+    for call in facts.api_calls:
+        if call.file.endswith(".templ") and call.via.startswith("hx-") and call.method:
+            hooks.setdefault(call.file, set()).add(f"{call.via} -> {call.method} {call.raw}")
+    return {file: sorted(rows) for file, rows in hooks.items()}
+
+
+def _outline_routes_by_file(routes: Sequence[RouteDef]) -> dict[str, tuple[RouteDef, ...]]:
+    by_file: dict[str, list[RouteDef]] = defaultdict(list)
+    for route in routes:
+        if route.file.endswith((".py", *JS_TS_EXTS)):
+            by_file[route.file].append(route)
+    return {
+        file: tuple(sorted(dict.fromkeys(entries), key=lambda route: (route.line, route.method, route.path)))
+        for file, entries in by_file.items()
+    }
 
 
 class CodeMapEngine:
@@ -930,35 +959,86 @@ class CodeMapEngine:
             result["scan_coverage"] = scan_cov
         return result
 
+    def _outline_web_hooks(self, paths: list[str], discovered: DiscoveredFiles | None = None) -> dict[str, list[str]]:
+        facts = LayerFacts()
+        if any(path.endswith(".go") for path in paths):
+            from code_map.frameworks.go_web import GoWebAdapter
+
+            discovered = discovered if discovered is not None else self._discover()
+            facts = GoWebAdapter().extract_facts(discovered, self.root, self.cache, self.config)
+        templates = [path for path in paths if path.endswith(".templ")]
+        if templates:
+            from code_map.parsers.html_templates import extract_html_facts
+
+            facts.merge(extract_html_facts(templates, self.root, self.cache, self.config, mode="find"))
+        return _outline_web_hook_rows(facts)
+
+    def _outline_project_routes(
+        self, paths: list[str], discovered: DiscoveredFiles | None = None,
+    ) -> dict[str, tuple[RouteDef, ...]]:
+        from code_map.frameworks.fastapi import FastAPIAdapter
+        from code_map.frameworks.node_web import NodeWebAdapter
+
+        has_python_routers = any(
+            path.endswith(".py") and "APIRouter" in self.cache.read_text(path) for path in paths
+        )
+        has_node_sources = any(path.endswith(JS_TS_EXTS) for path in paths)
+        if not (has_python_routers or has_node_sources):
+            return {}
+        discovered = discovered if discovered is not None else self._discover()
+        routes = []
+        if has_python_routers:
+            routes.extend(FastAPIAdapter().extract_facts(discovered, self.root, self.cache, self.config).routes)
+        if has_node_sources:
+            routes.extend(NodeWebAdapter().extract_facts(discovered, self.root, self.cache, self.config).routes)
+        return _outline_routes_by_file(routes)
+
     def _outline_file(
         self,
         abs_path: Path,
         *,
-        detail: str = "structure",
+        views: tuple[tuple[str, bool], ...],
         discovered: DiscoveredFiles | None = None,
-    ) -> dict[str, Any]:
+        web_hooks: dict[str, list[str]] | None = None,
+        routes: tuple[RouteDef, ...] = (),
+    ) -> list[dict[str, Any]]:
         rel = rel_path(abs_path, self.root)
         lines = self.cache.read_lines(str(abs_path))
         parser_fallback = False
-        is_python = False
-        if rel.endswith(".py"):
+        is_python = rel.endswith(".py")
+        compact_requested = any(compact for _, compact in views)
+        details = tuple(detail for detail, _ in views)
+        detailed = details[0]
+        items_by_view = None
+        route_literals: LiteralPositions = {}
+        if is_python:
             from code_map.parsers.python_ast import outline_python
 
-            is_python = True
-            items = outline_python(abs_path, self.cache, route_label_fn=_combined_route_label, detail=detail)
+            labels: dict[int, list[str]] = defaultdict(list)
+            for route in routes:
+                if route.handler_line:
+                    label = f"{route.method} {route.path}"
+                    if label not in labels[route.handler_line]:
+                        labels[route.handler_line].append(label)
+            items = outline_python(
+                abs_path, self.cache, route_label_fn=_combined_route_label, detail=detailed,
+                include_emits=compact_requested, include_signatures=compact_requested,
+                route_labels=labels,
+            )
         elif rel.endswith(ROBOT_EXTS):
             from code_map.parsers.robot import outline_robot
 
-            items = outline_robot(str(abs_path), self.cache, detail)
+            items_by_view = [outline_robot(str(abs_path), self.cache, detail) for detail in details]
         elif rel.endswith(".vue"):
             from code_map.parsers.typescript import outline_ts_react
             from code_map.parsers.vue_sfc import vue_script_lines
 
-            items = outline_ts_react(vue_script_lines(self.cache.read_text(str(abs_path))))
+            vue_lines = vue_script_lines(self.cache.read_text(str(abs_path)))
+            items = outline_ts_react(vue_lines)
         elif rel.endswith(HTML_EXTS + JSP_EXTS):
-            from code_map.parsers.html_templates import outline_html
+            from code_map.parsers.html_templates import outline_html_views
 
-            items = outline_html(lines, templ=rel.endswith(".templ"), detail=detail)
+            items_by_view = outline_html_views(lines, templ=rel.endswith(".templ"), details=details)
         elif rel.endswith(TS_EXTS):
             from code_map.frameworks.nextjs import nextjs_route_path
             from code_map.frameworks.node_web import (
@@ -972,8 +1052,10 @@ class CodeMapEngine:
             items = outline_ts_react(lines, route_path=rpath)
             if not rpath:
                 src = self.cache.read_text(str(abs_path))
-                if _maybe_imports_framework(src) or _maybe_raw_http_server(src):
-                    items.extend(outline_node_routes(rel, src, self.cache.read_js(str(abs_path))))
+                if routes or _maybe_imports_framework(src) or _maybe_raw_http_server(src):
+                    items.extend(outline_node_routes(
+                        rel, src, self.cache.read_js(str(abs_path)), route_literals, resolved=routes,
+                    ))
                     items.sort(key=lambda item: item.start_line)
         elif rel.endswith(JVM_EXTS):
             from code_map.parsers.java_spring import (
@@ -994,19 +1076,19 @@ class CodeMapEngine:
         elif rel.endswith(".go"):
             from code_map.parsers.go_lang import outline_go
 
-            items = outline_go(lines)
+            items = outline_go(lines, go=self.cache.read_go(str(abs_path)))
         elif rel.endswith(".rs"):
             from code_map.parsers.rust_lang import outline_rust
 
-            items = outline_rust(lines)
+            items = outline_rust(lines, rs=self.cache.read_rust(str(abs_path)))
         elif rel.endswith(".sql"):
             from code_map.parsers.sql import outline_sql
 
             items = outline_sql(self.cache.read_text(str(abs_path)))
         elif rel.endswith(".css"):
-            from code_map.parsers.css import outline_css
+            from code_map.parsers.css import outline_css_views
 
-            items = outline_css(lines, detail=detail)
+            items_by_view = outline_css_views(lines, details=details)
         else:
             from code_map.frameworks.nextjs import nextjs_route_path
             from code_map.frameworks.node_web import (
@@ -1025,18 +1107,38 @@ class CodeMapEngine:
 
                 items = outline_js(lines)
                 src = self.cache.read_text(str(abs_path))
-                if _maybe_imports_framework(src) or _maybe_raw_http_server(src):
-                    items.extend(outline_node_routes(rel, src, self.cache.read_js(str(abs_path))))
+                if routes or _maybe_imports_framework(src) or _maybe_raw_http_server(src):
+                    items.extend(outline_node_routes(
+                        rel, src, self.cache.read_js(str(abs_path)), route_literals, resolved=routes,
+                    ))
                     items.sort(key=lambda item: item.start_line)
             parser_fallback = not rpath and not rel.endswith(JS_EXTS)
-        if not rel.endswith(ROBOT_EXTS) and not rel.endswith(".css"):
-            items = _apply_outline_detail(items, lines, detail, is_python=is_python)
-        return {
-            "file": rel,
-            "total_lines": len(lines),
-            "items": [it.to_dict() for it in items],
-            **({"parser_fallback": "javascript"} if parser_fallback else {}),
-        }
+        if items_by_view is None:
+            items_by_view = [items] * len(views)
+
+        results = []
+        for (detail, compact), view_items in zip(views, items_by_view, strict=True):
+            if not rel.endswith((*ROBOT_EXTS, ".css")):
+                view_items = _apply_outline_detail(view_items, lines, detail, is_python=is_python, compact=compact)
+                if is_python and detail == "structure" and compact_requested:
+                    view_items = [replace(item, signature="", emits=()) for item in view_items]
+            result = {
+                "file": rel,
+                "total_lines": len(lines),
+                "items": [item.to_dict() for item in view_items],
+                **({"parser_fallback": "javascript"} if parser_fallback else {}),
+            }
+            if compact and rel.endswith((*JS_TS_EXTS, ".vue")):
+                from code_map.parsers.javascript import outline_js_hooks
+
+                result["hooks"] = outline_js_hooks(
+                    vue_lines if rel.endswith(".vue") else lines,
+                    rel, str(abs_path), self.cache, self.config.api_prefixes, route_literals,
+                )
+            if compact and web_hooks and rel in web_hooks:
+                result["hooks"] = web_hooks[rel]
+            results.append(result)
+        return results
 
     def outline(
         self,
@@ -1044,22 +1146,42 @@ class CodeMapEngine:
         *,
         detail: str = "structure",
         limit: int = DEFAULT_OUTPUT_LIMIT,
+        compact: bool = False,
+        scope: DiffScope | None = None,
     ) -> dict[str, Any]:
         """Return compact structural outline (symbols + line ranges) for a file or directory."""
-        if detail not in OUTLINE_DETAILS:
-            raise ValueError(f"unsupported outline detail: {detail!r}")
+        return self.outline_views(filepath, views=((detail, compact),), limit=limit, scope=scope)[0]
+
+    def outline_views(
+        self,
+        filepath: str,
+        *,
+        views: tuple[tuple[str, bool], ...],
+        limit: int,
+        scope: DiffScope | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build detailed and compact results from the same discovery and file outlines."""
+        for detail, _ in views:
+            if detail not in OUTLINE_DETAILS:
+                raise ValueError(f"unsupported outline detail: {detail!r}")
+        views = tuple(("signatures" if compact else detail, compact) for detail, compact in views)
         self.cache.clear()
+        compact_requested = any(compact for _, compact in views)
         p = Path(filepath)
         abs_path = p if p.is_absolute() else self.root / filepath
+        if scope is not None:
+            return self._outline_changes(abs_path, scope, views=views, limit=limit)
         if abs_path.is_file():
             if is_robot_artifact(abs_path):
-                return {
+                return [{
                     "file": rel_path(abs_path, self.root),
                     "total_lines": 0,
                     "items": [],
                     "skipped": "generated_robot_output",
-                }
-            return self._outline_file(abs_path, detail=detail)
+                }] * len(views)
+            hooks = self._outline_web_hooks([str(abs_path)]) if compact_requested else None
+            routes = self._outline_project_routes([str(abs_path)])
+            return self._outline_file(abs_path, views=views, web_hooks=hooks, routes=routes.get(rel_path(abs_path, self.root), ()))
         if abs_path.is_dir():
             abs_dir = abs_path.resolve()
             discovered = self._discover()
@@ -1091,26 +1213,96 @@ class CodeMapEngine:
                         seen.add(fp)
                         candidates.append(fp)
             candidates.sort(key=lambda fp: rel_path(fp, self.root))
-            outlined: list[dict[str, Any]] = []
+            hooks = self._outline_web_hooks(candidates, discovered) if compact_requested else None
+            routes = self._outline_project_routes(candidates, discovered)
+            outlined = [[] for _ in views]
             for fp in candidates:
-                entry = self._outline_file(Path(fp), detail=detail, discovered=discovered)
-                if entry["items"]:
-                    outlined.append(entry)
-            shown = outlined[:limit] if limit else outlined
+                entries = self._outline_file(
+                    Path(fp), views=views, discovered=discovered, web_hooks=hooks,
+                    routes=routes.get(rel_path(fp, self.root), ()),
+                )
+                for files, entry in zip(outlined, entries, strict=True):
+                    if entry["items"] or entry.get("hooks"):
+                        files.append(entry)
             rel_dir = "." if abs_dir == self.root else rel_path(abs_dir, self.root)
-            result: dict[str, Any] = {
-                "directory": rel_dir,
-                "detail": detail,
-                "files_scanned": len(candidates),
-                "total_files": len(outlined),
-                "files": shown,
-            }
-            if len(shown) < len(outlined):
-                result["truncated"] = len(outlined) - len(shown)
-            return result
-        return {"file": filepath, "error": "not found", "items": []}
+            results = []
+            for (detail, _), files in zip(views, outlined, strict=True):
+                shown = files[:limit] if limit else files
+                result = {
+                    "directory": rel_dir,
+                    "detail": detail,
+                    "files_scanned": len(candidates),
+                    "total_files": len(files),
+                    "files": shown,
+                }
+                if len(shown) < len(files):
+                    result["truncated"] = len(files) - len(shown)
+                results.append(result)
+            return results
+        return [{"file": filepath, "error": "not found", "items": []}] * len(views)
 
-    def check(self, *, min_confidence: str = "low", hotspots: bool = False) -> dict[str, Any]:
+    def _outline_changes(
+        self, target: Path, scope: DiffScope, *, views: tuple[tuple[str, bool], ...], limit: int,
+    ) -> list[dict[str, Any]]:
+        from code_map.core.diff_scope import DiffScope, outline_counterparts
+
+        target = target.resolve()
+        if not target.is_relative_to(self.root):
+            return [{"file": str(target), "error": "outside project root", "items": []}] * len(views)
+        entries = [
+            entry for entry in scope.entries
+            if any((self.root / entry[key]).is_relative_to(target) for key in ("file", "old_file") if key in entry)
+        ]
+        if not entries and not target.exists():
+            return [{"file": rel_path(target, self.root), "error": "not found", "items": []}] * len(views)
+        changed = {entry["file"] for entry in entries}
+        related: set[str] = set()
+        hooks = None
+        routes = {}
+        if changed:
+            discovered = self._discover()
+            live = self._collect_facts(discovered)
+            routes = _outline_routes_by_file(live.routes)
+            if any(compact for _, compact in views):
+                hooks = _outline_web_hook_rows(live)
+            related = outline_counterparts(self, DiffScope(scope.ref, entries), discovered, live)
+        else:
+            discovered = None
+        visible = sorted(related)[:limit] if limit else sorted(related)
+        outlined = [[] for _ in views]
+        outline_exts = (".py", ".go", ".rs", ".sql", ".css", ".vue", *JS_TS_EXTS, *HTML_EXTS, *JSP_EXTS,
+                        *JVM_EXTS, *ROBOT_EXTS)
+        for rel in [*sorted(changed), *visible]:
+            path = self.root / rel
+            if (not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(self.root)
+                and rel.endswith(outline_exts) and not is_robot_artifact(path)
+                and (not self.config.max_file_bytes or path.stat().st_size <= self.config.max_file_bytes)):
+                entries = self._outline_file(path, views=views, discovered=discovered, web_hooks=hooks, routes=routes.get(rel, ()))
+            else:
+                entry: dict[str, Any] = {"file": rel, "items": [], "total_lines": 0}
+                if not path.exists():
+                    entry["deleted"] = True
+                entries = [entry] * len(views)
+            for files, entry in zip(outlined, entries, strict=True):
+                files.append(entry)
+        results = []
+        for (detail, _), files in zip(views, outlined, strict=True):
+            result = {
+                "directory": "." if target == self.root else rel_path(target, self.root),
+                "detail": detail,
+                "files_scanned": len(files),
+                "total_files": len(changed) + len(related),
+                "files": files,
+            }
+            if len(related) > len(visible):
+                result["truncated"] = len(related) - len(visible)
+            results.append(result)
+        return results
+
+    def check(
+        self, *, min_confidence: str = "low", hotspots: bool = False, include_scan_count: bool = False,
+        scope: DiffScope | None = None,
+    ) -> dict[str, Any]:
         """Run all cross-layer contract checks."""
         from code_map.checkers.config_env import check_config_and_env
         from code_map.checkers.wiring import check_wiring
@@ -1207,6 +1399,12 @@ class CodeMapEngine:
         )
         if scan_cov["status"] != "complete":
             out["scan_coverage"] = scan_cov
+        if include_scan_count:
+            out["files_scanned"] = scan_cov["files_scanned"]
+        if scope is not None:
+            from code_map.core.diff_scope import scope_check
+
+            scope_check(self, scope, discovered, facts, out)
         return out
 
     def diff(
@@ -1620,7 +1818,7 @@ class CodeMapEngine:
             cache_entries = sum(
                 1 for path in cache_path.iterdir()
                 if path.name.startswith(
-                    ("js-", "go-", "facts-", "py-env-", "py-http-", "py-call-sites-", "win-js-", "win-html-", "html-")
+                    ("js-", "go-", "rust-", "facts-", "py-env-", "py-http-", "py-call-sites-", "win-js-", "win-html-", "html-")
                 )
                 and path.suffix == ".json"
             )

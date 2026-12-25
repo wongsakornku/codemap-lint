@@ -139,6 +139,12 @@ def _go_template_includes(src: str) -> Iterator[tuple[str, str, int]]:
 
 
 def outline_html(lines: list[str], *, templ: bool = False, detail: str = "structure") -> list[OutlineItem]:
+    return outline_html_views(lines, templ=templ, details=(detail,))[0]
+
+
+def outline_html_views(
+    lines: list[str], *, templ: bool, details: tuple[str, ...],
+) -> list[list[OutlineItem]]:
     """Extract <style>/<script> blocks, Jinja2 includes/extends, landmark DOM ids, and inline JS defs."""
     items: list[OutlineItem] = []
     dom_candidates: list[tuple[str, str, int]] = []
@@ -262,15 +268,7 @@ def outline_html(lines: list[str], *, templ: bool = False, detail: str = "struct
         _scan_tag_text(scan_visible, i + 1)
         i += 1
 
-    include_all_ids = detail == "docs" or len(dom_candidates) <= _HTML_SMALL_ID_LIMIT
-    for tag_lower, dom_id, id_lineno in dom_candidates:
-        if (
-            include_all_ids
-            or tag_lower in _HTML_LANDMARK_TAGS
-            or (tag_lower not in _HTML_INLINE_LEAF_TAGS and _HTML_LANDMARK_ID_RE.search(dom_id))
-        ):
-            items.append(OutlineItem("dom", f"#{dom_id}", id_lineno, id_lineno))
-
+    common_items, items = items, []
     src = "\n".join(lines)
     items.extend(OutlineItem(kind, target, line, line) for kind, target, line in _go_template_includes(src))
     if templ:
@@ -282,8 +280,21 @@ def outline_html(lines: list[str], *, templ: bool = False, detail: str = "struct
             body = go.closes.get(i + 2, i + 2) + 1
             if go.text(body) == "{" and body in go.closes:
                 items.append(OutlineItem("templ", name, token.line, go.tokens[go.closes[body]].line))
-    items.sort(key=lambda item: item.start_line)
-    return items
+    views = []
+    for detail in details:
+        view = common_items.copy()
+        include_all_ids = detail == "docs" or len(dom_candidates) <= _HTML_SMALL_ID_LIMIT
+        for tag_lower, dom_id, id_lineno in dom_candidates:
+            if (
+                include_all_ids
+                or tag_lower in _HTML_LANDMARK_TAGS
+                or (tag_lower not in _HTML_INLINE_LEAF_TAGS and _HTML_LANDMARK_ID_RE.search(dom_id))
+            ):
+                view.append(OutlineItem("dom", f"#{dom_id}", id_lineno, id_lineno))
+        view.extend(items)
+        view.sort(key=lambda item: item.start_line)
+        views.append(view)
+    return views
 
 
 _INLINE_CALL_RE = re.compile(r"\b(?:fetch|api|EventSource)\s*\(")

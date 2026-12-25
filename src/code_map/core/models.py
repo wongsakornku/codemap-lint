@@ -75,6 +75,7 @@ class OutlineItem:
     operators: tuple[dict[str, Any], ...] = ()
     signature: str = ""
     doc: str = ""
+    emits: tuple[str, ...] = ()
 
     @property
     def lines(self) -> str:
@@ -94,6 +95,8 @@ class OutlineItem:
             out["signature"] = self.signature
         if self.doc:
             out["doc"] = self.doc
+        if self.emits:
+            out["emits"] = list(self.emits)
         return out
 
 

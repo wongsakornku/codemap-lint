@@ -125,20 +125,61 @@ def _aliases_for(node: GraphNode) -> tuple[str, ...]:
     return tuple(dict.fromkeys(a for a in out if a))
 
 
+_PY_LEAF_NODES = frozenset({
+    ast.Name, ast.Constant, ast.Load, ast.Store, ast.Del, ast.arg, ast.alias,
+    ast.Pass, ast.Break, ast.Continue, ast.Import, ast.ImportFrom,
+    ast.Global, ast.Nonlocal,
+    ast.Add, ast.Sub, ast.Mult, ast.MatMult, ast.Div, ast.Mod, ast.Pow,
+    ast.LShift, ast.RShift, ast.BitOr, ast.BitXor, ast.BitAnd, ast.FloorDiv,
+    ast.Invert, ast.Not, ast.UAdd, ast.USub, ast.And, ast.Or,
+    ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+    ast.Is, ast.IsNot, ast.In, ast.NotIn,
+})
+
+
 def _py_callees(fn_node: ast.AST) -> list[tuple[str, int]]:
     out: list[tuple[str, int]] = []
-    stack = list(ast.iter_child_nodes(fn_node))
+    out_append = out.append
+    leaf_nodes = _PY_LEAF_NODES
+    nested_defs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    call_cls = ast.Call
+    name_cls = ast.Name
+    attr_cls = ast.Attribute
+    list_cls = list
+    ast_cls = ast.AST
+    stack: list[ast.AST] = []
+    stack_append = stack.append
+    stack_pop = stack.pop
+    for fname in fn_node._fields:
+        child = getattr(fn_node, fname, None)
+        ct = type(child)
+        if ct is list_cls:
+            for item in child:
+                if type(item) not in leaf_nodes and isinstance(item, ast_cls):
+                    stack_append(item)
+        elif ct not in leaf_nodes and isinstance(child, ast_cls):
+            stack_append(child)
     while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        node = stack_pop()
+        t = type(node)
+        if t in nested_defs:
             continue
-        if isinstance(node, ast.Call):
+        if t is call_cls:
             func = node.func
-            if isinstance(func, ast.Name):
-                out.append((func.id, node.lineno))
-            elif isinstance(func, ast.Attribute):
-                out.append((func.attr, node.lineno))
-        stack.extend(ast.iter_child_nodes(node))
+            ft = type(func)
+            if ft is name_cls:
+                out_append((func.id, node.lineno))
+            elif ft is attr_cls:
+                out_append((func.attr, node.lineno))
+        for fname in node._fields:
+            child = getattr(node, fname, None)
+            ct = type(child)
+            if ct is list_cls:
+                for item in child:
+                    if type(item) not in leaf_nodes and isinstance(item, ast_cls):
+                        stack_append(item)
+            elif ct not in leaf_nodes and isinstance(child, ast_cls):
+                stack_append(child)
     return out
 
 
@@ -152,39 +193,55 @@ def _index_python(
     name_to_nodes: dict[str, list[str]] = defaultdict(list)
     file_defs: dict[str, dict[str, str]] = defaultdict(dict)
     pending_calls: list[tuple[str, str, str, int]] = []
-
-    class _Walker(ast.NodeVisitor):
-        def __init__(self, rel: str) -> None:
-            self.rel = rel
-            self.cls_stack: list[str] = []
-
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            self.cls_stack.append(node.name)
-            self.generic_visit(node)
-            self.cls_stack.pop()
-
-        def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            rel = self.rel
-            qual = f"{self.cls_stack[-1]}.{node.name}" if self.cls_stack else node.name
-            nid = f"py:{rel}:{qual}"
-            graph.add_node(GraphNode(id=nid, kind="py_fn", label=qual, file=rel, line=node.lineno))
-            loc_to_node[(rel, node.lineno)] = nid
-            name_to_nodes[node.name].append(nid)
-            if qual != node.name:
-                name_to_nodes[qual].append(nid)
-            file_defs[rel][node.name] = nid
-            file_defs[rel][qual] = nid
-            for callee_name, lineno in _py_callees(node):
-                pending_calls.append((nid, rel, callee_name, lineno))
-
-        visit_FunctionDef = _visit_fn
-        visit_AsyncFunctionDef = _visit_fn
+    cls_def = ast.ClassDef
+    fn_defs = (ast.FunctionDef, ast.AsyncFunctionDef)
+    suite_attrs = ("body", "orelse", "finalbody")
+    add_node = graph.add_node
 
     for fp in py_files:
         tree = cache.parse_ast(fp)
-        if tree is None:
+        if tree is None or type(tree) is not ast.Module:
             continue
-        _Walker(rel_path(fp, root)).visit(tree)
+        rel = rel_path(fp, root)
+        fdefs = file_defs[rel]
+        stack: list[tuple[ast.AST, str]] = [(stmt, "") for stmt in reversed(tree.body)]
+        stack_pop = stack.pop
+        stack_append = stack.append
+        while stack:
+            node, cls_ctx = stack_pop()
+            t = type(node)
+            if t is cls_def:
+                for stmt in reversed(node.body):
+                    stack_append((stmt, node.name))
+                continue
+            if t in fn_defs:
+                qual = f"{cls_ctx}.{node.name}" if cls_ctx else node.name
+                nid = f"py:{rel}:{qual}"
+                add_node(GraphNode(id=nid, kind="py_fn", label=qual, file=rel, line=node.lineno))
+                loc_to_node[(rel, node.lineno)] = nid
+                name_to_nodes[node.name].append(nid)
+                if qual != node.name:
+                    name_to_nodes[qual].append(nid)
+                fdefs[node.name] = nid
+                fdefs[qual] = nid
+                for callee_name, lineno in _py_callees(node):
+                    pending_calls.append((nid, rel, callee_name, lineno))
+                continue
+            for attr in suite_attrs:
+                suite = getattr(node, attr, None)
+                if suite:
+                    for stmt in reversed(suite):
+                        stack_append((stmt, cls_ctx))
+            handlers = getattr(node, "handlers", None)
+            if handlers:
+                for handler in reversed(handlers):
+                    for stmt in reversed(handler.body):
+                        stack_append((stmt, cls_ctx))
+            cases = getattr(node, "cases", None)
+            if cases:
+                for case in reversed(cases):
+                    for stmt in reversed(case.body):
+                        stack_append((stmt, cls_ctx))
 
     for src_id, rel, callee_name, lineno in pending_calls:
         target = file_defs.get(rel, {}).get(callee_name)

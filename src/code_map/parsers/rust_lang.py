@@ -149,200 +149,86 @@ class RustUse(NamedTuple):
     line: int
 
 
+_RUST_TOKEN_RE = re.compile(
+    r"(?P<comment>//[^\n]*)"
+    r"|(?P<block>/\*)"
+    r'|(?P<raw>(?:[bc])?r#*")'
+    r'|(?P<str>(?:[bc])?"(?:\\[\s\S]|[^"\\])*(?:"|\Z))'
+    r"|b?'(?:\\[\s\S](?:\\[\s\S]|[^'\\\n])*'|[^'\\\n]')"
+    r"|'[A-Za-z_][A-Za-z0-9_]*"
+    r"|r#[A-Za-z_][A-Za-z0-9_]*"
+    r"|[A-Za-z_][A-Za-z0-9_]*"
+    r"|[0-9](?:[A-Za-z0-9_]|\.(?!\.))*"
+    r"|::|->|=>"
+    r"|[^ \t\r\n]"
+)
+
+
 def _tokenize_rust(source: str) -> tuple[list[RustToken], dict[int, int]]:
     tokens: list[RustToken] = []
     closes: dict[int, int] = {}
     stack: list[tuple[str, int]] = []
     tokens_append = tokens.append
+    delims_get = _DELIMITERS.get
+    stack_append = stack.append
+    stack_pop = stack.pop
+    token_cls = RustToken
+    finditer = _RUST_TOKEN_RE.finditer
+    find = source.find
+    next_nl = find("\n")
     n = len(source)
-    i = 0
     line = 1
+    pos = 0
 
-    def _scan_raw_string(prefix_len: int) -> int | None:
-        j = i + prefix_len
-        hashes = 0
-        while j < n and source[j] == "#":
-            hashes += 1
-            j += 1
-        if j >= n or source[j] != '"':
-            return None
-        j += 1
-        closing = '"' + ("#" * hashes)
-        end = source.find(closing, j)
-        if end == -1:
-            return n
-        return end + len(closing)
-
-    def _scan_normal_string(start_quote: int) -> int:
-        j = start_quote + 1
-        while j < n:
-            c = source[j]
-            if c == "\\" and j + 1 < n:
-                j += 2
+    while pos < n:
+        restarted = False
+        for match in finditer(source, pos):
+            kind = match.lastgroup
+            if kind == "comment":
                 continue
-            if c == '"':
-                return j + 1
-            j += 1
-        return n
-
-    def _scan_char_literal(start_quote: int) -> int | None:
-        j = start_quote + 1
-        if j >= n or source[j] == "\n":
-            return None
-        if source[j] == "\\":
-            k = j + 1
-            while k < n and source[k] not in ("\n", "'"):
-                if source[k] == "\\" and k + 1 < n:
-                    k += 2
-                    continue
-                k += 1
-            if k < n and source[k] == "'":
-                return k + 1
-            return None
-        if j + 1 < n and source[j + 1] == "'":
-            return j + 2
-        return None
-
-    while i < n:
-        ch = source[i]
-        # Whitespace
-        if ch in " \t\r":
-            i += 1
-            continue
-        if ch == "\n":
-            line += 1
-            i += 1
-            continue
-
-        # Comments (including nested block comments)
-        if ch == "/" and i + 1 < n:
-            nxt = source[i + 1]
-            if nxt == "/":
-                end = source.find("\n", i + 2)
-                i = n if end == -1 else end
-                continue
-            if nxt == "*":
+            start = match.start()
+            while 0 <= next_nl < start:
+                line += 1
+                next_nl = find("\n", next_nl + 1)
+            if kind == "block":
                 depth = 1
-                j = i + 2
+                j = match.end()
                 while j < n and depth > 0:
-                    c = source[j]
-                    if c == "\n":
-                        line += 1
-                        j += 1
-                    elif c == "/" and j + 1 < n and source[j + 1] == "*":
+                    next_open = find("/*", j)
+                    next_close = find("*/", j)
+                    if next_close == -1:
+                        j = n
+                        break
+                    if next_open != -1 and next_open < next_close:
                         depth += 1
-                        j += 2
-                    elif c == "*" and j + 1 < n and source[j + 1] == "/":
-                        depth -= 1
-                        j += 2
+                        j = next_open + 2
                     else:
-                        j += 1
-                i = j
-                continue
-
-        # Raw / byte / c-string literals
-        if ch in ("b", "c") and i + 1 < n and source[i + 1] == "r":
-            # Check raw byte/c string: br"...", br#"...", cr"...", cr#"..."
-            end = _scan_raw_string(2)
-            if end is not None:
-                tok = source[i:end]
-                tokens_append(RustToken(tok, line))
-                line += tok.count("\n")
-                i = end
-                continue
-        if ch in ("b", "c") and i + 1 < n and source[i + 1] == '"':
-            end = _scan_normal_string(i + 1)
-            tok = source[i:end]
-            tokens_append(RustToken(tok, line))
-            line += tok.count("\n")
-            i = end
-            continue
-        if ch == "b" and i + 1 < n and source[i + 1] == "'":
-            end = _scan_char_literal(i + 1)
-            if end is not None:
-                tokens_append(RustToken(source[i:end], line))
-                i = end
-                continue
-        if ch == "r":
-            end = _scan_raw_string(1)
-            if end is not None:
-                tok = source[i:end]
-                tokens_append(RustToken(tok, line))
-                line += tok.count("\n")
-                i = end
-                continue
-            # Raw identifier r#ident (must NOT be followed by '"' or '#')
-            if i + 2 < n and source[i + 1] == "#" and _is_ident_start(source[i + 2]):
-                j = i + 3
-                while j < n and _is_ident_part(source[j]):
-                    j += 1
-                tokens_append(RustToken(source[i:j], line))
-                i = j
-                continue
-
-        # Normal string literal
-        if ch == '"':
-            end = _scan_normal_string(i)
-            tok = source[i:end]
-            tokens_append(RustToken(tok, line))
-            line += tok.count("\n")
-            i = end
-            continue
-
-        # Char literal vs lifetime
-        if ch == "'":
-            end = _scan_char_literal(i)
-            if end is not None:
-                tokens_append(RustToken(source[i:end], line))
-                i = end
-                continue
-            if i + 1 < n and _is_ident_start(source[i + 1]):
-                j = i + 2
-                while j < n and _is_ident_part(source[j]):
-                    j += 1
-                tokens_append(RustToken(source[i:j], line))
-                i = j
-                continue
-            tokens_append(RustToken("'", line))
-            i += 1
-            continue
-
-        # Identifiers / keywords
-        if _is_ident_start(ch):
-            j = i + 1
-            while j < n and _is_ident_part(source[j]):
-                j += 1
-            tokens_append(RustToken(source[i:j], line))
-            i = j
-            continue
-
-        # Numbers
-        if "0" <= ch <= "9":
-            j = i + 1
-            while j < n and (_is_ident_part(source[j]) or source[j] == "."):
-                if source[j] == "." and j + 1 < n and source[j + 1] == ".":
-                    break
-                j += 1
-            tokens_append(RustToken(source[i:j], line))
-            i = j
-            continue
-
-        # Multi-character operators
-        if i + 1 < n:
-            pair = source[i : i + 2]
-            if pair in ("::", "->", "=>"):
-                tokens_append(RustToken(pair, line))
-                i += 2
-                continue
-
-        # Delimiters and single-char punctuation
-        if ch in _DELIMITERS:
-            stack.append((_DELIMITERS[ch], len(tokens)))
-        elif stack and stack[-1][0] == ch:
-            _, open_idx = stack.pop()
-            closes[open_idx] = len(tokens)
-        tokens_append(RustToken(ch, line))
-        i += 1
+                        depth -= 1
+                        j = next_close + 2
+                pos = j
+                restarted = True
+                break
+            if kind == "raw":
+                raw_prefix = match[0]
+                hashes = raw_prefix.count("#")
+                closing = '"' + ("#" * hashes)
+                end = find(closing, match.end())
+                end = n if end == -1 else end + len(closing)
+                tokens_append(token_cls(source[start:end], line))
+                pos = end
+                restarted = True
+                break
+            value = match[0]
+            index = len(tokens)
+            tokens_append(token_cls(value, line))
+            if kind is None:
+                closer = delims_get(value)
+                if closer is not None:
+                    stack_append((closer, index))
+                elif stack and value == stack[-1][0]:
+                    closes[stack_pop()[1]] = index
+        if not restarted:
+            break
 
     return tokens, closes
 
@@ -350,6 +236,12 @@ def _tokenize_rust(source: str) -> tuple[list[RustToken], dict[int, int]]:
 class RustSource:
     def __init__(self, source: str) -> None:
         self.tokens, self.closes = _tokenize_rust(source)
+
+    @classmethod
+    def from_tokens(cls, tokens: list[RustToken], closes: dict[int, int]) -> RustSource:
+        rs = cls.__new__(cls)
+        rs.tokens, rs.closes = tokens, closes
+        return rs
 
     def text(self, index: int) -> str:
         if 0 <= index < len(self.tokens):
@@ -418,64 +310,73 @@ class RustSource:
 
     def _find_block_or_semi(self, idx: int, stop: int) -> tuple[int | None, int]:
         """Scan forward from idx to the first top-level '{' or ';'. Returns (brace_idx_or_None, end_idx)."""
+        tokens = self.tokens
+        closes = self.closes
+        limit = min(stop, len(tokens))
         i = idx
-        while i < stop:
-            t = self.text(i)
+        while i < limit:
+            t = tokens[i].text
             if t == "{":
-                return i, self.closes.get(i, i)
+                return i, closes.get(i, i)
             if t == ";":
                 return None, i
-            if t in ("(", "[") and i in self.closes:
-                i = self.closes[i] + 1
+            if t in ("(", "[") and i in closes:
+                i = closes[i] + 1
                 continue
             i += 1
-        return None, min(stop - 1, len(self.tokens) - 1) if stop > 0 else 0
+        return None, min(stop - 1, len(tokens) - 1) if stop > 0 else 0
 
     def _parse_type_name(self, idx: int, stop: int) -> tuple[str, int, int]:
         """Parse a possibly qualified type name (e.g., foo::Bar<T>) returning (base_name, name_idx, next_idx)."""
+        tokens = self.tokens
+        limit = min(stop, len(tokens))
         i = idx
         last_name = ""
         last_name_idx = idx
-        while i < stop:
-            t = self.text(i)
+        while i < limit:
+            t = tokens[i].text
             if t == "&":
                 i += 1
-                if i < stop and self.text(i).startswith("'"):
+                if i < limit and tokens[i].text.startswith("'"):
                     i += 1
-                if i < stop and self.text(i) == "mut":
+                if i < limit and tokens[i].text == "mut":
                     i += 1
                 continue
             if t in ("crate", "super", "self") or is_rust_identifier(t):
                 last_name = t
                 last_name_idx = i
                 i += 1
-                if i < stop and self.text(i) == "::":
+                if i < limit and tokens[i].text == "::":
                     i += 1
                     continue
-                if i < stop and self.text(i) == "<":
+                if i < limit and tokens[i].text == "<":
                     i = self._skip_generics(i, stop)
                 break
             break
         return last_name, last_name_idx, i
 
     def _skip_prefixes(self, idx: int, stop: int) -> int:
+        tokens = self.tokens
+        closes = self.closes
+        limit = min(stop, len(tokens))
         i = idx
-        while i < stop:
-            t = self.text(i)
-            if t == "#" and i + 1 < stop:
-                if self.text(i + 1) == "[" and (i + 1) in self.closes:
-                    i = self.closes[i + 1] + 1
+        while i < limit:
+            t = tokens[i].text
+            if t == "#" and i + 1 < limit:
+                nxt = tokens[i + 1].text
+                if nxt == "[" and (i + 1) in closes:
+                    i = closes[i + 1] + 1
                     continue
-                if self.text(i + 1) == "!" and i + 2 < stop and self.text(i + 2) == "[" and (i + 2) in self.closes:
-                    i = self.closes[i + 2] + 1
+                if nxt == "!" and i + 2 < limit and tokens[i + 2].text == "[" and (i + 2) in closes:
+                    i = closes[i + 2] + 1
                     continue
             if t == "pub":
                 i += 1
-                if i < stop and self.text(i) == "(" and i in self.closes:
-                    i = self.closes[i] + 1
+                if i < limit and tokens[i].text == "(" and i in closes:
+                    i = closes[i] + 1
                 continue
             if t == "const":
-                if i + 1 < stop and self.text(i + 1) in ("fn", "unsafe"):
+                if i + 1 < limit and tokens[i + 1].text in ("fn", "unsafe"):
                     i += 1
                     continue
                 break
@@ -484,7 +385,7 @@ class RustSource:
                 continue
             if t == "extern":
                 i += 1
-                if i < stop and self.tokens[i].string() is not None:
+                if i < limit and tokens[i].string() is not None:
                     i += 1
                 continue
             break
@@ -494,46 +395,49 @@ class RustSource:
         yield from self._scan_decls(0, len(self.tokens), owner=None)
 
     def _scan_decls(self, start: int, stop: int, owner: str | None) -> Iterator[RustDeclaration]:
+        tokens = self.tokens
+        closes = self.closes
+        limit = min(stop, len(tokens))
         i = start
-        while i < stop:
+        while i < limit:
             decl_start = i
-            j = self._skip_prefixes(i, stop)
-            if j >= stop:
+            j = self._skip_prefixes(i, limit)
+            if j >= limit:
                 break
-            tok = self.text(j)
+            tok = tokens[j].text
             # Track the first non-attribute token line as decl start
-            item_start = self._skip_attributes(i, stop)
-            if item_start >= stop:
+            item_start = self._skip_attributes(i, limit)
+            if item_start >= limit:
                 break
 
-            if tok == "fn" and j + 1 < stop and is_rust_identifier(self.text(j + 1)):
+            if tok == "fn" and j + 1 < limit and is_rust_identifier(tokens[j + 1].text):
                 name_idx = j + 1
-                fn_name = self.text(name_idx)
-                brace_idx, end_idx = self._find_block_or_semi(name_idx + 1, stop)
+                fn_name = tokens[name_idx].text
+                _, end_idx = self._find_block_or_semi(name_idx + 1, limit)
                 kind = "method" if owner else "fn"
                 full_name = f"{owner}::{fn_name}" if owner else fn_name
                 yield RustDeclaration(kind, full_name, item_start, end_idx, name_idx)
                 i = end_idx + 1
                 continue
 
-            if tok == "struct" and j + 1 < stop and is_rust_identifier(self.text(j + 1)):
+            if tok == "struct" and j + 1 < limit and is_rust_identifier(tokens[j + 1].text):
                 name_idx = j + 1
-                brace_idx, end_idx = self._find_block_or_semi(name_idx + 1, stop)
-                yield RustDeclaration("struct", self.text(name_idx), item_start, end_idx, name_idx)
+                _, end_idx = self._find_block_or_semi(name_idx + 1, limit)
+                yield RustDeclaration("struct", tokens[name_idx].text, item_start, end_idx, name_idx)
                 i = end_idx + 1
                 continue
 
-            if tok == "enum" and j + 1 < stop and is_rust_identifier(self.text(j + 1)):
+            if tok == "enum" and j + 1 < limit and is_rust_identifier(tokens[j + 1].text):
                 name_idx = j + 1
-                brace_idx, end_idx = self._find_block_or_semi(name_idx + 1, stop)
-                yield RustDeclaration("enum", self.text(name_idx), item_start, end_idx, name_idx)
+                _, end_idx = self._find_block_or_semi(name_idx + 1, limit)
+                yield RustDeclaration("enum", tokens[name_idx].text, item_start, end_idx, name_idx)
                 i = end_idx + 1
                 continue
 
-            if tok == "trait" and j + 1 < stop and is_rust_identifier(self.text(j + 1)):
+            if tok == "trait" and j + 1 < limit and is_rust_identifier(tokens[j + 1].text):
                 name_idx = j + 1
-                trait_name = self.text(name_idx)
-                brace_idx, end_idx = self._find_block_or_semi(name_idx + 1, stop)
+                trait_name = tokens[name_idx].text
+                brace_idx, end_idx = self._find_block_or_semi(name_idx + 1, limit)
                 yield RustDeclaration("trait", trait_name, item_start, end_idx, name_idx)
                 if brace_idx is not None and end_idx > brace_idx:
                     yield from self._scan_decls(brace_idx + 1, end_idx, owner=trait_name)
@@ -541,11 +445,11 @@ class RustSource:
                 continue
 
             if tok == "impl":
-                k = self._skip_generics(j + 1, stop)
-                first_name, first_idx, after_first = self._parse_type_name(k, stop)
-                if after_first < stop and self.text(after_first) == "for":
+                k = self._skip_generics(j + 1, limit)
+                first_name, first_idx, after_first = self._parse_type_name(k, limit)
+                if after_first < limit and tokens[after_first].text == "for":
                     target_start = after_first + 1
-                    second_name, second_idx, after_second = self._parse_type_name(target_start, stop)
+                    second_name, second_idx, after_second = self._parse_type_name(target_start, limit)
                     impl_name = f"{first_name} for {second_name}" if (first_name and second_name) else (second_name or first_name)
                     owner_name = second_name or first_name
                     name_idx = second_idx if second_name else first_idx
@@ -555,7 +459,7 @@ class RustSource:
                     owner_name = first_name
                     name_idx = first_idx
                     scan_from = after_first
-                brace_idx, end_idx = self._find_block_or_semi(scan_from, stop)
+                brace_idx, end_idx = self._find_block_or_semi(scan_from, limit)
                 if owner_name and brace_idx is not None:
                     yield RustDeclaration("impl", impl_name, item_start, end_idx, name_idx)
                     if end_idx > brace_idx:
@@ -563,45 +467,45 @@ class RustSource:
                 i = max(end_idx, decl_start) + 1
                 continue
 
-            if tok == "mod" and j + 1 < stop and is_rust_identifier(self.text(j + 1)):
+            if tok == "mod" and j + 1 < limit and is_rust_identifier(tokens[j + 1].text):
                 name_idx = j + 1
-                mod_name = self.text(name_idx)
-                brace_idx, end_idx = self._find_block_or_semi(name_idx + 1, stop)
+                mod_name = tokens[name_idx].text
+                brace_idx, end_idx = self._find_block_or_semi(name_idx + 1, limit)
                 yield RustDeclaration("mod", mod_name, item_start, end_idx, name_idx)
                 if brace_idx is not None and end_idx > brace_idx:
                     yield from self._scan_decls(brace_idx + 1, end_idx, owner=None)
                 i = end_idx + 1
                 continue
 
-            if tok == "type" and j + 1 < stop and is_rust_identifier(self.text(j + 1)):
+            if tok == "type" and j + 1 < limit and is_rust_identifier(tokens[j + 1].text):
                 name_idx = j + 1
-                _, end_idx = self._find_block_or_semi(name_idx + 1, stop)
-                yield RustDeclaration("type", self.text(name_idx), item_start, end_idx, name_idx)
+                _, end_idx = self._find_block_or_semi(name_idx + 1, limit)
+                yield RustDeclaration("type", tokens[name_idx].text, item_start, end_idx, name_idx)
                 i = end_idx + 1
                 continue
 
             if tok in ("const", "static") and owner is None:
                 k = j + 1
-                if tok == "static" and k < stop and self.text(k) == "mut":
+                if tok == "static" and k < limit and tokens[k].text == "mut":
                     k += 1
-                if k < stop and is_rust_identifier(self.text(k)):
-                    _, end_idx = self._find_block_or_semi(k + 1, stop)
-                    yield RustDeclaration(tok, self.text(k), item_start, end_idx, k)
+                if k < limit and is_rust_identifier(tokens[k].text):
+                    _, end_idx = self._find_block_or_semi(k + 1, limit)
+                    yield RustDeclaration(tok, tokens[k].text, item_start, end_idx, k)
                     i = end_idx + 1
                     continue
 
-            if tok == "macro_rules" and j + 2 < stop and self.text(j + 1) == "!" and is_rust_identifier(self.text(j + 2)):
+            if tok == "macro_rules" and j + 2 < limit and tokens[j + 1].text == "!" and is_rust_identifier(tokens[j + 2].text):
                 name_idx = j + 2
                 end_idx = name_idx + 1
-                if end_idx < stop and self.text(end_idx) in _DELIMITERS and end_idx in self.closes:
-                    end_idx = self.closes[end_idx]
-                yield RustDeclaration("macro", self.text(name_idx), item_start, end_idx, name_idx)
+                if end_idx < limit and tokens[end_idx].text in _DELIMITERS and end_idx in closes:
+                    end_idx = closes[end_idx]
+                yield RustDeclaration("macro", tokens[name_idx].text, item_start, end_idx, name_idx)
                 i = end_idx + 1
                 continue
 
             # Skip balanced groups or advance
-            if j in self.closes:
-                i = self.closes[j] + 1
+            if j in closes:
+                i = closes[j] + 1
             else:
                 i = max(j, decl_start) + 1
 
@@ -677,8 +581,9 @@ class RustSource:
                 out.append(RustUse(full, full.rsplit("::", 1)[-1], line))
 
 
-def outline_rust(lines: list[str]) -> list[OutlineItem]:
-    rs = RustSource("\n".join(lines))
+def outline_rust(lines: list[str], *, rs: RustSource | None = None) -> list[OutlineItem]:
+    if rs is None:
+        rs = RustSource("\n".join(lines))
     return [
         OutlineItem(decl.kind, decl.name, rs.tokens[decl.start].line, rs.tokens[decl.end].line)
         for decl in rs.declarations()
@@ -687,15 +592,19 @@ def outline_rust(lines: list[str]) -> list[OutlineItem]:
 
 def _turbofish_call_after(rs: RustSource, ident_idx: int) -> bool:
     """Return True if ident_idx is followed by `(` or `::<...>(`, or macro `!(`, `![`, `!{`."""
+    tokens = rs.tokens
+    n = len(tokens)
     after = ident_idx + 1
-    nxt = rs.text(after)
+    if after >= n:
+        return False
+    nxt = tokens[after].text
     if nxt == "(":
         return True
-    if nxt == "!" and rs.text(after + 1) in ("(", "[", "{"):
+    if nxt == "!" and after + 1 < n and tokens[after + 1].text in ("(", "[", "{"):
         return True
-    if nxt == "::" and rs.text(after + 1) == "<":
-        end = rs._skip_generics(after + 1, len(rs.tokens))
-        if end > after + 1 and rs.text(end) == "(":
+    if nxt == "::" and after + 1 < n and tokens[after + 1].text == "<":
+        end = rs._skip_generics(after + 1, n)
+        if end > after + 1 and end < n and tokens[end].text == "(":
             return True
     return False
 
@@ -742,24 +651,26 @@ def find_rust_symbols(
             if matches(item.path, item.alias, tail):
                 extra = {"alias": item.alias} if item.alias and item.alias != tail else {}
                 add("imports", item.path, rel, item.line, **extra)
-        n = len(rs.tokens)
-        for i, token in enumerate(rs.tokens):
+        tokens = rs.tokens
+        n = len(tokens)
+        for i, token in enumerate(tokens):
             if i + 1 >= n:
                 continue
-            if i in declaration_names or token.text in _RUST_NON_CALLS or not is_rust_identifier(token.text):
+            tok_text = token.text
+            if i in declaration_names or tok_text in _RUST_NON_CALLS or not is_rust_identifier(tok_text):
                 continue
             if not _turbofish_call_after(rs, i):
                 continue
             # Build qualified name for path::to::fn or obj.method
             start = i
-            while start >= 2 and rs.text(start - 1) in ("::", ".") and is_rust_identifier(rs.text(start - 2)):
+            while start >= 2 and tokens[start - 1].text in ("::", ".") and is_rust_identifier(tokens[start - 2].text):
                 start -= 2
-            name = "".join(rs.tokens[k].text for k in range(start, i + 1))
-            if rs.text(i + 1) == "!":
-                name_bang = f"{token.text}!"
-                if matches(name, name_bang, token.text):
+            name = "".join(tokens[k].text for k in range(start, i + 1))
+            if tokens[i + 1].text == "!":
+                name_bang = f"{tok_text}!"
+                if matches(name, name_bang, tok_text):
                     add("calls", name_bang, rel, token.line)
-            elif matches(name, token.text):
+            elif matches(name, tok_text):
                 add("calls", name, rel, token.line)
 
     truncated: dict[str, int] = {}

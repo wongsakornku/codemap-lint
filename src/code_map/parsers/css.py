@@ -228,7 +228,18 @@ def extract_css_id_selectors(lines: list[str]) -> list[tuple[str, int]]:
 
 def outline_css(lines: list[str], *, detail: str = "structure") -> list[OutlineItem]:
     """Extract section comments, block at-rules, and selectors with line ranges from CSS."""
-    _id_selectors, sections, at_rules, rules = _scan_css(lines)
+    return outline_css_views(lines, details=(detail,))[0]
+
+
+def outline_css_views(lines: list[str], *, details: tuple[str, ...]) -> list[list[OutlineItem]]:
+    _, sections, at_rules, rules = _scan_css(lines)
+    return [_outline_rules(sections, at_rules, rules, detail) for detail in details]
+
+
+def _outline_rules(
+    sections: list[tuple[str, int, int]], at_rules: list[tuple[str, int, int]],
+    rules: list[tuple[str, int, int]], detail: str,
+) -> list[OutlineItem]:
     items: list[OutlineItem] = []
 
     if detail in ("structure", "docs"):

@@ -528,16 +528,18 @@ class GoWebAdapter:
         # Keep partial sources out of FileCache. Search and env analysis need full tokens.
         if trace:
             candidates = set(paths)
+            sources = {rel: cache.read_go(fp) for rel, fp in paths.items()}
         else:
             candidates = {rel for rel, fp in paths.items() if _may_import_framework(cache.read_text(fp))}
             if not candidates:
                 return facts
-        sources = {
-            rel: cache.read_go(fp) if rel in candidates else GoSource(go_declaration_source(cache.read_text(fp)))
-            for rel, fp in paths.items()
-        }
-        if not trace and not any(_framework(item.path) for go in sources.values() for item in go.imports):
-            return facts
+            candidate_sources = {rel: cache.read_go(paths[rel]) for rel in candidates}
+            if not any(_framework(item.path) for go in candidate_sources.values() for item in go.imports):
+                return facts
+            sources = {
+                rel: candidate_sources[rel] if rel in candidate_sources else GoSource(go_declaration_source(cache.read_text(fp)))
+                for rel, fp in paths.items()
+            }
         package_names = {posixpath.dirname(rel): go.text(1) for rel, go in sources.items() if go.text(0) == "package"}
         packages = _package_imports(files, root, cache, set(package_names))
         modules = [GoWebFile(rel, go, packages, package_names) for rel, go in sources.items()]

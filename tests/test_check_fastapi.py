@@ -6,6 +6,83 @@ from tests.helpers import FakeRepoTestCase
 
 
 class FastAPICheckTests(FakeRepoTestCase):
+    def test_static_settings_defaults_resolve_router_mounts(self) -> None:
+        self.write("backend/app/settings.py", """
+            BASE = "/api"
+            class Settings:
+                API_PREFIX: str = BASE
+            settings = Settings()
+
+            def get_settings() -> Settings:
+                return make_environment_settings()
+            """)
+        self.write("backend/app/routes.py", """
+            from fastapi import APIRouter
+            VERSION = "/v1"
+            router = APIRouter(prefix=VERSION)
+            @router.get("/login")
+            def login(): pass
+            """)
+        self.write("backend/app/main.py", """
+            from fastapi import FastAPI
+            from app.settings import settings as configured, get_settings
+            from app.routes import router
+
+            app = FastAPI()
+            app.include_router(router, prefix=configured.API_PREFIX)
+
+            def setup():
+                settings = get_settings()
+                app.include_router(router, prefix=settings.API_PREFIX)
+            """)
+        self.write("client.js", "fetch('/api/v1/login'); fetch('/api/login');\n")
+        engine = CodeMapEngine(self.root)
+        self.assertEqual([call["norm"] for call in engine.check()["unmapped_fetches"]], ["/api/login"])
+        route = engine.find("/api/v1/login", exact=True)["routes"]
+        self.assertEqual([(item["file"], item["line"]) for item in route], [("backend/app/routes.py", 4)])
+        for compact in (True, False):
+            items = engine.outline("backend/app/routes.py", compact=compact)["items"]
+            self.assertEqual([item["route"] for item in items if "route" in item], ["GET /api/v1/login"])
+
+    def test_fastapi_factory_prefixes_are_scoped_to_calls(self) -> None:
+        self.write("routes.py", """
+            from fastapi import APIRouter
+            def make_router(*, prefix="/device"):
+                api = APIRouter(prefix=prefix)
+                @api.get("/{id}")
+                def get_device(id): pass
+                return api
+
+            def make_other_router():
+                api = APIRouter(prefix="/other")
+                @api.get("/status")
+                def status(): pass
+                return api
+            """)
+        self.write("main.py", """
+            from fastapi import FastAPI, APIRouter
+            from routes import make_router as device_router
+            app = FastAPI()
+            parent = APIRouter(prefix="/api")
+            parent.include_router(device_router())
+            app.include_router(parent, prefix="/live")
+            app.include_router(device_router(prefix="/unit"), prefix="/v2")
+            """)
+        self.write("index.html", """
+            <button hx-get="/live/api/device/{{ item.id }}">Default</button>
+            <button hx-get="/v2/unit/1">Override</button>
+            <button hx-get="/other/status">Other</button>
+            <button hx-get="/live/api/1">Unprefixed</button>
+            """)
+        engine = CodeMapEngine(self.root)
+        self.assertEqual([call["norm"] for call in engine.check()["unmapped_fetches"]], ["/live/api/1"])
+        for compact in (True, False):
+            items = engine.outline("routes.py", compact=compact)["items"]
+            self.assertEqual(
+                [item["route"] for item in items if "route" in item],
+                ["GET /live/api/device/{id}", "GET /v2/unit/{id}", "GET /other/status"],
+            )
+
     def test_routers_include_router_add_api_route_and_fetches(self) -> None:
         self.write(
             "app/routers/slots.py",

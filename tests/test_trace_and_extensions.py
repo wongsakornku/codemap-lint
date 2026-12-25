@@ -305,9 +305,9 @@ class TraceAndExtensionsTests(FakeRepoTestCase):
         with mock.patch("code_map.core.plugins.importlib.metadata.entry_points", side_effect=_fake_eps):
             out_full, out_err_only = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out_full):
-                rc_full = cli.main(["--root", str(self.root), "--check"])
+                rc_full = cli.main(["--root", str(self.root), "--check", "--full"])
             with contextlib.redirect_stdout(out_err_only):
-                rc_err = cli.main(["--root", str(self.root), "--check", "--errors-only"])
+                rc_err = cli.main(["--root", str(self.root), "--check", "--full", "--errors-only"])
 
         self.assertEqual(rc_full, 1)
         self.assertNotIn("OK (0 wiring issues)", out_full.getvalue())

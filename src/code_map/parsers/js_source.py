@@ -60,38 +60,43 @@ class JSSource:
         self.tokens = tokens
         self.closes = closes
         tokens_append = tokens.append
-        search = _TOKEN.search
+        finditer = _TOKEN.finditer
         closers_get = _CLOSERS.get
         token_cls = Token
-        rfind = src.rfind
-        count = src.count
+        find_nl = src.find
+        next_nl = find_nl("\n")
         stack: list[tuple[str, int]] = []
         stack_append = stack.append
         stack_pop = stack.pop
-        line, offset, line_start, cursor = 1, 0, 0, 0
-        while match := search(src, cursor):
-            start = match.start()
-            cursor = match.end()
-            last_newline = rfind("\n", offset, start)
-            if last_newline >= 0:
-                line += count("\n", offset, last_newline) + 1
-                line_start = last_newline + 1
-            offset = start
-            if match.lastindex:
-                continue
-            value = match[0]
-            if value == "/":
-                end = regex_literal_end(src, start, tokens[-1].text if tokens else "")
-                if end > start:
-                    value = src[start:end]
-                    cursor = end
-            index = len(tokens)
-            tokens_append(token_cls(value, line, start - line_start))
-            closer = closers_get(value)
-            if closer is not None:
-                stack_append((closer, index))
-            elif stack and value == stack[-1][0]:
-                closes[stack_pop()[1]] = index
+        line, line_start, pos = 1, 0, 0
+        n_src = len(src)
+        while pos <= n_src:
+            restarted = False
+            for match in finditer(src, pos):
+                start = match.start()
+                while 0 <= next_nl < start:
+                    line += 1
+                    line_start = next_nl + 1
+                    next_nl = find_nl("\n", line_start)
+                if match.lastindex:
+                    continue
+                value = match[0]
+                if value == "/":
+                    end = regex_literal_end(src, start, tokens[-1].text if tokens else "")
+                    if end > start:
+                        tokens_append(token_cls(src[start:end], line, start - line_start))
+                        pos = end
+                        restarted = True
+                        break
+                index = len(tokens)
+                tokens_append(token_cls(value, line, start - line_start))
+                closer = closers_get(value)
+                if closer is not None:
+                    stack_append((closer, index))
+                elif stack and value == stack[-1][0]:
+                    closes[stack_pop()[1]] = index
+            if not restarted:
+                break
 
     def text(self, index: int) -> str:
         return self.tokens[index].text if 0 <= index < len(self.tokens) else ""

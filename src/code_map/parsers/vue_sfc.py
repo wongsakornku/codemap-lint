@@ -11,7 +11,7 @@ _EXTERNAL_SCRIPT = re.compile(r"\bsrc\s*=", re.I)
 def vue_script_lines(src: str) -> list[str]:
     """Mask markup while preserving script line and column positions."""
     src = _HTML_COMMENT.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), src)
-    lines = [" " * len(line) for line in src.splitlines()]
+    lines = [" " * len(line) for line in src.removesuffix("\n").split("\n")] if src else []
     offset = line_index = 0
     for script in _SCRIPT_BLOCK.finditer(src):
         if _EXTERNAL_SCRIPT.search(script["attrs"]):

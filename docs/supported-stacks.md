@@ -6,6 +6,8 @@ Framework-specific parsing and wiring details for `codemap-lint`. See the [confi
 
 FastAPI (`@app` / `APIRouter` / `include_router` / `add_api_route`), Flask (`Blueprint`), HTML/Jinja2, Vanilla JS, `.env.example`, and `*.sh`.
 
+FastAPI mount prefixes can come from source constants, settings class defaults, or arguments passed to a router factory. Settings are read statically from source.
+
 ## Next.js (TS/React)
 
 App Router and Pages API routes under `pages/api` and `src/pages/api`, including index and dynamic paths. Direct `req.method` comparisons and switch cases supply verbs; otherwise the method is `ANY`. Outlines include React handlers, wrapped callbacks, and service methods. Axios clients imported through relative paths can use literal `baseURL` values in inline or local config objects.
@@ -13,6 +15,8 @@ App Router and Pages API routes under `pages/api` and `src/pages/api`, including
 ## Node.js
 
 Express routers, Fastify plugins, and Hono sub-apps with static mount prefixes. CodeMap follows Vite Connect middleware registered by dev and preview hooks. Literal mounts such as `middlewares.use('/api/jobs', handler)` appear as `ANY /api/jobs/*` and match requests at or under that prefix. Supported exact path guards can also provide HTTP methods.
+
+CodeMap follows Express factories called with the app and Fastify autoload directories declared with a literal path relative to the registration file. Both outline formats show resolved mount prefixes.
 
 Vite `server.proxy` / `preview.proxy` prefixes can downgrade matching requests to info in frontend-only repos (alongside Next.js `rewrites()`). TanStack Start `createFileRoute` server handlers are detected as routes. Client extraction includes generic Axios calls and same-class fetch wrappers with a literal base path.
 

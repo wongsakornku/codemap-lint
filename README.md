@@ -87,14 +87,14 @@ FastAPI registers `POST /api/orders`. The button in *templates/orders.html* send
 `uvx codemap-lint --check -q` reports the call site below and exits with status 1.
 
 ```text
-method_mismatches:
-  GET /api/orders (allowed: POST) -> templates/orders.html:1
+FAIL (1 issue, 22ms)
+[HTML->API] templates/orders.html:1 GET /api/orders (allowed: POST)
 ```
 
 Change the button to `hx-post` and rerun the check. The example now exits with status 0.
 
 ```text
-OK (0 wiring issues)
+OK (2 files, 0 issues, 21ms)
 ```
 
 <details>
@@ -192,11 +192,11 @@ See [AI Agent Templates](docs/agent-templates.md) for navigation and documentati
 | `--find /api/orders` | Find route definitions and references across layers (optional repeatable `--path <dir>` scoping). |
 | `--trace /api/orders --direction both` | Follow static connections around an endpoint. |
 | `--diff HEAD~1 --strict` | Map git changes to affected routes and callers, and fail on scoped wiring errors. |
-| `--outline <path>` | See symbols and line ranges before opening a file or directory. |
+| `--outline <path>` | See structural signatures and cross-layer hooks before opening a file or directory. |
 | `--check-docs` | Find stale references in agent instructions and project docs. |
 | `--sql orders` | Inventory matching SQL in migrations and source strings. |
 
-Scan coverage reports when dynamic routes, unresolved origins, or skipped files limit the results. See the [CLI Reference](docs/cli-reference.md) for flags, JSON output, coverage, and benchmarks.
+Add `--full` to `--outline` for line ranges or to `--check` for coverage and informational findings. See the [CLI Reference](docs/cli-reference.md) for flags, JSON output, coverage, and benchmarks.
 
 ## Configuration
 

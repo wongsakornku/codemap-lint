@@ -4,8 +4,10 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 from code_map import cli
 from tests.helpers import FakeRepoTestCase
@@ -35,6 +37,177 @@ class DiffAndCoverageTests(FakeRepoTestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = cli.main(["--root", str(self.root), *args])
         return rc, out.getvalue(), err.getvalue()
+
+    def test_outline_diff_preserves_whitespace_in_git_paths(self) -> None:
+        if os.name == "nt":
+            self.skipTest("Windows paths cannot contain carriage returns or end in spaces")
+        repo = self.root / "repo "
+        project = repo / "child"
+        project.mkdir(parents=True)
+        _git(repo, "init")
+        filename = "api\rfile.py"
+        path = project / filename
+        path.write_text("def first(): pass\n")
+        rc, out, err = self._run_cli("--root", str(project), "--outline", "--diff", "--json")
+        self.assertEqual((rc, err), (0, ""))
+        first, = json.loads(out)["files"]
+        self.assertEqual((first["file"], first["items"][0]["name"]), (filename, "first"))
+
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "initial")
+        path.write_text("def second(): pass\n")
+        rc, out, err = self._run_cli("--root", str(project), "--outline", "--diff", "--json")
+        self.assertEqual((rc, err), (0, ""))
+        second, = json.loads(out)["files"]
+        self.assertEqual((second["file"], second["items"][0]["name"]), (filename, "second"))
+        rc, out, err = self._run_cli("--root", str(project), "--outline", "--diff")
+        self.assertEqual((rc, out, err), (0, "api\\rfile.py:\n  second()\n", ""))
+
+    def test_outline_diff_mocked_paths_keep_only_changed_files_and_bridge_counterparts(self) -> None:
+        self.write("api/orders.py", '''
+            from fastapi import FastAPI
+            app = FastAPI()
+            @app.get("/api/orders/{id}")
+            def get_order(id):
+                bus.emit("order.created")
+        ''')
+        self.write("web/page.html", '<button id="save">Save</button>\n')
+        self.write("web/orders.js", "fetch('/api/orders/42');\n")
+        self.write("web/controls.ts", "document.querySelector('#save');\n")
+        self.write("web/style.css", "#save { color: red; }\n")
+        self.write("web/events.js", "bus.subscribe('order.created', refresh);\n")
+        self.write("web/changed.js", "fetch('/health');\n")
+        self.write("health.py", '''
+            from fastapi import FastAPI
+            app = FastAPI()
+            @app.get("/health")
+            def healthy():
+                return {}
+        ''')
+        self.write("web/other.js", "fetch('/api/other');\n")
+        self.write("example.md", "Changed with the feature.\n")
+        historical_reads = []
+
+        def git(root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(root, self.root)
+            if args == ["rev-parse", "--is-inside-work-tree"]:
+                result = "true"
+            elif args == ["rev-parse", "--show-toplevel"]:
+                result = str(self.root)
+            elif args == ["diff", "--name-status", "-z", "--relative", "main", "--"]:
+                result = "M\0api/orders.py\0A\0web/page.html\0A\0example.md\0A\0web/changed.js\0"
+            elif args == ["show", "--no-textconv", "main:./api/orders.py"]:
+                historical_reads.append(args[-1])
+                result = (self.root / "api/orders.py").read_text()
+            else:
+                self.fail(f"Unexpected git command {args}")
+            return subprocess.CompletedProcess(args, 0, result, "")
+
+        expected = {
+            "api/orders.py", "example.md", "web/page.html", "web/orders.js", "web/controls.ts", "web/events.js",
+            "web/style.css", "web/changed.js", "health.py",
+        }
+        with patch("code_map.core.hotspots._run_git", side_effect=git):
+            rc, out, err = self._run_cli("--outline", "--diff", "main")
+            self.assertEqual((rc, err), (0, ""))
+            self.assertEqual({line[:-1] for line in out.splitlines() if line.endswith(":") and not line.startswith(" ")}, expected)
+            self.assertIn("GET /api/orders/{id} -> get_order(id)", out)
+            compact = out
+            rc, out, err = self._run_cli("--outline", "--diff", "main", "--full", "--detail", "docs")
+            self.assertEqual((rc, err), (0, ""))
+            self.assertEqual({line[3:].rsplit(" (", 1)[0] for line in out.splitlines() if line.startswith("## ")}, expected)
+            historical_reads.clear()
+            rc, out, err = self._run_cli("--outline", "--diff", "main", "--full", "--budget", str(len(compact) // 4 + 10))
+            self.assertEqual((rc, err), (0, ""))
+            self.assertTrue(out.startswith(compact), out)
+            self.assertTrue(out.endswith("level: 0]\n"), out)
+            self.assertEqual(historical_reads, ["main:./api/orders.py"])
+            rc, out, _ = self._run_cli("--outline", "api", "--diff", "main", "--json")
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                {entry["file"] for entry in json.loads(out)["files"]},
+                {"api/orders.py", "web/orders.js", "web/events.js"},
+            )
+
+    def test_outline_diff_keeps_optional_event_counterparts(self) -> None:
+        _git(self.root, "init")
+        self.write("publisher.ts", "bus.publish('order.closed');\n")
+        self.write("old-listener.ts", "bus?.subscribe?.('order.closed', refresh);\n")
+        self.write("listener.py", 'bus.subscribe("\\x6frder." "opened", refresh)\n')
+        self.write("same-role.js", "bus.publish('order.closed');\n")
+        self.write("unrelated.js", "bus.subscribe?.('order.unrelated', refresh);\n")
+        _git(self.root, "add", ".")
+        _git(self.root, "commit", "-m", "initial")
+        self.write("publisher.ts", "bus.publish?.<Order>('order.opened');\n")
+
+        for flags in ((), ("--full",)):
+            rc, out, err = self._run_cli("--outline", "--diff", *flags)
+            self.assertEqual((rc, err), (0, ""))
+            for name in ("publisher.ts", "old-listener.ts", "listener.py"):
+                self.assertIn(name, out)
+            for name in ("same-role.js", "unrelated.js"):
+                self.assertNotIn(name, out)
+
+    def test_check_diff_live_retains_old_counterparts_and_scopes_issues(self) -> None:
+        _git(self.root, "init")
+        self.write("api.py", '''
+            from fastapi import FastAPI
+            app = FastAPI()
+            @app.get("/api/orders/{order_id}")
+            def get_order(order_id):
+                return {}
+        ''')
+        self.write("old page.html", '<button id="save">Save</button>\n')
+        self.write("handlers.js", "function saveOrder() {}\n")
+        self.write("client.js", '''
+            fetch("/api/orders/42");
+            fetch("/api/unrelated");
+            document.getElementById('save');
+            document.getElementById('other-missing');
+        ''')
+        self.write("index.html", '<button onclick="saveOrder()">Save</button>\n')
+        self.write(".codemap.toml", '[docs]\nfiles = ["README.md"]\n')
+        self.write("README.md", "Call `/api/orders/42`. Ignore `/api/unrelated` for this test.\n")
+        _git(self.root, "add", ".")
+        _git(self.root, "commit", "-m", "initial")
+        _git(self.root, "rm", "--", "api.py", "old page.html", "handlers.js")
+        self.write("new.js", 'fetch("/api/new-broken");\n')
+
+        for flags in ((), ("--full",)):
+            with self.subTest(flags=flags):
+                rc, out, err = self._run_cli("--check", "--diff", *flags)
+                self.assertEqual((rc, err), (1, ""))
+                for expected in ("/api/orders/42", "client.js:3", "saveOrder", "index.html:1", "/api/new-broken", "README.md:1"):
+                    self.assertIn(expected, out)
+                self.assertNotIn("/api/unrelated", out)
+                self.assertNotIn("other-missing", out)
+                self.assertIn("doc_issues:" if flags else "[DOC]", out)
+        rc, out, _ = self._run_cli("--outline", "--diff", "--limit", "1", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(
+            {item["file"] for item in data["files"] if item.get("deleted")},
+            {"api.py", "old page.html", "handlers.js"},
+        )
+        self.assertIn("new.js", {item["file"] for item in data["files"]})
+
+    def test_scoped_diff_clean_excludes_preexisting_issue_and_warns_without_git(self) -> None:
+        self.write("client.js", 'fetch("/api/unrelated");\n')
+        for args in (("--outline",), ("--check", "--full")):
+            with patch("code_map.core.hotspots._run_git", return_value=None):
+                rc, out, err = self._run_cli(*args, "--diff")
+            self.assertEqual((rc, out), (1, ""))
+            self.assertIn("warning:", err)
+            self.assertIn("git unavailable", err)
+        _git(self.root, "init")
+        _git(self.root, "add", ".")
+        _git(self.root, "commit", "-m", "initial")
+        self.write("notes.txt", "Untracked and unrelated.\n")
+        for flags in ((), ("--full",)):
+            rc, out, err = self._run_cli("--check", "--diff", *flags)
+            self.assertEqual((rc, err), (0, ""))
+            self.assertIn("OK (", out)
+            self.assertNotIn("/api/unrelated", out)
 
     def test_diff_working_tree_untracked_ref_and_hub_detection(self) -> None:
         _git(self.root, "init")
@@ -199,12 +372,12 @@ class DiffAndCoverageTests(FakeRepoTestCase):
         codes = {g["code"] for g in chk["scan_coverage"]["gaps"]}
         self.assertEqual(codes, {"skipped_oversized", "diagnostics", "unresolved_origins"})
 
-        _, chk_txt, _ = self._run_cli("--check")
+        _, chk_txt, _ = self._run_cli("--check", "--full")
         self.assertIn("Coverage: partial (", chk_txt)
         self.assertIn("Next: codemap-lint --doctor", chk_txt)
 
         # -q strips scan_coverage
-        _, q_txt, _ = self._run_cli("--check", "-q")
+        _, q_txt, _ = self._run_cli("--check", "--full", "-q")
         self.assertNotIn("Coverage:", q_txt)
         self.assertNotIn("Next:", q_txt)
         _, q_json, _ = self._run_cli("--check", "-q", "--json")

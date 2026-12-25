@@ -752,6 +752,176 @@ class TestPerfRegressions(unittest.TestCase):
             self.assertEqual(repaired_meta[0], "html-facts-1")
             self.assertFalse(any(row[3] is True for row in repaired_payload[0]))
 
+    def test_parse_cache_cold_warm_aged_edited_corrupt_rust(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="codemap_rust_pc_") as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            cache_dir = Path(tmp) / "cache"
+            rs_file = root / "lib.rs"
+            rs_file.write_text('pub fn alpha() -> i32 { 1 }\n', encoding="utf-8")
+            old = time.time() - 10.0
+            if os.name == "posix":
+                os.utime(rs_file, (old, old))
+
+            c1 = FileCache(cache_dir)
+            r1 = c1.read_rust(str(rs_file))
+            entries = list(cache_dir.glob("rust-*.json"))
+            self.assertEqual(len(entries), 1)
+
+            # Warm read
+            c2 = FileCache(cache_dir)
+            r2 = c2.read_rust(str(rs_file))
+            self.assertEqual(r1.tokens, r2.tokens)
+            self.assertEqual(r1.closes, r2.closes)
+
+            # Aged mtime stat fast path (posix)
+            if os.name == "posix":
+                settled_ns = rs_file.stat().st_ctime_ns + 1_000_000_000
+                for entry in entries:
+                    os.utime(entry, ns=(settled_ns, settled_ns))
+                c_fast = FileCache(cache_dir)
+                orig_read = c_fast.read_text
+
+                def _fail_read(fp: str) -> str:
+                    raise AssertionError(f"unexpected read_text on aged rust hit: {fp}")
+
+                c_fast.read_text = _fail_read  # type: ignore[method-assign]
+                r_fast = c_fast.read_rust(str(rs_file))
+                c_fast.read_text = orig_read  # type: ignore[method-assign]
+                self.assertEqual(r_fast.tokens, r1.tokens)
+
+                # Same-size replacement with restored aged mtime invalidates cache
+                replacement = root / "next.rs"
+                replacement.write_text('pub fn betaa() -> i32 { 2 }\n', encoding="utf-8")
+                os.utime(replacement, (old, old))
+                replacement.replace(rs_file)
+                c_edit = FileCache(cache_dir)
+                self.assertIn("betaa", [t.text for t in c_edit.read_rust(str(rs_file)).tokens])
+            else:
+                rs_file.write_text('pub fn betaa() -> i32 { 2 }\n', encoding="utf-8")
+                c_edit = FileCache(cache_dir)
+                self.assertIn("betaa", [t.text for t in c_edit.read_rust(str(rs_file)).tokens])
+
+            # Corrupt JSON and invalid pair recovery
+            for entry in entries:
+                entry.write_text("{corrupt", encoding="utf-8")
+            c_bad = FileCache(cache_dir)
+            self.assertIn("betaa", [t.text for t in c_bad.read_rust(str(rs_file)).tokens])
+
+            for entry in entries:
+                payload = json.loads(entry.read_bytes())
+                payload[2] = [[0, 999999]]
+                atomic_write_text(entry, json.dumps(payload), fsync=False)
+            c_bad_pair = FileCache(cache_dir)
+            self.assertIn("betaa", [t.text for t in c_bad_pair.read_rust(str(rs_file)).tokens])
+
+            doc = CodeMapEngine(root, parse_cache=cache_dir).doctor()
+            self.assertGreaterEqual(doc["parse_cache"]["entries"], 1)
+
+    def test_rust_tokenizer_edge_cases(self) -> None:
+        from code_map.parsers.rust_lang import RustSource
+
+        src = (
+            "/* outer /* inner */\nstill comment */\n"
+            'let s1 = r#"a "b" c"#;\n'
+            'let s2 = br#"bytes"#;\n'
+            'let s3 = cr"cstr";\n'
+            "fn r#type<'a>(x: &'a str) -> (char, u8, f64) {\n"
+            r"    let c1 = '\'';" "\n"
+            r"    let c2 = '\\';" "\n"
+            r"    let c3 = '\u{7f}';" "\n"
+            "    let b = b'x';\n"
+            "    for i in 0..10 {}\n"
+            "    (c1, b, 1.5)\n"
+            "}\n"
+        )
+        rs = RustSource(src)
+        by_text = [(t.text, t.line) for t in rs.tokens]
+        self.assertNotIn("still", [t.text for t in rs.tokens])
+        self.assertIn(('r#"a "b" c"#', 3), by_text)
+        self.assertIn(('br#"bytes"#', 4), by_text)
+        self.assertIn(('cr"cstr"', 5), by_text)
+        self.assertIn(("r#type", 6), by_text)
+        self.assertIn(("'a", 6), by_text)
+        self.assertIn((r"'\''", 7), by_text)
+        self.assertIn((r"'\\'", 8), by_text)
+        self.assertIn((r"'\u{7f}'", 9), by_text)
+        self.assertIn(("b'x'", 10), by_text)
+        self.assertIn(("0", 11), by_text)
+        self.assertIn(("10", 11), by_text)
+        self.assertIn(("1.5", 12), by_text)
+        self.assertEqual(rs.string(next(i for i, t in enumerate(rs.tokens) if t.text.startswith("r#\""))), 'a "b" c')
+        self.assertEqual(rs.string(next(i for i, t in enumerate(rs.tokens) if t.text.startswith("br#\""))), "bytes")
+        self.assertEqual(rs.string(next(i for i, t in enumerate(rs.tokens) if t.text.startswith('cr"'))), "cstr")
+
+    def test_js_and_go_next_nl_regex_and_multiline_edge_cases(self) -> None:
+        js_src = (
+            "/* c1\r\n"
+            "c2 */\r\n"
+            'const re = /"a\\/b"/gi;\r\n'
+            "const tpl = `x\r\ny`;\r\n"
+            "const z = 1;\r\n"
+        )
+        js = JSSource(js_src)
+        js_pos = [(t.text, t.line, t.column) for t in js.tokens]
+        self.assertIn(('const', 3, 0), js_pos)
+        self.assertIn((r'/"a\/b"/gi', 3, 11), js_pos)
+        self.assertIn(('tpl', 4, 6), js_pos)
+        self.assertIn(('z', 6, 6), js_pos)
+
+        go_src = "package main\r\n/* l1\r\nl2 */\r\nvar s = `a\r\nb`\r\nvar n = 2\r\n"
+        go = GoSource(go_src)
+        go_pos = [(t.text, t.line) for t in go.tokens]
+        self.assertIn(("var", 4), go_pos)
+        self.assertIn(("var", 6), go_pos)
+        self.assertIn(("n", 6), go_pos)
+
+    def test_diff_scope_previous_reuses_unchanged_cache_without_polluting_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            unchanged = root / "same.py"
+            changed = root / "changed.py"
+            added = root / "added.py"
+            unchanged.write_text("x = 1\n", encoding="utf-8")
+            changed.write_text("y = 2\n", encoding="utf-8")
+            added.write_text("z = 3\n", encoding="utf-8")
+
+            base = FileCache()
+            base.parse_ast(str(unchanged))
+            base.parse_ast(str(changed))
+            base.parse_ast(str(added))
+
+            forked = base.fork_with_overrides(
+                {str(changed): "y = 999\n"},
+                exclude_paths={str(added)},
+            )
+            self.assertIs(forked._ast[str(unchanged)], base._ast[str(unchanged)])
+            self.assertNotIn(str(changed), forked._ast)
+            self.assertEqual(forked.read_text(str(changed)), "y = 999\n")
+            self.assertNotIn(str(added), forked._ast)
+            self.assertNotIn(str(added), forked._text)
+
+    def test_python_env_wrapper_prefilter_edge_cases(self) -> None:
+        from code_map.parsers import python_ast as pa
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lit_only = root / "lit.py"
+            var_wrap = root / "wrap.py"
+            multi_wrap = root / "multi.py"
+            unicode_wrap = root / "uni.py"
+            lit_only.write_text('import os\ndef f():\n    return os.getenv("FOO") or os.environ["BAR"]\n', encoding="utf-8")
+            var_wrap.write_text("import os\ndef read_var(k):\n    return os.getenv(k)\n", encoding="utf-8")
+            multi_wrap.write_text("import os\ndef read_multi(k):\n    return os.environ.get(\n        k\n    )\n", encoding="utf-8")
+            unicode_wrap.write_text("import os\n# ไทย\ndef read_uni(k):\n    return os.getenv(k)\n", encoding="utf-8")
+
+            cache = FileCache()
+            found = pa._find_py_env_wrappers(
+                [str(lit_only), str(var_wrap), str(multi_wrap), str(unicode_wrap)], cache,
+            )
+            self.assertNotIn(str(lit_only), cache._ast)
+            self.assertEqual(found, {"read_var", "read_multi", "read_uni"})
+
 
 if __name__ == "__main__":
     unittest.main()

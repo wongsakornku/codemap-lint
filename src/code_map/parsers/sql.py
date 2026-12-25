@@ -70,9 +70,23 @@ _KOTLIN_INTERPOLATION = re.compile(r"(?<!\\)\$(?:\{|[A-Za-z_])")
 _FOLLOWING_PLUS = re.compile(r"\s*\+")
 _BLOCK_END_QUALIFIER = re.compile(r"\s+(?:IF|LOOP|REPEAT|WHILE)\b", re.I)
 _SQL_SIGNAL_RE = re.compile(
-    r"select|insert|replace|update|delete|create|alter|drop|truncate|explain|analyze|kill|start|\\[xuU]",
+    r"(?:(?<![A-Za-z0-9_])|\\[nrt])(?:"
+    r"select\b|insert\s+|replace\s+into\b|update\s+|delete\s+from\b"
+    r"|create\s+|alter\s+|drop\s+|truncate\s+table\b"
+    r"|explain\s+|analyze\s+|kill\s+(?:query|connection)\b|start\s+transaction\b"
+    r")|\\[xuU]|\\[0-7]{3}",
     re.I,
 )
+_PY_SQL_SKIP_NODES = frozenset({
+    ast.Name, ast.Load, ast.Store, ast.Del, ast.arg, ast.alias,
+    ast.Pass, ast.Break, ast.Continue, ast.Import, ast.ImportFrom,
+    ast.Global, ast.Nonlocal,
+    ast.Add, ast.Sub, ast.Mult, ast.MatMult, ast.Div, ast.Mod, ast.Pow,
+    ast.LShift, ast.RShift, ast.BitOr, ast.BitXor, ast.BitAnd, ast.FloorDiv,
+    ast.Invert, ast.Not, ast.UAdd, ast.USub, ast.And, ast.Or,
+    ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+    ast.Is, ast.IsNot, ast.In, ast.NotIn,
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,41 +221,67 @@ def _inline_tokens(rel: str, lang: str, source: GoSource | JSSource | Any) -> It
 
 
 def _python_sql(rel: str, tree: ast.AST) -> Iterator[SqlSnippet]:
-    parents: dict[ast.AST, ast.AST] = {}
     docstrings: set[ast.AST] = set()
-    for node in ast.walk(tree):
-        parents.update((child, node) for child in ast.iter_child_nodes(node))
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
-            first = node.body[0]
-            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
-                docstrings.add(first.value)
+    skip_nodes = _PY_SQL_SKIP_NODES
+    stack: list[tuple[ast.AST, ast.AST | None, ast.AST | None]] = [(tree, None, None)]
+    stack_pop = stack.pop
+    stack_append = stack.append
+    ast_cls = ast.AST
+    list_cls = list
+    expr_cls = ast.Expr
+    const_cls = ast.Constant
+    joined_cls = ast.JoinedStr
+    binop_cls = ast.BinOp
+    attr_cls = ast.Attribute
+    call_cls = ast.Call
+    add_mod = (ast.Add, ast.Mod)
+    doc_owners = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 
-    for node, parent in parents.items():
-        if node in docstrings or isinstance(parent, ast.JoinedStr):
-            continue
-        if isinstance(node, ast.JoinedStr):
+    while stack:
+        node, parent, grandparent = stack_pop()
+        t = type(node)
+        if t is joined_cls:
             literal = "".join(
-                part.value if isinstance(part, ast.Constant) else "{" + ast.unparse(part.value) + "}"
+                part.value if type(part) is const_cls else "{" + ast.unparse(part.value) + "}"
                 for part in node.values
             )
-            dynamic = True
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            literal = node.value
-            dynamic = (
-                "{}" in literal
-                or (isinstance(parent, ast.BinOp) and isinstance(parent.op, (ast.Add, ast.Mod)))
-                or (
-                    isinstance(parent, ast.Attribute)
-                    and parent.attr in ("format", "format_map")
-                    and isinstance(parents.get(parent), ast.Call)
+            if kind := _classify(literal):
+                yield SqlSnippet(
+                    rel, node.lineno, node.end_lineno or node.lineno, kind, "python", "inline", True, literal.strip()
                 )
-            )
-        else:
             continue
-        if kind := _classify(literal):
-            yield SqlSnippet(
-                rel, node.lineno, node.end_lineno or node.lineno, kind, "python", "inline", dynamic, literal.strip()
-            )
+        if t is const_cls:
+            val = node.value
+            if isinstance(val, str) and node not in docstrings:
+                if kind := _classify(val):
+                    pt = type(parent)
+                    dynamic = (
+                        "{}" in val
+                        or (pt is binop_cls and type(parent.op) in add_mod)
+                        or (
+                            pt is attr_cls
+                            and parent.attr in ("format", "format_map")
+                            and type(grandparent) is call_cls
+                        )
+                    )
+                    yield SqlSnippet(
+                        rel, node.lineno, node.end_lineno or node.lineno, kind, "python", "inline", dynamic, val.strip()
+                    )
+            continue
+        if t in doc_owners and node.body:
+            first = node.body[0]
+            if type(first) is expr_cls and type(first.value) is const_cls:
+                docstrings.add(first.value)
+        for field in node._fields:
+            child = getattr(node, field, None)
+            ct = type(child)
+            if ct is list_cls:
+                for item in reversed(child):
+                    it = type(item)
+                    if it not in skip_nodes and isinstance(item, ast_cls):
+                        stack_append((item, node, parent))
+            elif ct not in skip_nodes and isinstance(child, ast_cls):
+                stack_append((child, node, parent))
 
 
 def _jvm_sql(rel: str, text: str) -> Iterator[SqlSnippet]:

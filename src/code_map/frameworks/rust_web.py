@@ -102,22 +102,24 @@ def _extract_axum_method_router(rs: RustSource, start: int, stop: int) -> list[t
 def _extract_attr_routes(rs: RustSource) -> list[tuple[str, str, str, int]]:
     """Return list of (method, raw_path, handler_name, line) for Actix/Rocket attribute macros."""
     out: list[tuple[str, str, str, int]] = []
-    n = len(rs.tokens)
+    tokens = rs.tokens
+    closes = rs.closes
+    n = len(tokens)
     i = 0
     while i < n:
-        if rs.text(i) != "#" or i + 1 >= n or rs.text(i + 1) != "[" or (i + 1) not in rs.closes:
+        if tokens[i].text != "#" or i + 1 >= n or tokens[i + 1].text != "[" or (i + 1) not in closes:
             i += 1
             continue
         bracket_open = i + 1
-        bracket_close = rs.closes[bracket_open]
+        bracket_close = closes[bracket_open]
         macro_idx = bracket_open + 1
-        macro_name = rs.text(macro_idx).lower()
+        macro_name = tokens[macro_idx].text.lower()
         # Handle qualified forms like `actix_web::get(...)` or `rocket::get(...)`
-        while macro_idx + 2 < bracket_close and rs.text(macro_idx + 1) == "::":
+        while macro_idx + 2 < bracket_close and tokens[macro_idx + 1].text == "::":
             macro_idx += 2
-            macro_name = rs.text(macro_idx).lower()
+            macro_name = tokens[macro_idx].text.lower()
 
-        if macro_name in (_HTTP_VERBS | {"route"}) and macro_idx + 1 < bracket_close and rs.text(macro_idx + 1) == "(":
+        if macro_name in (_HTTP_VERBS | {"route"}) and macro_idx + 1 < bracket_close and tokens[macro_idx + 1].text == "(":
             args = rs.parts(macro_idx + 1)
             if args:
                 raw_path = rs.string(*args[0])
@@ -127,8 +129,8 @@ def _extract_attr_routes(rs: RustSource) -> list[tuple[str, str, str, int]]:
                         for a_start, a_end in args[1:]:
                             if (
                                 a_end - a_start >= 3
-                                and rs.text(a_start) == "method"
-                                and rs.text(a_start + 1) == "="
+                                and tokens[a_start].text == "method"
+                                and tokens[a_start + 1].text == "="
                             ):
                                 m_val = rs.string(a_start + 2, a_end)
                                 if m_val:
@@ -137,25 +139,25 @@ def _extract_attr_routes(rs: RustSource) -> list[tuple[str, str, str, int]]:
                             methods.append("ANY")
                     else:
                         methods.append("ANY" if macro_name == "any" else macro_name.upper())
-                    line = rs.line(macro_idx)
+                    line = tokens[macro_idx].line
                     # Find the following `fn <handler>` skipping other attributes/visibility/qualifiers
                     k = bracket_close + 1
                     handler = ""
                     while k < n:
-                        t = rs.text(k)
-                        if t == "#" and k + 1 < n and rs.text(k + 1) == "[" and (k + 1) in rs.closes:
-                            k = rs.closes[k + 1] + 1
+                        t = tokens[k].text
+                        if t == "#" and k + 1 < n and tokens[k + 1].text == "[" and (k + 1) in closes:
+                            k = closes[k + 1] + 1
                             continue
                         if t == "pub":
                             k += 1
-                            if k < n and rs.text(k) == "(" and k in rs.closes:
-                                k = rs.closes[k] + 1
+                            if k < n and tokens[k].text == "(" and k in closes:
+                                k = closes[k] + 1
                             continue
                         if t in ("async", "unsafe", "const", "default"):
                             k += 1
                             continue
-                        if t == "fn" and k + 1 < n and is_rust_identifier(rs.text(k + 1)):
-                            handler = rs.text(k + 1)
+                        if t == "fn" and k + 1 < n and is_rust_identifier(tokens[k + 1].text):
+                            handler = tokens[k + 1].text
                         break
                     for method in methods:
                         out.append((method, raw_path, handler, line))
@@ -168,18 +170,20 @@ def _extract_routes_in_range(
 ) -> list[tuple[str, str, str, int]]:
     """Extract `.route(...)` and `.nest(...)` pairs in token range [start, stop)."""
     out: list[tuple[str, str, str, int]] = []
+    tokens = rs.tokens
+    closes = rs.closes
     i = start
     while i < stop:
-        if rs.text(i) == "." and i + 2 < stop and rs.text(i + 1) == "route" and rs.text(i + 2) == "(":
+        if tokens[i].text == "." and i + 2 < stop and tokens[i + 1].text == "route" and tokens[i + 2].text == "(":
             call_open = i + 2
             args = rs.parts(call_open)
             if len(args) >= 2:
                 raw_path = rs.string(*args[0])
                 if raw_path is not None:
-                    line = rs.line(i + 1)
+                    line = tokens[i + 1].line
                     for method, handler in _extract_axum_method_router(rs, *args[1]):
                         out.append((method, raw_path, handler, line))
-            i = rs.closes.get(call_open, call_open) + 1
+            i = closes.get(call_open, call_open) + 1
             continue
         i += 1
     return out
@@ -188,26 +192,28 @@ def _extract_routes_in_range(
 def _collect_local_routers(rs: RustSource) -> dict[str, list[tuple[str, str, str, int]]]:
     """Collect `let var = ... .route(...) ...;` bindings for resolving `.nest("/p", var)`."""
     routers: dict[str, list[tuple[str, str, str, int]]] = {}
-    n = len(rs.tokens)
+    tokens = rs.tokens
+    closes = rs.closes
+    n = len(tokens)
     i = 0
     while i < n:
-        if rs.text(i) == "let":
+        if tokens[i].text == "let":
             k = i + 1
-            if k < n and rs.text(k) == "mut":
+            if k < n and tokens[k].text == "mut":
                 k += 1
-            if k < n and is_rust_identifier(rs.text(k)):
-                var_name = rs.text(k)
+            if k < n and is_rust_identifier(tokens[k].text):
+                var_name = tokens[k].text
                 eq = k + 1
-                while eq < n and rs.text(eq) not in ("=", ";"):
-                    if eq in rs.closes:
-                        eq = rs.closes[eq] + 1
+                while eq < n and tokens[eq].text not in ("=", ";"):
+                    if eq in closes:
+                        eq = closes[eq] + 1
                         continue
                     eq += 1
-                if eq < n and rs.text(eq) == "=":
+                if eq < n and tokens[eq].text == "=":
                     semi = eq + 1
-                    while semi < n and rs.text(semi) != ";":
-                        if semi in rs.closes:
-                            semi = rs.closes[semi] + 1
+                    while semi < n and tokens[semi].text != ";":
+                        if semi in closes:
+                            semi = closes[semi] + 1
                             continue
                         semi += 1
                     found = _extract_routes_in_range(rs, eq + 1, semi)
@@ -223,28 +229,30 @@ def _collect_scope_prefixes(rs: RustSource) -> tuple[dict[str, str], list[tuple[
     """Collect Actix `web::scope("/prefix")` `.service(h)` mappings and inline `.route(...)` calls."""
     service_prefixes: dict[str, str] = {}
     inline_routes: list[tuple[str, str, str, int]] = []
-    n = len(rs.tokens)
+    tokens = rs.tokens
+    closes = rs.closes
+    n = len(tokens)
     i = 0
     while i < n:
         if (
-            rs.text(i) == "web"
+            tokens[i].text == "web"
             and i + 3 < n
-            and rs.text(i + 1) == "::"
-            and rs.text(i + 2) == "scope"
-            and rs.text(i + 3) == "("
-            and (i + 3) in rs.closes
+            and tokens[i + 1].text == "::"
+            and tokens[i + 2].text == "scope"
+            and tokens[i + 3].text == "("
+            and (i + 3) in closes
         ):
             args = rs.parts(i + 3)
             prefix = rs.string(*args[0]) if args else None
-            k = rs.closes[i + 3] + 1
+            k = closes[i + 3] + 1
             if prefix is not None:
                 # Follow chained `.service(...)` and `.route(...)` calls on this scope
-                while k < n and rs.text(k) == ".":
-                    method_tok = rs.text(k + 1)
-                    if k + 2 >= n or rs.text(k + 2) != "(" or (k + 2) not in rs.closes:
+                while k < n and tokens[k].text == ".":
+                    method_tok = tokens[k + 1].text if k + 1 < n else ""
+                    if k + 2 >= n or tokens[k + 2].text != "(" or (k + 2) not in closes:
                         break
                     call_open = k + 2
-                    call_close = rs.closes[call_open]
+                    call_close = closes[call_open]
                     call_args = rs.parts(call_open)
                     if method_tok == "service" and call_args:
                         h = _extract_handler_name(rs, *call_args[0])
@@ -253,7 +261,7 @@ def _collect_scope_prefixes(rs: RustSource) -> tuple[dict[str, str], list[tuple[
                     elif method_tok == "route" and len(call_args) >= 2:
                         sub = rs.string(*call_args[0])
                         if sub is not None:
-                            line = rs.line(k + 1)
+                            line = tokens[k + 1].line
                             full = _join_route_paths(prefix, sub)
                             for m, h in _extract_axum_method_router(rs, *call_args[1]):
                                 inline_routes.append((m, full, h, line))
@@ -267,10 +275,12 @@ def _collect_scope_prefixes(rs: RustSource) -> tuple[dict[str, str], list[tuple[
 def _collect_rocket_mounts(rs: RustSource) -> dict[str, str]:
     """Collect Rocket `.mount("/prefix", routes![h1, h2])` handler prefixes."""
     prefixes: dict[str, str] = {}
-    n = len(rs.tokens)
+    tokens = rs.tokens
+    closes = rs.closes
+    n = len(tokens)
     i = 0
     while i < n:
-        if rs.text(i) == "." and i + 2 < n and rs.text(i + 1) == "mount" and rs.text(i + 2) == "(":
+        if tokens[i].text == "." and i + 2 < n and tokens[i + 1].text == "mount" and tokens[i + 2].text == "(":
             call_open = i + 2
             args = rs.parts(call_open)
             if len(args) >= 2:
@@ -279,18 +289,18 @@ def _collect_rocket_mounts(rs: RustSource) -> dict[str, str]:
                     a_start, a_end = args[1]
                     for j in range(a_start, a_end):
                         if (
-                            rs.text(j) == "routes"
+                            tokens[j].text == "routes"
                             and j + 2 < a_end
-                            and rs.text(j + 1) == "!"
-                            and rs.text(j + 2) == "["
-                            and (j + 2) in rs.closes
+                            and tokens[j + 1].text == "!"
+                            and tokens[j + 2].text == "["
+                            and (j + 2) in closes
                         ):
                             for h_start, h_end in rs.parts(j + 2):
                                 h = _extract_handler_name(rs, h_start, h_end)
                                 if h:
                                     prefixes[h] = prefix
                             break
-            i = rs.closes.get(call_open, call_open) + 1
+            i = closes.get(call_open, call_open) + 1
             continue
         i += 1
     return prefixes
@@ -331,10 +341,12 @@ class RustWebAdapter:
 
         # Collect cross-file Rocket mounts and Actix service prefixes when available
         handler_prefixes: dict[str, str] = {}
-        for _, _, rs in candidates:
+        scope_inlines_by_file: dict[str, list[tuple[str, str, str, int]]] = {}
+        for _, rel, rs in candidates:
             handler_prefixes.update(_collect_rocket_mounts(rs))
-            svc_prefixes, _ = _collect_scope_prefixes(rs)
+            svc_prefixes, scope_inline = _collect_scope_prefixes(rs)
             handler_prefixes.update(svc_prefixes)
+            scope_inlines_by_file[rel] = scope_inline
 
         seen: set[tuple[str, str, str, int, str]] = set()
 
@@ -364,7 +376,7 @@ class RustWebAdapter:
                 emit(method, full_path, rel, line, handler)
 
             # 2. Actix web::scope inline .route(...)
-            _, scope_inline = _collect_scope_prefixes(rs)
+            scope_inline = scope_inlines_by_file.get(rel, [])
             scope_lines = {line for _, _, _, line in scope_inline}
             for method, full_path, handler, line in scope_inline:
                 emit(method, full_path, rel, line, handler)
@@ -372,14 +384,20 @@ class RustWebAdapter:
             # 3. Axum .nest("/prefix", ...) and .route(...)
             local_routers = _collect_local_routers(rs)
             consumed_ranges: list[tuple[int, int]] = []
-            n = len(rs.tokens)
+            nested_vars: set[str] = set()
+            tokens = rs.tokens
+            closes = rs.closes
+            n = len(tokens)
             i = 0
             while i < n:
-                if rs.text(i) == "." and i + 2 < n and rs.text(i + 1) == "nest" and rs.text(i + 2) == "(" and (i + 2) in rs.closes:
+                if tokens[i].text == "." and i + 2 < n and tokens[i + 1].text == "nest" and tokens[i + 2].text == "(" and (i + 2) in closes:
                     call_open = i + 2
-                    call_close = rs.closes[call_open]
+                    call_close = closes[call_open]
                     args = rs.parts(call_open)
                     if len(args) >= 2:
+                        nested_var = _extract_handler_name(rs, *args[1])
+                        if nested_var in local_routers:
+                            nested_vars.add(nested_var)
                         prefix = rs.string(*args[0])
                         if prefix is not None:
                             a_start, a_end = args[1]
@@ -389,40 +407,22 @@ class RustWebAdapter:
                                 for method, sub_path, handler, line in inline:
                                     emit(method, _join_route_paths(prefix, sub_path), rel, line, handler)
                             else:
-                                var = _extract_handler_name(rs, a_start, a_end)
-                                for method, sub_path, handler, line in local_routers.get(var, ()):
+                                for method, sub_path, handler, line in local_routers.get(nested_var, ()):
                                     emit(method, _join_route_paths(prefix, sub_path), rel, line, handler)
                     i = call_close + 1
                     continue
                 i += 1
 
             # Collect top-level / un-nested `.route(...)` calls (excluding those consumed by `.nest`/`.scope`)
-            local_bound_lines = {
-                line for routes in local_routers.values() for _, _, _, line in routes
-            }
-            # Track which local router variables were actually nested so un-nested ones still emit
-            nested_vars: set[str] = set()
-            i = 0
-            while i < n:
-                if rs.text(i) == "." and i + 2 < n and rs.text(i + 1) == "nest" and rs.text(i + 2) == "(" and (i + 2) in rs.closes:
-                    args = rs.parts(i + 2)
-                    if len(args) >= 2:
-                        var = _extract_handler_name(rs, *args[1])
-                        if var in local_routers:
-                            nested_vars.add(var)
-                    i = rs.closes[i + 2] + 1
-                    continue
-                i += 1
             nested_lines = {
                 line for var in nested_vars for _, _, _, line in local_routers.get(var, ())
             }
-            _ = local_bound_lines
 
             i = 0
             while i < n:
-                if rs.text(i) == "." and i + 2 < n and rs.text(i + 1) == "route" and rs.text(i + 2) == "(" and (i + 2) in rs.closes:
+                if tokens[i].text == "." and i + 2 < n and tokens[i + 1].text == "route" and tokens[i + 2].text == "(" and (i + 2) in closes:
                     call_open = i + 2
-                    line = rs.line(i + 1)
+                    line = tokens[i + 1].line
                     in_consumed = any(lo <= i < hi for lo, hi in consumed_ranges)
                     if not in_consumed and line not in scope_lines and line not in nested_lines:
                         args = rs.parts(call_open)
@@ -431,7 +431,7 @@ class RustWebAdapter:
                             if raw_path is not None:
                                 for method, handler in _extract_axum_method_router(rs, *args[1]):
                                     emit(method, raw_path, rel, line, handler)
-                    i = rs.closes[call_open] + 1
+                    i = closes[call_open] + 1
                     continue
                 i += 1
 

@@ -12,7 +12,7 @@
 ## Low-Token Workflow
 
 - **Known symbol or error (single layer):** run `rg -n` (or `grep -rn` if `rg` is missing) scoped to a directory/file, then read only the matching line range. Note `.rgignore` keeps `research/` searchable.
-- **Unfamiliar or large file:** run `--outline <path>` (optional `--detail signatures` or `--detail docs`) before reading full source.
+- **Unfamiliar or large file:** run `--outline <path>` before reading full source. Add `--full` for line ranges or `--full --detail docs` for doc summaries.
 - **Cross-layer routes, callers, or blast radius:** use `--find <query>` (optional repeatable `--path <dir-or-file>` scoping; covers CSS / inline `<style>` `#id` selectors, non-minified `.json`, and Rust `.rs`), `--trace <path> --direction both --depth 2` (Python, JS/TS, inline `<script>` / Vue, Go, Rust, and Robot), or `--diff [REF]`. Open reported locations to confirm chains.
 - **In-progress changes:** start with `git diff --stat`, then `git diff -U2 -- <path>`.
 - **Keep output small:** prefer `--kind definition`, `--kind caller`, `--kind route`, or `--trace` over `--find ... --all` (which pulls in docs/comments via `[unclassified]`/`[other]`). Use `--limit N`, `-q`, or `jq` on `--json`, and run `--sql`, `--find`, `--trace`, and `--check` separately (`--sql` overrides the others).

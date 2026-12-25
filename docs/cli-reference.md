@@ -4,26 +4,35 @@ Detailed flags, edge cases, JSON fields, installation notes, and benchmarking fo
 
 ## `--outline <path>`
 
-Save tokens before reading large files or directories. Returns symbols and exact line ranges for Python (FastAPI/Flask route badges + constants), Next.js TS/React (`component`, `hook`, `fn`, `interface`, `type`, `route.ts` verb badges), Vue (`.vue` `<script>` blocks), Java/Kotlin/Spring Boot (`class`, `interface`, `object`, `method`, `fn`, `@RestController`, `@RequestMapping`/`@GetMapping` badges), Go (types, structs, interfaces, functions, and receiver methods), HTML and templates (script blocks, template references, multi-line opening tags, and landmark IDs, or every DOM ID with `--detail docs`), CSS (section comments, block at-rules such as `@media` and `@keyframes`, and selectors with line ranges), and JavaScript.
+The default text outline groups structural signatures and wiring hooks under one header per file. It shows decorated Python routes with their callable signatures and literal `emit()` calls in the handler body. For JavaScript, TypeScript, and Vue scripts, it also shows detected requests and links direct DOM ID listeners to requests in their inline callbacks.
 
-Pass a directory (e.g. `--outline src` or `--outline .`) for a project-wide outline (test files are skipped when app files exist, and `--limit` / `--all` control how many files are shown). Add `--detail structure` (default), `--detail signatures` (omits constants, adds callable signatures), or `--detail docs` (adds signatures plus the first docstring/comment summary line).
+Go files show registered HTTP methods and paths, including resolved router prefixes. In `.templ` files, htmx requests appear as hooks such as `hx-delete -> DELETE /items/{}`.
+
+Pass a directory for a project-wide outline. When app files exist, directory outlines omit test files. Use `--limit` or `--all` to control how many files are shown.
+
+Use `--full`, `-v`, or `--verbose` for the detailed text outline with exact line ranges. In full text or JSON, use `--detail structure` (default), `--detail signatures` (omits constants, adds callable signatures), or `--detail docs` (adds signatures plus the first docstring or comment summary line).
+
+Use `--budget TOKENS` to cap outline text at approximately one token per four characters, including line endings. If the requested format exceeds the budget, the outline falls back through compact (level 0), bridges only (level 1), and a list of bridge files with counts (level 2). A footer reports the estimate and selected level. The summary is cut at whole lines when needed, and very small budgets can be exceeded by the footer alone. The flag also works with `--diff` and requires text output.
+
+The file limit applies before budget reduction. The budget footer includes the number of files omitted by that limit when space permits. Use `--all --budget TOKENS` to apply the budget to the entire outline scope.
 
 For `.sql` files, the outline shows tables, indexes, views, triggers, and `ALTER TABLE` statements. Robot Framework suites and resources participate in directory outlines and show imports, test cases, tasks, and user keywords. Signature and docs views include keyword arguments and documentation.
 
 ```bash
 codemap-lint --outline app/routes.py
-codemap-lint --outline src --detail docs --limit 20
+codemap-lint --outline src --full --detail docs --limit 20
+codemap-lint --outline --diff --budget 300
 ```
 
 ```text
-# app/routes.py (142 lines)
-12-18   fn      get_orders      GET /api/orders
-20-34   fn      create_order    POST /api/orders
-36-88   class   OrderService
-40-62   method  OrderService.validate
+app/routes.py:
+  GET /api/orders -> get_orders()
+  POST /api/orders -> create_order() [emits: order.created]
+  class OrderService
+  OrderService.validate(self, order)
 ```
 
-When no symbols are extracted, text output says `(no symbols found)`. For file extensions without a dedicated parser, the outline also identifies the JavaScript fallback. JSON identifies that fallback with `parser_fallback`. When an explicitly selected HTML or XML file has a Robot Framework output signature, the outline skips it and JSON reports `skipped` as `generated_robot_output`.
+Full text reports `(no symbols found)` for empty outlines and identifies when it used the JavaScript fallback. JSON identifies that fallback with `parser_fallback`. When an explicitly selected HTML or XML file has a Robot Framework output signature, the outline skips it and JSON reports `skipped` as `generated_robot_output`.
 
 ## `--find <query>` and `--trace <start>`
 
@@ -47,7 +56,7 @@ Robot Framework keyword searches ignore case, spaces, and underscores by default
 The Robot caller search limit counts source locations. A location can list multiple matching keywords, and an inherited setup or teardown lists its first owner and the number of owners as `owner_count` in JSON when more than one test or task uses it. Traces still show each statically linked owner.
 
 ```bash
-codemap-lint --outline tests/checkout.robot --detail docs
+codemap-lint --outline tests/checkout.robot --full --detail docs
 codemap-lint --find 'Submit Order' --kind definition --kind caller
 codemap-lint --trace 'Submit Order' --direction both
 ```
@@ -84,11 +93,13 @@ codemap-lint --root services/orders --find OrderService --json
 
 Catches broken cross-layer contracts before they ship (exits `1` on errors).
 
-Text output shows up to 40 items per informational category and reports how many were omitted. Use `--limit` to adjust the limit, `--all` for details, or `-q` for errors only. Error details, JSON output, and exit codes are independent of this limit.
+The default text check prints one summary line for a clean scan. Failures add one line per issue, tagged with the affected bridge and the source location when available. Timing covers the check scan. With `--strict`, informational findings that affect the exit code also count as issues. Use `-q` to hide their details.
+
+Use `--full`, `-v`, or `--verbose` for the detailed text report. Full text shows up to 40 items per informational category and reports how many were omitted. Use `--limit` to adjust the limit, `--all` to lift it, or `-q` for errors only. Error details, JSON output, and exit codes are independent of this limit. Both `--check` and `--outline` accept `--compact` for compatibility with the default.
 
 For requests owned by another repo, declare exact signatures in `[external_api]`. The checker reports them as info after checking local routes. See the [configuration reference](configuration.md#apis-owned-by-another-repository).
 
-- **API coverage.** Counts distinct route paths, requests and URL references matched by path, and unresolved origins. If all counts are zero, text says `API coverage: no routes or requests detected` and JSON returns zero counts in `coverage`. A method mismatch still counts as a path match. Coverage does not affect the exit code, and `-q` hides the summary.
+- **API coverage.** Counts distinct route paths, requests and URL references matched by path, and unresolved origins. If all counts are zero, full text says `API coverage: no routes or requests detected` and JSON returns zero counts in `coverage`. A method mismatch still counts as a path match. Coverage does not affect the exit code, and `-q` hides the summary.
 - **Unresolved requests.** Informational findings explain when a host or base URL could not be determined or when a wrapper argument was unavailable for route or method matching. JSON includes the explanation in `reason`.
 - **Unmapped requests.** Finds URLs in fetch, Axios, HTMX, Thymeleaf, and JSP that have no matching route in a supported framework.
 - **HTTP method mismatches:** `fetch('/api/orders', { method: 'DELETE' })` against a `GET`/`POST`-only route.
@@ -99,12 +110,13 @@ For requests owned by another repo, declare exact signatures in `[external_api]`
   Spring config checks skip commented-out `@Value` reads and include discovered `.properties` files under `src/main/resources` referenced by literal `@PropertySource("classpath:...")` paths.
 - **Proxy awareness (`proxied_fetches`).** Vite `server.proxy` and `preview.proxy` and Next.js `rewrites()` downgrade matching relative fetches to info findings when the proxy prefix has no local backend routes. Local backend routes still enforce `unmapped_fetches` and `method_mismatches`.
 - **Multi-repo root hint (`nested_git_repos`).** Warns when run on a parent directory containing multiple git repositories without `.git`, `.codemap.toml`, or `pyproject.toml`, advising `--root <repo>`.
-- **Scan coverage honesty (`scan_coverage` / `Coverage:`).** Text output ends with `Coverage: complete | partial (...) | unavailable (...)` and a deterministic `Next:` command hint (omitted with `-q`). In JSON, `--diff` and `--doctor` always include `scan_coverage`, while `--check`, `--sql`, `--find`, and `--trace` include `scan_coverage` whenever the scan is `partial` or `unavailable` (oversized files skipped, parse/adapter diagnostics, unresolved routes/origins/wrappers, or dynamic SQL).
+- **Scan coverage (`scan_coverage` / `Coverage:`).** The compact summary notes partial scans. Full text ends with `Coverage: complete | partial (...) | unavailable (...)` and a `Next:` command hint (omitted with `-q`). In JSON, `--diff` and `--doctor` always include `scan_coverage`, while `--check`, `--sql`, `--find`, and `--trace` include `scan_coverage` whenever the scan is `partial` or `unavailable` (oversized files skipped, parse/adapter diagnostics, unresolved routes/origins/wrappers, or dynamic SQL).
 - **Opt-in contracts (`.codemap.toml`):** multi-service cross-port checks, static AST settings validation + Levenshtein-1 typo detection, and canonical helper duplicate checks.
 
 ```bash
 codemap-lint --check
-codemap-lint --check -q            # errors only (hide info findings)
+codemap-lint --check --full
+codemap-lint --check --full -q
 codemap-lint --check --json
 ```
 
@@ -144,6 +156,20 @@ codemap-lint --diff --strict   # exits 1 when wiring_error_count > 0
 ```
 
 `--diff` always reports `scan_coverage` in JSON (`complete`, `partial`, or `unavailable` for non-git repos / invalid refs) and ends text output with `Coverage:` and `Next:` lines.
+
+Combine `--diff` with `--outline` or `--check` to scope that command to Git changes. Without a ref, the scope includes staged, unstaged, and untracked changes. An explicit ref compares tracked files in the working tree against that ref.
+
+- `--outline --diff` includes changed files and unchanged counterparts that share an API route, DOM ID, handler, or literal event topic. An outline path narrows the changed files used as starting points. Counterparts can still come from anywhere in the project. The output limit applies to counterparts, so every matching changed file is shown.
+- `--check --diff` scans the live project and reports only issues tied to a changed file or its bridge. Former route, DOM, and handler definitions can tie an unchanged reference to a deletion. The check also includes affected references in configured docs and changed Markdown files. A `[DOC]` finding contributes to exit status 1, even when plain `--check` passes.
+
+Both commands use compact text by default and accept `--full` for detailed text. If Git or the working tree is unavailable, they warn on stderr and exit with status 1.
+
+```bash
+codemap-lint --outline --diff
+codemap-lint --outline src --diff main --full
+codemap-lint --check --diff
+codemap-lint --check --diff HEAD~1 --full
+```
 
 ## Installation Notes
 

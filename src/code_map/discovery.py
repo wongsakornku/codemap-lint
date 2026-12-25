@@ -243,7 +243,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
 
 
 class _IgnoreRule:
-    __slots__ = ("negated", "dir_only", "base_rel", "anchored", "regex")
+    __slots__ = ("negated", "dir_only", "base_rel", "anchored", "regex", "_prefix", "_prefix_len")
 
     def __init__(self, base_rel: str, negated: bool, dir_only: bool, anchored: bool, patterns: list[str]) -> None:
         self.base_rel = base_rel
@@ -251,21 +251,25 @@ class _IgnoreRule:
         self.dir_only = dir_only
         self.anchored = anchored
         self.regex = re.compile("|".join(patterns))
+        self._prefix = base_rel + "/" if base_rel else ""
+        self._prefix_len = len(self._prefix)
 
     def matches(self, path_rel: str, is_dir: bool) -> bool:
         if self.dir_only and not is_dir:
             return False
-        if self.base_rel:
-            prefix = self.base_rel + "/"
-            if not path_rel.startswith(prefix):
+        if self._prefix_len:
+            if not path_rel.startswith(self._prefix):
                 return False
-            sub = path_rel[len(prefix) :]
+            sub = path_rel[self._prefix_len :]
         else:
             sub = path_rel
+        match = self.regex.match
         if self.anchored:
-            return bool(self.regex.match(sub))
+            return bool(match(sub))
+        if "/" not in sub:
+            return bool(match(sub))
         name = sub.rsplit("/", 1)[-1]
-        return bool(self.regex.match(name) or self.regex.match(sub))
+        return bool(match(name) or match(sub))
 
 
 def _git_info_exclude_path(root: Path | str) -> str | None:
@@ -469,7 +473,7 @@ def _is_large_or_minified_bundle(
                 sample = f.read(_MINIFIED_PROBE_BYTES).decode("utf-8", errors="replace")
         except OSError:
             return False
-        if any(len(line) > _MINIFIED_LINE_LEN for line in sample.split("\n")):
+        if len(sample) > _MINIFIED_LINE_LEN and max(map(len, sample.split("\n"))) > _MINIFIED_LINE_LEN:
             return True
     return False
 
@@ -487,6 +491,71 @@ def is_robot_artifact(fp: str | Path) -> bool:
     return marker.search(head) is not None
 
 
+def classify_file(out: DiscoveredFiles, abs_fp: str, rel: str) -> None:
+    name = rel.rsplit("/", 1)[-1]
+    out.all_files.append(abs_fp)
+
+    if name.endswith(".py"):
+        if name.endswith(_GENERATED_PY_SUFFIXES):
+            return
+        if _is_test_py(rel):
+            out.py_test_files.append(abs_fp)
+        else:
+            out.py_files.append(abs_fp)
+    elif name.endswith(ROBOT_EXTS):
+        out.robot_files.append(abs_fp)
+    elif name.endswith((*HTML_EXTS, ".vue")):
+        out.html_files.append(abs_fp)
+    elif name.endswith(JSP_EXTS):
+        out.jsp_files.append(abs_fp)
+    elif name.endswith(TS_EXTS):
+        if name.endswith(_GENERATED_JS_TS_SUFFIXES):
+            return
+        if _is_test_js_ts(rel):
+            out.ts_test_files.append(abs_fp)
+        else:
+            out.ts_files.append(abs_fp)
+    elif name.endswith(JS_EXTS):
+        if name.endswith(_GENERATED_JS_TS_SUFFIXES):
+            return
+        if _is_test_js_ts(rel):
+            out.ts_test_files.append(abs_fp)
+        else:
+            out.js_files.append(abs_fp)
+            if not _is_vendor_js(rel):
+                out.js_non_vendor_files.append(abs_fp)
+    elif name.endswith(".go"):
+        if "/vendor/" in "/" + rel or name.endswith(("_templ.go", ".pb.go")):
+            return
+        if name.endswith("_test.go"):
+            out.go_test_files.append(abs_fp)
+        else:
+            out.go_files.append(abs_fp)
+    elif name.endswith(".rs"):
+        if _is_test_rust(rel, name):
+            out.rust_test_files.append(abs_fp)
+        else:
+            out.rust_files.append(abs_fp)
+    elif name.endswith(JVM_EXTS):
+        if _is_test_java(rel, name):
+            out.java_test_files.append(abs_fp)
+        else:
+            out.java_files.append(abs_fp)
+    elif _SPRING_CFG_RE.match(name):
+        out.spring_config_files.append(abs_fp)
+    elif name.endswith(".css") and not name.endswith(".min.css"):
+        out.css_files.append(abs_fp)
+    elif name in (".env.example", ".env.sample", ".env.template", ".env.local.example"):
+        out.env_files.append(abs_fp)
+    elif name.endswith(".sh"):
+        out.shell_files.append(abs_fp)
+
+    if name.endswith(".md") or name == ".cursorrules":
+        out.doc_files.append(abs_fp)
+    if _is_other_text(rel):
+        out.other_files.append(abs_fp)
+
+
 def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
     """Walk root via os.scandir respecting scoped .gitignore rules and classify discovered files."""
     matcher = GitIgnoreMatcher(root, config.exclude)
@@ -495,16 +564,16 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
     root_rules = list(matcher.load_dir(root, ""))
 
     def _walk(dir_path: str, cur_rel: str, active_rules: list[_IgnoreRule]) -> None:
-        if cur_rel:
-            local = matcher.load_dir(dir_path, cur_rel)
-            if local:
-                active_rules = active_rules + local
-
         try:
             with os.scandir(dir_path) as it:
                 entries = sorted(it, key=lambda e: e.name)
         except OSError:
             return
+
+        if cur_rel and any(e.name == ".gitignore" for e in entries):
+            local = matcher.load_dir(dir_path, cur_rel)
+            if local:
+                active_rules = active_rules + local
 
         sub_dirs: list[tuple[str, str]] = []
         for entry in entries:
@@ -548,67 +617,7 @@ def discover_files(root: Path, config: ProjectConfig) -> DiscoveredFiles:
                 if max_bytes > 0 and fsize is not None and fsize > max_bytes:
                     out.skipped_oversized.append(rel)
                 continue
-            out.all_files.append(abs_fp)
-
-            if name.endswith(".py"):
-                if name.endswith(_GENERATED_PY_SUFFIXES):
-                    continue
-                if _is_test_py(rel):
-                    out.py_test_files.append(abs_fp)
-                else:
-                    out.py_files.append(abs_fp)
-            elif name.endswith(ROBOT_EXTS):
-                out.robot_files.append(abs_fp)
-            elif name.endswith((*HTML_EXTS, ".vue")):
-                out.html_files.append(abs_fp)
-            elif name.endswith(JSP_EXTS):
-                out.jsp_files.append(abs_fp)
-            elif name.endswith(TS_EXTS):
-                if name.endswith(_GENERATED_JS_TS_SUFFIXES):
-                    continue
-                if _is_test_js_ts(rel):
-                    out.ts_test_files.append(abs_fp)
-                else:
-                    out.ts_files.append(abs_fp)
-            elif name.endswith(JS_EXTS):
-                if name.endswith(_GENERATED_JS_TS_SUFFIXES):
-                    continue
-                if _is_test_js_ts(rel):
-                    out.ts_test_files.append(abs_fp)
-                else:
-                    out.js_files.append(abs_fp)
-                    if not _is_vendor_js(rel):
-                        out.js_non_vendor_files.append(abs_fp)
-            elif name.endswith(".go"):
-                if "/vendor/" in "/" + rel or name.endswith(("_templ.go", ".pb.go")):
-                    continue
-                if name.endswith("_test.go"):
-                    out.go_test_files.append(abs_fp)
-                else:
-                    out.go_files.append(abs_fp)
-            elif name.endswith(".rs"):
-                if _is_test_rust(rel, name):
-                    out.rust_test_files.append(abs_fp)
-                else:
-                    out.rust_files.append(abs_fp)
-            elif name.endswith(JVM_EXTS):
-                if _is_test_java(rel, name):
-                    out.java_test_files.append(abs_fp)
-                else:
-                    out.java_files.append(abs_fp)
-            elif _SPRING_CFG_RE.match(name):
-                out.spring_config_files.append(abs_fp)
-            elif name.endswith(".css") and not name.endswith(".min.css"):
-                out.css_files.append(abs_fp)
-            elif name in (".env.example", ".env.sample", ".env.template", ".env.local.example"):
-                out.env_files.append(abs_fp)
-            elif name.endswith(".sh"):
-                out.shell_files.append(abs_fp)
-
-            if name.endswith(".md") or name == ".cursorrules":
-                out.doc_files.append(abs_fp)
-            if _is_other_text(rel):
-                out.other_files.append(abs_fp)
+            classify_file(out, abs_fp, rel)
 
         for sub_path, sub_rel in sub_dirs:
             _walk(sub_path, sub_rel, active_rules)

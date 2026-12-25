@@ -11,7 +11,7 @@ from code_map.core.cache import FileCache, atomic_write_text
 from code_map.core.constants import DEFAULT_OUTPUT_LIMIT, HTTP_VERBS
 from code_map.core.models import ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig
 from code_map.discovery import rel_path
-from code_map.frameworks.common import normalize_api_path
+from code_map.frameworks.common import iter_func_defs, normalize_api_path
 from code_map.parsers.common import cap_results, enclosing_fn, exact_text_pattern, sub_limit
 
 _ATTR_FUNCS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
@@ -111,34 +111,69 @@ def _first_doc_line(doc: str | None) -> str:
     return ""
 
 
+def _literal_emits(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, ...]:
+    events: dict[str, None] = {}
+    pending: list[ast.AST] = list(reversed(node.body))
+    while pending:
+        child = pending.pop()
+        if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        if isinstance(child, ast.Call) and child.args and _is_str(child.args[0]):
+            callee = child.func
+            if (
+                isinstance(callee, ast.Name) and callee.id == "emit"
+                or isinstance(callee, ast.Attribute) and callee.attr == "emit"
+            ):
+                event = child.args[0].value
+                if event and event.isprintable():
+                    events[event] = None
+        pending.extend(reversed(list(ast.iter_child_nodes(child))))
+    return tuple(events)
+
+
 def outline_python(
     abs_path: Path,
     cache: FileCache,
     route_label_fn: Callable[[ast.AST], str] | None = None,
     *,
     detail: str = "structure",
+    include_emits: bool = False,
+    include_signatures: bool = False,
+    route_labels: dict[int, list[str]] | None = None,
 ) -> list[OutlineItem]:
     """Extract top-level functions, classes, methods, and UPPER_CASE constants with line ranges."""
     tree = cache.parse_ast(str(abs_path))
     if tree is None or not isinstance(tree, ast.Module):
         return []
-    want_sig = detail in ("signatures", "docs")
+    want_sig = include_signatures or detail in ("signatures", "docs")
     want_doc = detail == "docs"
     want_const = detail != "signatures"
+    include_emits = include_emits and "emit" in cache.read_text(str(abs_path))
     items: list[OutlineItem] = []
+
+    def function_items(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[OutlineItem]:
+        labels = (route_labels or {}).get(node.lineno) or [route_label_fn(node) if route_label_fn else ""]
+        sig = _python_fn_signature(node) if want_sig else ""
+        doc = _first_doc_line(ast.get_docstring(node)) if want_doc else ""
+        emits = _literal_emits(node) if include_emits and any(labels) else ()
+        return [
+            OutlineItem("fn", node.name, node.lineno, node.end_lineno or node.lineno,
+                        extra=label, signature=sig, doc=doc, emits=emits)
+            for label in labels
+        ]
+
+    emitted_lines = set()
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            end = getattr(node, "end_lineno", node.lineno) or node.lineno
-            route = route_label_fn(node) if route_label_fn else ""
-            sig = _python_fn_signature(node) if want_sig else ""
-            doc = _first_doc_line(ast.get_docstring(node)) if want_doc else ""
-            items.append(OutlineItem("fn", node.name, node.lineno, end, extra=route, signature=sig, doc=doc))
+            emitted_lines.add(node.lineno)
+            items.extend(function_items(node))
         elif isinstance(node, ast.ClassDef):
             end = getattr(node, "end_lineno", node.lineno) or node.lineno
             cls_doc = _first_doc_line(ast.get_docstring(node)) if want_doc else ""
             items.append(OutlineItem("class", node.name, node.lineno, end, doc=cls_doc))
             for sub in node.body:
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    emitted_lines.add(sub.lineno)
                     sub_end = getattr(sub, "end_lineno", sub.lineno) or sub.lineno
                     sub_route = route_label_fn(sub) if route_label_fn else ""
                     sub_sig = _python_fn_signature(sub) if want_sig else ""
@@ -147,6 +182,7 @@ def outline_python(
                         OutlineItem(
                             "method", f"{node.name}.{sub.name}", sub.lineno, sub_end,
                             extra=sub_route, signature=sub_sig, doc=sub_doc,
+                            emits=_literal_emits(sub) if include_emits and sub_route else (),
                         )
                     )
         elif want_const and isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -155,6 +191,11 @@ def outline_python(
             for t in targets:
                 if isinstance(t, ast.Name) and is_const_name(t.id):
                     items.append(OutlineItem("const", t.id, node.lineno, end))
+    if route_labels and route_labels.keys() - emitted_lines:
+        for node in iter_func_defs(tree.body):
+            if node.lineno in route_labels and node.lineno not in emitted_lines:
+                items.extend(function_items(node))
+        items.sort(key=lambda item: item.start_line)
     return items
 
 
@@ -171,6 +212,12 @@ def _symbol_line_scores(lines: list[str], needle: str) -> list[int]:
         else:
             scores.append(scores[-1] + line.count("'") + line.count('"'))
     return scores
+
+
+_ADJACENT_STR_RE = re.compile(r"""["'](?:\s|#[^\n]*\n)*[rRbBfFuU]{0,2}["']""")
+_PY_ENV_WRAPPER_HINT_RE = re.compile(
+    r"""\b(?:getenv|environ\.(?:get|setdefault))\s*\(\s*(?!["'])|\benviron\s*\[\s*(?!["'])"""
+)
 
 
 def find_python_symbols(
@@ -227,6 +274,15 @@ def find_python_symbols(
     iter_children = ast.iter_child_nodes
 
     for fp in files:
+        if query.isascii():
+            src = cache.read_text(fp)
+            if (
+                src.isascii()
+                and q not in cache.lowercase_text(fp)
+                and "\\" not in src
+                and _ADJACENT_STR_RE.search(src) is None
+            ):
+                continue
         tree = cache.parse_ast(fp)
         if tree is None or not isinstance(tree, ast.Module):
             continue
@@ -644,6 +700,8 @@ def _find_py_env_wrappers(files: list[str], cache: FileCache) -> set[str]:
     for fp in files:
         src = cache.read_text(fp)
         if "environ" not in src and "getenv" not in src:
+            continue
+        if src.isascii() and ("def " not in src or _PY_ENV_WRAPPER_HINT_RE.search(src) is None):
             continue
         wrappers.update(_cached_python_rows(
             fp, cache, "env",
