@@ -105,6 +105,9 @@ pub struct Args {
     errors_only: bool,
     #[arg(long = "json", overrides_with = "as_json")]
     as_json: bool,
+    /// Expose only the 5 core tools (check, diff, check_docs, find, trace) in mcp mode
+    #[arg(long)]
+    lean: bool,
     #[arg(value_enum)]
     command: Option<Command>,
 }
@@ -214,6 +217,9 @@ fn run_main() -> i32 {
     {
         return input_error("mcp takes startup options only; pass analysis options in the tool call", false);
     }
+    if args.lean && !mcp {
+        return input_error("--lean requires mcp", args.as_json);
+    }
     if !args.kind.is_empty() && args.find.is_empty() {
         return input_error("--kind requires --find", args.as_json);
     }
@@ -286,7 +292,7 @@ fn run_main() -> i32 {
     let mut limit = args.limit.map(|n| n as usize).unwrap_or(config.output_limit);
     if args.all { limit = 0; }
     if mcp {
-        return match crate::mcp::run(root, config, args.parse_cache, limit) {
+        return match crate::mcp::run(root, config, args.parse_cache, limit, args.lean) {
             Ok(()) => 0,
             Err(error) => input_error(&format!("MCP server: {error:#}"), false),
         };

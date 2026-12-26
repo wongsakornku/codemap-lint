@@ -1,0 +1,22 @@
+{
+  "name": "codemap-lint",
+  "version": "0.2.0",
+  "description": "Zero-build cross-layer wiring verifier for CI and AI coding agents",
+  "license": "MIT",
+  "repository": "https://github.com/wongsakornku/codemap-lint",
+  "homepage": "https://github.com/wongsakornku/codemap-lint",
+  "keywords": [
+    "wiring",
+    "linter",
+    "htmx",
+    "fastapi",
+    "django",
+    "go",
+    "spring-boot",
+    "rust",
+    "ci",
+    "agents"
+  ],
+  "hooks": "./hooks/hooks.json",
+  "skills": "./skills/"
+}
