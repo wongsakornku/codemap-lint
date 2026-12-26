@@ -26,6 +26,9 @@ use crate::models::ProjectConfig;
 #[derive(Clone)]
 struct Cmr(Arc<Project>);
 
+#[derive(Clone)]
+struct LeanCmr(Arc<Project>);
+
 struct Project {
     root: PathBuf,
     config: ProjectConfig,
@@ -307,25 +310,79 @@ impl Cmr {
 )]
 impl ServerHandler for Cmr {}
 
+#[tool_router]
+impl LeanCmr {
+    #[tool(
+        description = "Check cross-layer wiring for routes, callers, DOM IDs, configuration and environment variables.",
+        annotations(read_only_hint = true)
+    )]
+    async fn check(&self, params: Parameters<CheckArgs>) -> CallToolResult {
+        Cmr(Arc::clone(&self.0)).check(params).await
+    }
+
+    #[tool(
+        description = "Map Git changes to impacted routes, callers, SQL and wiring errors.",
+        annotations(read_only_hint = true)
+    )]
+    async fn diff(&self, params: Parameters<DiffArgs>) -> CallToolResult {
+        Cmr(Arc::clone(&self.0)).diff(params).await
+    }
+
+    #[tool(
+        description = "Check that references in project documentation match the current code.",
+        annotations(read_only_hint = true)
+    )]
+    async fn check_docs(&self, params: Parameters<CheckDocsArgs>) -> CallToolResult {
+        Cmr(Arc::clone(&self.0)).check_docs(params).await
+    }
+
+    #[tool(
+        description = "Find routes, symbol definitions, callers or text in the project.",
+        annotations(read_only_hint = true)
+    )]
+    async fn find(&self, params: Parameters<FindArgs>) -> CallToolResult {
+        Cmr(Arc::clone(&self.0)).find(params).await
+    }
+
+    #[tool(
+        description = "Trace a route or symbol's upstream callers, downstream calls, or shortest path to another node.",
+        annotations(read_only_hint = true)
+    )]
+    async fn trace(&self, params: Parameters<TraceArgs>) -> CallToolResult {
+        Cmr(Arc::clone(&self.0)).trace(params).await
+    }
+}
+
+#[tool_handler(
+    name = "cmr",
+    instructions = "Analyze the project selected when starting codemap-lint mcp --lean. Paths are relative to that project."
+)]
+impl ServerHandler for LeanCmr {}
+
 pub(crate) fn run(
     root: PathBuf,
     config: ProjectConfig,
     parse_cache: Option<PathBuf>,
     limit: usize,
+    lean: bool,
 ) -> anyhow::Result<()> {
     let root = root.canonicalize()?;
-    let server = Cmr(Arc::new(Project {
+    let project = Arc::new(Project {
         root,
         config,
         parse_cache,
         limit,
         scan: Arc::new(Semaphore::new(1)),
-    }));
+    });
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            server.serve(stdio()).await?.waiting().await?;
+            if lean {
+                LeanCmr(project).serve(stdio()).await?.waiting().await?;
+            } else {
+                Cmr(project).serve(stdio()).await?.waiting().await?;
+            }
             Ok(())
         })
 }

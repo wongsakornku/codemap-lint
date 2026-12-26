@@ -4271,3 +4271,68 @@ fn generate_baseline_and_ratchet_new_issues() {
 
     fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn mcp_lean_exposes_five_core_tools_and_rejects_flag_without_mcp() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let bad = Command::new(bin()).args(["--lean", "--check"]).output().unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("--lean requires mcp"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    let tmp = tempfile_dir("mcp-lean");
+    fs::write(
+        tmp.join("server.py"),
+        "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/api/ping')\ndef ping():\n    return {}\n",
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["mcp", "--lean", "--root"])
+        .arg(&tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    writeln!(
+        input,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "codemap-lint-test", "version": "1"}
+            }
+        })
+    )
+    .unwrap();
+    let init: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+    assert!(init.get("error").is_none(), "{init}");
+    writeln!(input, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
+
+    writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})).unwrap();
+    let listed: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, vec!["check", "check_docs", "diff", "find", "trace"]);
+    for tool in tools {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "tool missing readOnlyHint: {tool}");
+    }
+
+    drop(input);
+    let _ = child.wait();
+    fs::remove_dir_all(tmp).unwrap();
+}

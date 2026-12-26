@@ -118,6 +118,9 @@ pub struct Args {
     /// Generate a [baseline] TOML file from current findings (stdout if PATH omitted)
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "PATH")]
     generate_baseline: Option<String>,
+    /// Expose only the 5 core tools (check, diff, check_docs, find, trace) in mcp mode
+    #[arg(long)]
+    lean: bool,
     #[arg(value_enum)]
     command: Option<Command>,
 }
@@ -244,6 +247,9 @@ fn run_main() -> i32 {
     if is_sarif && unsupported_sarif_mode {
         return input_error("--format sarif is supported with --check and --check-docs", false);
     }
+    if args.lean && !mcp {
+        return input_error("--lean requires mcp", as_json);
+    }
     if !args.kind.is_empty() && args.find.is_empty() {
         return input_error("--kind requires --find", as_json);
     }
@@ -333,7 +339,7 @@ fn run_main() -> i32 {
     let mut limit = args.limit.map(|n| n as usize).unwrap_or(config.output_limit);
     if args.all { limit = 0; }
     if mcp {
-        return match crate::mcp::run(root, config, args.parse_cache, limit) {
+        return match crate::mcp::run(root, config, args.parse_cache, limit, args.lean) {
             Ok(()) => 0,
             Err(error) => input_error(&format!("MCP server: {error:#}"), false),
         };
