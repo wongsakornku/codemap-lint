@@ -1,6 +1,6 @@
 # codemap-lint
 
-![Terminal demo showing codemap-lint finding a FastAPI route, flagging an HTMX method mismatch, and passing after the fix](docs/codemap-lint-demo.gif)
+![Terminal demo showing codemap-lint finding a FastAPI route, flagging an HTMX method mismatch, and passing after the fix](https://raw.githubusercontent.com/wongsakornku/codemap-lint/main/docs/codemap-lint-demo.gif)
 
 [![PyPI version](https://img.shields.io/pypi/v/codemap-lint)](https://pypi.org/project/codemap-lint/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -142,7 +142,7 @@ Follow a backend-only Go endpoint from route registration through handler, servi
 codemap-lint --trace /api/orders --depth 3
 ```
 
-![Terminal demo running codemap-lint trace and showing the route, handler, service, and store with file and line numbers](docs/codemap-lint-backend-demo.gif)
+![Terminal demo running codemap-lint trace and showing the route, handler, service, and store with file and line numbers](https://raw.githubusercontent.com/wongsakornku/codemap-lint/main/docs/codemap-lint-backend-demo.gif)
 
 ```text
   GET /api/orders -> main.go:7
