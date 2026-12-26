@@ -4144,3 +4144,130 @@ fn mcp_python_outline_includes_nested_tool_routes() {
     assert!(outline.contains("TOOL /mcp/tools/nested_ping"), "outline missing nested MCP tool: {outline}");
     fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn check_and_check_docs_emit_valid_sarif_210() {
+    let tmp = tempfile_dir("sarif-output");
+    fs::create_dir_all(tmp.join("templates")).unwrap();
+    fs::write(
+        tmp.join("app.py"),
+        "from fastapi import FastAPI\napp = FastAPI()\n@app.post('/api/orders')\ndef create_order():\n    return {'ok': True}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("templates/orders.html"),
+        "<button hx-get=\"/api/orders\">Create</button>\n",
+    )
+    .unwrap();
+    fs::write(tmp.join("AGENTS.md"), "Check `src/missing_file.rs`.\n").unwrap();
+
+    let check_out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--format", "sarif"])
+        .output()
+        .unwrap();
+    assert_eq!(check_out.status.code(), Some(1));
+    let sarif: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "codemap-lint");
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert!(
+        results.iter().any(|r| {
+            r["ruleId"] == "method_mismatches"
+                && r["level"] == "error"
+                && r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "templates/orders.html"
+                && r["locations"][0]["physicalLocation"]["region"]["startLine"] == 1
+        }),
+        "missing expected SARIF method_mismatches result: {sarif}"
+    );
+
+    let docs_out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check-docs", "--format", "sarif"])
+        .output()
+        .unwrap();
+    assert_eq!(docs_out.status.code(), Some(1));
+    let docs_sarif: serde_json::Value = serde_json::from_slice(&docs_out.stdout).unwrap();
+    assert_eq!(docs_sarif["version"], "2.1.0");
+    let doc_results = docs_sarif["runs"][0]["results"].as_array().unwrap();
+    assert!(
+        doc_results.iter().any(|r| {
+            r["ruleId"] == "doc_issues"
+                && r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "AGENTS.md"
+                && r["locations"][0]["physicalLocation"]["region"]["startLine"] == 1
+        }),
+        "missing expected SARIF doc_issues result: {docs_sarif}"
+    );
+
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn generate_baseline_and_ratchet_new_issues() {
+    let tmp = tempfile_dir("baseline-ratchet");
+    fs::create_dir_all(tmp.join("templates")).unwrap();
+    fs::write(
+        tmp.join("app.py"),
+        "from fastapi import FastAPI\napp = FastAPI()\n@app.post('/api/orders')\ndef create_order():\n    return {'ok': True}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("templates/orders.html"),
+        "<button hx-get=\"/api/orders\">Create</button>\n<button hx-post=\"/api/legacy-missing\">Old</button>\n",
+    )
+    .unwrap();
+    let baseline_path = tmp.join(".codemap-baseline.toml");
+
+    let gen_out = Command::new(bin())
+        .args([
+            "--root",
+            tmp.to_str().unwrap(),
+            "--check",
+            "--generate-baseline",
+            baseline_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(gen_out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&gen_out.stderr));
+    let base_text = fs::read_to_string(&baseline_path).unwrap();
+    assert!(base_text.contains("[baseline]"), "baseline missing header: {base_text}");
+    assert!(base_text.contains("GET /api/orders"), "baseline missing method mismatch: {base_text}");
+    assert!(base_text.contains("/api/legacy-missing"), "baseline missing unmapped fetch: {base_text}");
+
+    // Existing issues are suppressed by baseline.
+    let ok = Command::new(bin())
+        .args([
+            "--root",
+            tmp.to_str().unwrap(),
+            "--check",
+            "--baseline",
+            baseline_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ok.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&ok.stdout));
+
+    // A newly introduced broken route still fails and reports only the new issue.
+    fs::write(
+        tmp.join("templates/orders.html"),
+        "<button hx-get=\"/api/orders\">Create</button>\n<button hx-post=\"/api/legacy-missing\">Old</button>\n<button hx-delete=\"/api/new-broken\">New</button>\n",
+    )
+    .unwrap();
+    let fail = Command::new(bin())
+        .args([
+            "--root",
+            tmp.to_str().unwrap(),
+            "--check",
+            "--baseline",
+            baseline_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail.status.code(), Some(1));
+    let body: serde_json::Value = serde_json::from_slice(&fail.stdout).unwrap();
+    assert!(body.get("method_mismatches").is_none(), "baselined mismatch should be suppressed: {body}");
+    let unmapped = body["unmapped_fetches"].as_array().unwrap();
+    assert_eq!(unmapped.len(), 1, "expected only new unmapped fetch: {body}");
+    assert_eq!(unmapped[0]["raw"], "/api/new-broken");
+
+    fs::remove_dir_all(tmp).unwrap();
+}
