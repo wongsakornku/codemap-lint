@@ -1328,7 +1328,13 @@ pub fn format_check_docs(res: &Value) -> String {
         let extra = if missing != token { format!(" ({missing})") } else { String::new() };
         lines.push(format!("  {kind} `{token}`{extra} -> {}", format_locs(locs)));
     }
-    if !checked.is_empty() && findings.is_empty() && arr(res, "missing_docs").is_empty() {
+    let agent_issues = arr(res, "agent_doc_issues");
+    for issue in agent_issues {
+        let file = issue["file"].as_str().unwrap_or("");
+        let msg = issue["message"].as_str().unwrap_or("");
+        lines.push(format!("  [agent-docs] {file}: {msg}"));
+    }
+    if !checked.is_empty() && findings.is_empty() && arr(res, "missing_docs").is_empty() && agent_issues.is_empty() {
         lines.push("OK (every backticked name/path/route/#id exists)".into());
     } else if !findings.is_empty() {
         lines.push("Next: codemap-lint --find <symbol> · codemap-lint --check".into());

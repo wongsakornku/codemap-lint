@@ -918,9 +918,55 @@ pub fn check_docs(root: &std::path::Path, cache: &mut FileCache, discovered: &Di
             }
         }
     }
+    const AGENT_DOC_MAX_BYTES: u64 = 32 * 1024;
+    let mut agent_doc_issues = Vec::new();
+    let check_agent_root = doc_files.is_none()
+        || docs_checked.iter().any(|d| d == "AGENTS.md" || d == "CLAUDE.md");
+    if check_agent_root {
+        let agents_path = root.join("AGENTS.md");
+        let claude_path = root.join("CLAUDE.md");
+        let agents_meta = std::fs::symlink_metadata(&agents_path).ok();
+        let claude_meta = std::fs::symlink_metadata(&claude_path).ok();
+        for (name, path, meta) in [
+            ("AGENTS.md", &agents_path, &agents_meta),
+            ("CLAUDE.md", &claude_path, &claude_meta),
+        ] {
+            if meta.is_some()
+                && let Ok(real_meta) = std::fs::metadata(path)
+                && real_meta.is_file()
+                && real_meta.len() > AGENT_DOC_MAX_BYTES
+            {
+                let len = real_meta.len();
+                agent_doc_issues.push(json!({
+                    "file": name,
+                    "kind": "size_limit",
+                    "bytes": len,
+                    "limit": AGENT_DOC_MAX_BYTES,
+                    "message": format!("{name} is {len} bytes (exceeds 32 KiB Codex instruction limit)")
+                }));
+            }
+        }
+        if let (Some(am), Some(cm)) = (&agents_meta, &claude_meta) {
+            let is_symlink = am.file_type().is_symlink() || cm.file_type().is_symlink();
+            let agents_text = if is_symlink { String::new() } else { std::fs::read_to_string(&agents_path).unwrap_or_default() };
+            let claude_text = if is_symlink { String::new() } else { std::fs::read_to_string(&claude_path).unwrap_or_default() };
+            let has_include = claude_text.contains("@AGENTS.md") || agents_text.contains("@CLAUDE.md");
+            if !is_symlink && !has_include {
+                agent_doc_issues.push(json!({
+                    "file": "CLAUDE.md",
+                    "kind": "unlinked_agent_docs",
+                    "message": "Both AGENTS.md and CLAUDE.md exist without symlink or @AGENTS.md include; risk of instruction drift"
+                }));
+            }
+        }
+    }
+
     let mut out = json!({"docs_checked": docs_checked, "missing": missing});
     if !missing_docs.is_empty() {
         out["missing_docs"] = json!(missing_docs);
+    }
+    if !agent_doc_issues.is_empty() {
+        out["agent_doc_issues"] = json!(agent_doc_issues);
     }
     out
 }

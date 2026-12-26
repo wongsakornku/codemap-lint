@@ -4201,6 +4201,68 @@ fn check_and_check_docs_emit_valid_sarif_210() {
 }
 
 #[test]
+fn check_docs_v2_verifies_agent_doc_interop_and_size_limit() {
+    let tmp = tempfile_dir("check-docs-v2");
+    fs::write(tmp.join("AGENTS.md"), "# Agent Rules\nKeep edits focused.\n").unwrap();
+    fs::write(tmp.join("CLAUDE.md"), "# Claude Rules\nCopied instructions.\n").unwrap();
+
+    // Unlinked AGENTS.md + CLAUDE.md warns with exit 0 by default.
+    let warn = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check-docs"])
+        .output()
+        .unwrap();
+    assert_eq!(warn.status.code(), Some(0));
+    let warn_text = String::from_utf8(warn.stdout).unwrap();
+    assert!(warn_text.contains("[agent-docs] CLAUDE.md:"), "missing agent-docs warning: {warn_text}");
+    assert!(warn_text.contains("without symlink or @AGENTS.md"), "{warn_text}");
+
+    // --strict turns agent_doc_issues into exit 1.
+    let strict_fail = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check-docs", "--strict", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(strict_fail.status.code(), Some(1));
+    let body: serde_json::Value = serde_json::from_slice(&strict_fail.stdout).unwrap();
+    assert!(
+        body["agent_doc_issues"].as_array().is_some_and(|a| a.iter().any(|i| i["kind"] == "unlinked_agent_docs")),
+        "missing unlinked_agent_docs JSON: {body}"
+    );
+
+    // Linking CLAUDE.md with @AGENTS.md clears the interop warning.
+    fs::write(tmp.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+    let linked_ok = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check-docs", "--strict", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(linked_ok.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&linked_ok.stdout));
+    let ok_body: serde_json::Value = serde_json::from_slice(&linked_ok.stdout).unwrap();
+    assert!(ok_body.get("agent_doc_issues").is_none(), "expected no agent_doc_issues: {ok_body}");
+
+    // AGENTS.md exceeding 32 KiB triggers size_limit warning (exit 0 default, exit 1 --strict).
+    fs::write(tmp.join("AGENTS.md"), "a".repeat(33 * 1024)).unwrap();
+    let big_warn = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check-docs"])
+        .output()
+        .unwrap();
+    assert_eq!(big_warn.status.code(), Some(0));
+    let big_text = String::from_utf8(big_warn.stdout).unwrap();
+    assert!(big_text.contains("exceeds 32 KiB"), "missing size limit warning: {big_text}");
+
+    let big_strict = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check-docs", "--strict", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(big_strict.status.code(), Some(1));
+    let big_body: serde_json::Value = serde_json::from_slice(&big_strict.stdout).unwrap();
+    assert!(
+        big_body["agent_doc_issues"].as_array().is_some_and(|a| a.iter().any(|i| i["kind"] == "size_limit")),
+        "missing size_limit JSON: {big_body}"
+    );
+
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
 fn generate_baseline_and_ratchet_new_issues() {
     let tmp = tempfile_dir("baseline-ratchet");
     fs::create_dir_all(tmp.join("templates")).unwrap();
