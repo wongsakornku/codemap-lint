@@ -264,6 +264,10 @@ pub fn js_fn_at(fp: &str, lineno: usize, cache: &mut FileCache) -> String {
     if let Some(spans) = cache.get_js_spans(fp) {
         return enclosing_fn(&spans, lineno);
     }
+    if let Some(oxc) = cache.shared_oxc(fp) {
+        cache.set_js_spans(fp, oxc.fn_spans.clone());
+        return enclosing_fn(&oxc.fn_spans, lineno);
+    }
     let lines = cache.read_lines(fp);
     let cleaned: Vec<String> = lines.iter().map(|line| js_line_str_clean(line)).collect();
     let mut spans = Vec::new();
@@ -678,6 +682,35 @@ fn env_binding_noncode() -> &'static Regex {
 fn template_text_pat() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?s)(?:\\[\s\S]|[^`\\$]|\$(?:[^\{]|$))*(\`|\$\{|\z)").unwrap())
+}
+
+pub fn extract_js_env_reads_cached(
+    fp: &str,
+    rel: &str,
+    include_hono_c_env: bool,
+    cache: &mut FileCache,
+) -> HashMap<String, Vec<Location>> {
+    {
+        let src = cache.text_ref(fp);
+        if !src.contains(".env") && !src.contains("?.env") {
+            return HashMap::new();
+        }
+    }
+    if let Some(oxc) = cache.shared_oxc(fp) {
+        let mut reads: HashMap<String, Vec<Location>> = HashMap::new();
+        for hit in &oxc.env_hits {
+            if hit.is_hono && !include_hono_c_env {
+                continue;
+            }
+            let loc = Location::new(rel, hit.line);
+            let entry = reads.entry(hit.key.clone()).or_default();
+            if entry.last() != Some(&loc) {
+                entry.push(loc);
+            }
+        }
+        return reads;
+    }
+    extract_js_env_reads(cache.text_ref(fp), rel, include_hono_c_env)
 }
 
 pub fn extract_js_env_reads(src: &str, rel: &str, include_hono_c_env: bool) -> HashMap<String, Vec<Location>> {
@@ -1726,7 +1759,7 @@ pub fn extract_js_facts(
         let lines = cache.shared_lines(fp);
         if env_files.contains(fp) {
             let hono = hono_files.is_some_and(|files| files.contains(&rel));
-            let reads = extract_js_env_reads(cache.text_ref(fp), &rel, hono);
+            let reads = extract_js_env_reads_cached(fp, &rel, hono, cache);
             for (k, locs) in reads {
                 facts.env_reads.entry(k).or_default().extend(locs);
             }

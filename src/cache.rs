@@ -20,6 +20,7 @@ use crate::constants::VERSION;
 use crate::models::{ApiCall, Diagnostic, GoCall, LayerFacts, Location, ProjectConfig, RouteDef};
 use crate::parsers::go_lang::GoSource;
 use crate::parsers::js_source::{JsSource, Token};
+use crate::parsers::oxc_ts::{OxcFileSummary, parse_oxc_summary};
 use crate::parsers::py_ast::PyModule;
 use crate::parsers::rust_lang::{RustSource, RustToken};
 
@@ -137,6 +138,54 @@ fn cached_rust_with_key(dir: &Path, path_key: &str, source: &str) -> RustSource 
     rs
 }
 
+const OXC_PARSER_VERSION: &str = "oxc-summary-rs-1";
+
+fn cached_oxc_with_key(dir: &Path, path_key: &str, source: &str, fp: &str) -> Option<OxcFileSummary> {
+    let entry = dir.join(format!("oxc-{path_key}.json"));
+    static PARSER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        hash_hex(include_bytes!("parsers/oxc_ts.rs"))
+    });
+    let ext = fp.rsplit('.').next().unwrap_or("");
+    let key = (OXC_PARSER_VERSION, VERSION, PARSER.as_str(), ext, hash_hex(source.as_bytes()));
+    type Entry<'a> = ((&'a str, &'a str, &'a str, &'a str, String), Option<OxcFileSummary>);
+    let hit = {
+        let _p = crate::profile::scope("parse.oxc_cache_read");
+        let total_lines = source.split('\n').count();
+        if let Ok(bytes) = fs::read(&entry)
+            && let Ok((stored, summary_opt)) = serde_json::from_slice::<Entry<'_>>(&bytes)
+            && stored == key
+        {
+            let valid = match &summary_opt {
+                None => true,
+                Some(s) => {
+                    s.env_hits
+                        .iter()
+                        .all(|h| !h.key.is_empty() && h.line > 0 && h.line <= total_lines)
+                        && s.fn_spans.iter().all(|(start, end, name)| {
+                            *start > 0 && *start <= *end && *end <= total_lines && !name.is_empty()
+                        })
+                }
+            };
+            valid.then_some(summary_opt)
+        } else {
+            None
+        }
+    };
+    if let Some(cached) = hit {
+        crate::profile::record("parse.oxc_cache_hit", 0, 0);
+        return cached;
+    }
+    let summary = {
+        let _p = crate::profile::scope("parse.oxc_parse");
+        parse_oxc_summary(source, fp)
+    };
+    let _p = crate::profile::scope("parse.oxc_cache_write");
+    if let Ok(payload) = serde_json::to_vec(&(&key, &summary)) {
+        write_cache_file_atomic(dir, &entry, &format!("oxc-{path_key}.json"), &payload);
+    }
+    summary
+}
+
 pub struct FileCache {
     parse_cache: Option<PathBuf>,
     source_root: Option<PathBuf>,
@@ -145,6 +194,7 @@ pub struct FileCache {
     lines: HashMap<String, Arc<[String]>>,
     js: HashMap<String, Arc<JsSource>>,
     js_spans: HashMap<String, Vec<(usize, usize, String)>>,
+    oxc: HashMap<String, Option<Arc<OxcFileSummary>>>,
     ast: HashMap<String, Option<Arc<PyModule>>>,
     go: HashMap<String, Arc<GoSource>>,
     rust: HashMap<String, Arc<RustSource>>,
@@ -162,6 +212,7 @@ impl FileCache {
             lines: HashMap::new(),
             js: HashMap::new(),
             js_spans: HashMap::new(),
+            oxc: HashMap::new(),
             ast: HashMap::new(),
             go: HashMap::new(),
             rust: HashMap::new(),
@@ -229,6 +280,12 @@ impl FileCache {
             .filter(|(k, _)| keep(k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        let oxc = self
+            .oxc
+            .iter()
+            .filter(|(k, _)| keep(k))
+            .map(|(k, v)| (k.clone(), v.as_ref().map(Arc::clone)))
+            .collect();
         let ast = self
             .ast
             .iter()
@@ -256,6 +313,7 @@ impl FileCache {
             lines,
             js,
             js_spans,
+            oxc,
             ast,
             go,
             rust,
@@ -278,6 +336,7 @@ impl FileCache {
         self.lines.clear();
         self.js.clear();
         self.js_spans.clear();
+        self.oxc.clear();
         self.ast.clear();
         self.go.clear();
         self.rust.clear();
@@ -696,6 +755,66 @@ impl FileCache {
         facts
     }
 
+    pub fn shared_oxc(&mut self, fp: &str) -> Option<Arc<OxcFileSummary>> {
+        if let Some(cached) = self.oxc.get(fp) {
+            return cached.as_ref().map(Arc::clone);
+        }
+        let summary = if let Some(dir) = self.parse_cache.clone() {
+            self.text_ref(fp);
+            let pk = self.canonical_path_key(fp);
+            cached_oxc_with_key(&dir, &pk, &self.text[fp], fp)
+        } else {
+            let text = self.text_ref(fp);
+            let _p = crate::profile::scope("parse.oxc");
+            parse_oxc_summary(text, fp)
+        };
+        let arc = summary.map(Arc::new);
+        self.oxc.insert(fp.to_string(), arc.as_ref().map(Arc::clone));
+        arc
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn prepare_oxc(&mut self, files: &[String]) {
+        if files.len() < 8 {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let pending: Vec<String> = files
+            .iter()
+            .filter(|fp| !self.oxc.contains_key(fp.as_str()) && seen.insert(fp.as_str()))
+            .cloned()
+            .collect();
+        if pending.len() < 8 {
+            return;
+        }
+        self.prepare_texts(&pending);
+        for fp in &pending {
+            self.text_ref(fp);
+        }
+        let _p = crate::profile::scope("parse.oxc_prepare");
+        if let Some(dir) = self.parse_cache.clone() {
+            let path_keys: Vec<(String, String)> = pending
+                .iter()
+                .map(|fp| (fp.clone(), self.canonical_path_key(fp)))
+                .collect();
+            let text = &self.text;
+            let parsed: Vec<(String, Option<Arc<OxcFileSummary>>)> = path_keys
+                .par_iter()
+                .map(|(fp, pk)| {
+                    (fp.clone(), cached_oxc_with_key(&dir, pk, &text[fp], fp).map(Arc::new))
+                })
+                .collect();
+            self.oxc.extend(parsed);
+        } else {
+            let text = &self.text;
+            let parsed: Vec<(String, Option<Arc<OxcFileSummary>>)> = pending
+                .par_iter()
+                .map(|fp| (fp.clone(), parse_oxc_summary(&text[fp], fp).map(Arc::new)))
+                .collect();
+            self.oxc.extend(parsed);
+        }
+    }
+
     pub(crate) fn shared_rust(&mut self, fp: &str) -> Arc<RustSource> {
         if let Some(cached) = self.rust.get(fp) {
             return Arc::clone(cached);
@@ -910,5 +1029,46 @@ mod tests {
         assert!(!forked.lowercase.contains_key("b.py"));
         assert!(!forked.lowercase.contains_key("c.py"));
         assert_eq!(live.text.get("b.py").map(String::as_str), Some("live_b"));
+    }
+
+    #[test]
+    fn shared_oxc_parse_cache_cold_warm_edited_corrupt() {
+        let dir = std::env::temp_dir().join(format!("codemap-lint-oxc-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("app.ts");
+        let fp_s = fp.to_string_lossy().into_owned();
+        let cache_dir = dir.join(".codemap-cache");
+
+        // Cold
+        fs::write(&fp, "import { Hono } from 'hono';\nconst a = process.env.API_KEY;\n").unwrap();
+        let mut c1 = FileCache::new(Some(cache_dir.clone()));
+        let s1 = c1.shared_oxc(&fp_s).expect("cold parse");
+        assert_eq!(s1.imports, vec!["hono"]);
+        assert_eq!(s1.env_hits.len(), 1);
+        assert_eq!(s1.env_hits[0].key, "API_KEY");
+
+        // Warm
+        let pk = c1.canonical_path_key(&fp_s);
+        let cache_file = cache_dir.join(format!("oxc-{pk}.json"));
+        assert!(cache_file.is_file(), "expected oxc cache file");
+        let mut c2 = FileCache::new(Some(cache_dir.clone()));
+        let s2 = c2.shared_oxc(&fp_s).expect("warm parse");
+        assert_eq!(s1, s2);
+
+        // Corrupt
+        fs::write(&cache_file, b"{not valid json").unwrap();
+        let mut c3 = FileCache::new(Some(cache_dir.clone()));
+        let s3 = c3.shared_oxc(&fp_s).expect("corrupt recovery");
+        assert_eq!(s1, s3);
+
+        // Edited
+        fs::write(&fp, "const b = process.env.OTHER;\n").unwrap();
+        let mut c4 = FileCache::new(Some(cache_dir));
+        let s4 = c4.shared_oxc(&fp_s).expect("edited parse");
+        assert!(s4.imports.is_empty());
+        assert_eq!(s4.env_hits[0].key, "OTHER");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

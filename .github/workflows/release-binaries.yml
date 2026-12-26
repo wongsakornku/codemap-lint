@@ -96,3 +96,90 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.ref_name }}" artifacts/* --clobber
+
+  update-homebrew-tap:
+    needs: [publish-release]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release'
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Update wongsakornku/homebrew-tap formula
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew tap update."
+            exit 0
+          fi
+
+          VERSION="${TAG#v}"
+          cd artifacts
+          sha_for() {
+            sha256sum "$1" | awk '{print $1}'
+          }
+          SHA_MACOS_ARM="$(sha_for codemap-lint-aarch64-apple-darwin.tar.gz)"
+          SHA_MACOS_INTEL="$(sha_for codemap-lint-x86_64-apple-darwin.tar.gz)"
+          SHA_LINUX_ARM="$(sha_for codemap-lint-aarch64-unknown-linux-musl.tar.gz)"
+          SHA_LINUX_INTEL="$(sha_for codemap-lint-x86_64-unknown-linux-musl.tar.gz)"
+
+          cd "${RUNNER_TEMP}"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/wongsakornku/homebrew-tap.git" homebrew-tap
+          cd homebrew-tap
+          mkdir -p Formula
+
+          cat > Formula/codemap-lint.rb <<EOF
+          class CodemapLint < Formula
+            desc "Zero-build cross-layer wiring verifier for CI and AI coding agents"
+            homepage "https://github.com/wongsakornku/codemap-lint"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/wongsakornku/codemap-lint/releases/download/v#{version}/codemap-lint-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MACOS_ARM}"
+              end
+              on_intel do
+                url "https://github.com/wongsakornku/codemap-lint/releases/download/v#{version}/codemap-lint-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_MACOS_INTEL}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/wongsakornku/codemap-lint/releases/download/v#{version}/codemap-lint-aarch64-unknown-linux-musl.tar.gz"
+                sha256 "${SHA_LINUX_ARM}"
+              end
+              on_intel do
+                url "https://github.com/wongsakornku/codemap-lint/releases/download/v#{version}/codemap-lint-x86_64-unknown-linux-musl.tar.gz"
+                sha256 "${SHA_LINUX_INTEL}"
+              end
+            end
+
+            def install
+              bin.install "codemap-lint"
+              bin.install_symlink "codemap-lint" => "cmlint"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/codemap-lint --version")
+              assert_match version.to_s, shell_output("#{bin}/cmlint --version")
+            end
+          end
+          EOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/codemap-lint.rb
+          if git diff --cached --quiet; then
+            echo "Formula is already up to date."
+          else
+            git commit -m "codemap-lint ${VERSION}"
+            git push
+          fi

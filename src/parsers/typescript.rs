@@ -7,7 +7,7 @@ use crate::constants::HTTP_VERBS;
 use crate::discovery::rel_path;
 use crate::models::{LayerFacts, Location, OutlineItem, ProjectConfig};
 use crate::parsers::javascript::{
-    dom_def_pats, dom_ref_pats, extract_js_env_reads, has_js_api_signal,
+    dom_def_pats, dom_ref_pats, extract_js_env_reads_cached, has_js_api_signal,
     is_class_or_obj_header, js_block_end, js_def, js_line_str_clean, strip_js_comments,
     ApiScanOptions, JsExtractContext,
 };
@@ -328,11 +328,11 @@ pub fn extract_ts_facts(
         let imported = axios_imports.and_then(|m| m.get(&rel));
         let wrappers = http_imports.and_then(|m| m.get(&rel));
         let hono = hono_files.is_some_and(|files| files.contains(&rel));
+        for (key, locs) in extract_js_env_reads_cached(fp, &rel, hono, cache) {
+            facts.env_reads.entry(key).or_default().extend(locs);
+        }
         let (has_api, has_dom_def, has_dom_ref) = {
             let src = cache.text_ref(fp);
-            for (key, locs) in extract_js_env_reads(src, &rel, hono) {
-                facts.env_reads.entry(key).or_default().extend(locs);
-            }
             (
                 imported.is_some() || wrappers.is_some() || has_js_api_signal(src, &config.api_prefixes),
                 src.contains("id"),

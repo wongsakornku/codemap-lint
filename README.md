@@ -16,6 +16,9 @@ A zero-build, millisecond Rust verifier for polyglot REST, HTMX, templates, env 
 Run `codemap-lint` from your repo root with zero config, no project build, and no precomputed index:
 
 ```bash
+# Homebrew (macOS / Linux — also installs short command: cmlint)
+brew install wongsakornku/tap/codemap-lint
+
 # Python / uv (published on PyPI — zero Python runtime dependencies)
 uvx codemap-lint --check
 
@@ -24,7 +27,7 @@ python -m pip install codemap-lint
 # or: pipx install codemap-lint
 ```
 
-Ecosystem-native distribution channels (Homebrew, `npx`, `cargo binstall`, standalone release binaries, and the official GitHub Action) are tracked in the release pipeline and docs. `codemap-lint` itself is a single native Rust binary with zero runtime dependencies and includes a built-in stdio MCP server (`codemap-lint mcp`). See [Installation Notes](docs/cli-reference.md#installation-notes) for local builds from source.
+Ecosystem-native distribution channels (`npx`, `cargo binstall`, standalone release binaries, and the official GitHub Action) are tracked in the release pipeline and docs. `codemap-lint` itself is a single native Rust binary with zero runtime dependencies and includes a built-in stdio MCP server (`codemap-lint mcp`). See [Installation Notes](docs/cli-reference.md#installation-notes) for local builds from source.
 
 ## Did my change break any wiring?
 
@@ -156,14 +159,14 @@ If your project is a pure TypeScript monorepo with end-to-end tRPC, GraphQL, or 
 
 ## Supported Ecosystems & Secondary Capabilities
 
-- **Python:** FastAPI, Flask, Django, HTML/Jinja2, Vanilla JS
-- **Go:** Gin, Echo, Chi, Fiber, Go 1.22 `net/http`, `templ`/HTML templates
-- **Java / Kotlin:** Spring Boot, Spring WebFlux, Thymeleaf, JSP, `@Value` / `@ConfigurationProperties`
-- **Node.js & Frontend:** Express, Fastify, Hono, Vite middleware/proxy, TanStack Start, SvelteKit, tRPC, Next.js App & Pages APIs, Vue inline `<script>`
+- **Python:** FastAPI, Flask, Django, Django Ninja, HTML/Jinja2, Vanilla JS, and Python 3.12+ AST syntax (`type` aliases, `match`, `except*`)
+- **Go:** Gin, Echo, Chi, Fiber, Gorilla Mux (subrouters, multiline closures, fluent builders), Huma, Go 1.22+ `net/http`, `templ`/HTML templates
+- **Java / Kotlin:** Spring Boot, Spring WebFlux, Spring HTTP interfaces (`@HttpExchange` / `@GetExchange`), Thymeleaf, JSP, `@Value` / `@ConfigurationProperties`, Java records/text blocks, and Kotlin raw strings
+- **Node.js & Frontend:** Express, Fastify, Hono, Koa, Elysia, Vite middleware/proxy, TanStack Start, SvelteKit, tRPC, Next.js App & Pages APIs, Vue inline `<script>`, and `oxc_parser`-backed JS/TS outlines, env reads, and adapter detection
 - **Rust:** Axum, Actix-web, and Rocket routes, outlines, symbol search, call-graph traces, env var reads, and inline SQL
 - **HTMX / HTML / CSS:** Root-relative request checks in HTML, Go templates, and `templ`; `#id` indexing/outlines; inline `<script>` call-graph traces
 - **Config & Env:** `.env.example`, `application.properties`, `application.yml`, non-minified `.json`, `*.sh`
-- **Secondary capabilities:** SQL statement inventory (`--sql`), Robot Framework test/keyword outlines & RequestsLibrary route links, and built-in stdio MCP server (`codemap-lint mcp`)
+- **Secondary capabilities:** SQL statement inventory (`--sql`), Robot Framework test/keyword outlines & RequestsLibrary route links, MCP tool/resource extraction, declarative custom `route_rules` in `.codemap.toml`, manifest compatibility checks (`--doctor`), and built-in stdio MCP server (`codemap-lint mcp`)
 
 See [Supported Stacks](docs/supported-stacks.md) for framework-specific behavior and examples.
 
@@ -184,7 +187,7 @@ Add `--full` to `--outline` for line ranges or to `--check` for coverage and inf
 
 ## Configuration
 
-`codemap-lint` works with zero config by auto-discovering your repo layout while respecting `.gitignore` (plus standard caches, `vendor/`, build outputs, worktrees, and minified bundles). For multi-service boundaries, `[external_api]`, HTTP wrappers, or CI baselines, add `.codemap.toml` or `[tool.codemap]` in `pyproject.toml`—see [Configuration Reference](docs/configuration.md).
+`codemap-lint` works with zero config by auto-discovering your repo layout while respecting `.gitignore` (plus standard caches, `vendor/`, build outputs, worktrees, and minified bundles). For multi-service boundaries, `[external_api]`, HTTP wrappers, custom `route_rules`, or CI baselines, add `.codemap.toml` or `[tool.codemap]` in `pyproject.toml`—see [Configuration Reference](docs/configuration.md).
 
 ## Documentation
 

@@ -133,6 +133,7 @@ fn has_go_framework_import(text: &str) -> bool {
         || text.contains("github.com/labstack/echo")
         || text.contains("github.com/go-chi/chi")
         || text.contains("github.com/gofiber/fiber")
+        || text.contains("github.com/gorilla/mux")
 }
 
 pub fn silent_miss_route_diagnostics(
@@ -371,7 +372,8 @@ fn check_pyproject(
         );
     }
 
-    let check_py_dep = |name: &str, spec: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>| {
+    let mut reported_deps = HashSet::new();
+    let mut check_py_dep = |name: &str, spec: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>| {
         let Some((major, _)) = parse_lower_bound_version(spec) else {
             return;
         };
@@ -383,7 +385,7 @@ fn check_pyproject(
             "fastmcp" => (2, "2.x"),
             _ => return,
         };
-        if major > max_major {
+        if major > max_major && reported_deps.insert(name.to_string()) {
             push_hint(hints, diags, rel, "python", name, spec, tested_label);
         }
     };
@@ -404,6 +406,15 @@ fn check_pyproject(
         .and_then(|p| p.get("optional-dependencies"))
         .and_then(|v| v.as_table())
     {
+        for list in groups.values().filter_map(|v| v.as_array()) {
+            for dep in list.iter().filter_map(|d| d.as_str()) {
+                if let Some((name, spec)) = parse_pep508_dep(dep) {
+                    check_py_dep(&name, &spec, hints, diags);
+                }
+            }
+        }
+    }
+    if let Some(groups) = val.get("dependency-groups").and_then(|v| v.as_table()) {
         for list in groups.values().filter_map(|v| v.as_array()) {
             for dep in list.iter().filter_map(|d| d.as_str()) {
                 if let Some((name, spec)) = parse_pep508_dep(dep) {
@@ -523,6 +534,7 @@ fn check_package_json(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut
     let Ok(val) = serde_json::from_str::<Value>(text) else {
         return;
     };
+    let mut reported_pkgs = HashSet::new();
     for section in ["dependencies", "devDependencies"] {
         let Some(obj) = val.get(section).and_then(|v| v.as_object()) else {
             continue;
@@ -543,9 +555,11 @@ fn check_package_json(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut
                 "@trpc/server" => (11, "11.x"),
                 "@tanstack/react-start" => (1, "1.x"),
                 "@modelcontextprotocol/sdk" => (1, "1.x"),
+                "@modelcontextprotocol/server" => (1, "1.x"),
+                "fastmcp" => (3, "3.x"),
                 _ => continue,
             };
-            if major > max_major {
+            if major > max_major && reported_pkgs.insert(name.clone()) {
                 push_hint(hints, diags, rel, "node", name, spec, tested_label);
             }
         }
@@ -626,16 +640,24 @@ fn check_cargo_toml(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut V
     let Ok(val) = toml::from_str::<toml::Value>(text) else {
         return;
     };
-    if let Some(edition) = val
+    let edition = val
         .get("package")
         .and_then(|p| p.get("edition"))
         .and_then(|v| v.as_str())
+        .or_else(|| {
+            val.get("workspace")
+                .and_then(|w| w.get("package"))
+                .and_then(|p| p.get("edition"))
+                .and_then(|v| v.as_str())
+        });
+    if let Some(edition) = edition
         && let Ok(ed) = edition.trim().parse::<u32>()
         && ed > 2024
     {
         push_hint(hints, diags, rel, "rust", "edition", edition, "2024");
     }
-    let check_dep = |name: &str, spec: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>| {
+    let mut reported_deps = HashSet::new();
+    let mut check_dep = |name: &str, spec: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>| {
         let Some((major, minor)) = parse_lower_bound_version(spec) else {
             return;
         };
@@ -645,20 +667,40 @@ fn check_cargo_toml(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut V
             "rocket" => ((major, minor) > (0, 5), "0.5.x"),
             _ => return,
         };
-        if exceeded {
+        if exceeded && reported_deps.insert(name.to_string()) {
             push_hint(hints, diags, rel, "rust", name, spec, tested_label);
         }
     };
-    for section in ["dependencies", "dev-dependencies"] {
-        let Some(table) = val.get(section).and_then(|v| v.as_table()) else {
-            continue;
-        };
+    let mut check_table = |table: &toml::map::Map<String, toml::Value>,
+                           hints: &mut Vec<Value>,
+                           diags: &mut Vec<Diagnostic>| {
         for (name, spec_val) in table {
             let spec = spec_val
                 .as_str()
                 .or_else(|| spec_val.get("version").and_then(|v| v.as_str()));
             if let Some(s) = spec {
                 check_dep(name, s, hints, diags);
+            }
+        }
+    };
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(table) = val.get(section).and_then(|v| v.as_table()) {
+            check_table(table, hints, diags);
+        }
+    }
+    if let Some(table) = val
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(|v| v.as_table())
+    {
+        check_table(table, hints, diags);
+    }
+    if let Some(targets) = val.get("target").and_then(|v| v.as_table()) {
+        for target_cfg in targets.values().filter_map(|v| v.as_table()) {
+            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(table) = target_cfg.get(section).and_then(|v| v.as_table()) {
+                    check_table(table, hints, diags);
+                }
             }
         }
     }
@@ -670,10 +712,17 @@ fn check_pom_xml(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut Vec<
     let cleaned = comment_re.replace_all(text, "");
     static PARENT_RE: OnceLock<Regex> = OnceLock::new();
     let parent_re = PARENT_RE.get_or_init(|| Regex::new(r"(?s)<parent>(.*?)</parent>").unwrap());
+    static DEP_RE: OnceLock<Regex> = OnceLock::new();
+    let dep_re = DEP_RE.get_or_init(|| Regex::new(r"(?s)<dependency>(.*?)</dependency>").unwrap());
     static ARTIFACT_RE: OnceLock<Regex> = OnceLock::new();
     let artifact_re = ARTIFACT_RE.get_or_init(|| Regex::new(r"<artifactId>\s*([^<\s]+)\s*</artifactId>").unwrap());
     static VERSION_RE: OnceLock<Regex> = OnceLock::new();
     let version_re = VERSION_RE.get_or_init(|| Regex::new(r"<version>\s*([^<\s]+)\s*</version>").unwrap());
+    static SB_PROP_RE: OnceLock<Regex> = OnceLock::new();
+    let sb_prop_re = SB_PROP_RE.get_or_init(|| {
+        Regex::new(r"<spring-boot\.version>\s*([^<\s]+)\s*</spring-boot\.version>").unwrap()
+    });
+    let mut reported_sb = false;
     for parent in parent_re.captures_iter(&cleaned) {
         let body = &parent[1];
         if artifact_re
@@ -684,8 +733,32 @@ fn check_pom_xml(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut Vec<
             && major > 4
         {
             push_hint(hints, diags, rel, "jvm", "spring-boot", &ver[1], "3.x/4.x");
+            reported_sb = true;
             break;
         }
+    }
+    if !reported_sb {
+        for dep in dep_re.captures_iter(&cleaned) {
+            let body = &dep[1];
+            if artifact_re
+                .captures(body)
+                .is_some_and(|a| &a[1] == "spring-boot-dependencies")
+                && let Some(ver) = version_re.captures(body)
+                && let Some((major, _)) = parse_lower_bound_version(&ver[1])
+                && major > 4
+            {
+                push_hint(hints, diags, rel, "jvm", "spring-boot", &ver[1], "3.x/4.x");
+                reported_sb = true;
+                break;
+            }
+        }
+    }
+    if !reported_sb
+        && let Some(ver) = sb_prop_re.captures(&cleaned)
+        && let Some((major, _)) = parse_lower_bound_version(&ver[1])
+        && major > 4
+    {
+        push_hint(hints, diags, rel, "jvm", "spring-boot", &ver[1], "3.x/4.x");
     }
     static JAVA_VER_RE: OnceLock<Regex> = OnceLock::new();
     let jv_re = JAVA_VER_RE.get_or_init(|| {
@@ -697,6 +770,85 @@ fn check_pom_xml(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut Vec<
         {
             push_hint(hints, diags, rel, "jvm", "java", &caps[1], "25");
             break;
+        }
+    }
+}
+
+fn extract_gradle_version_str(val: &toml::Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    for key in ["strictly", "require", "prefer"] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn check_gradle_version_catalog(
+    rel: &str,
+    text: &str,
+    hints: &mut Vec<Value>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let Ok(val) = toml::from_str::<toml::Value>(text) else {
+        return;
+    };
+    let versions = val.get("versions").and_then(|v| v.as_table());
+    let resolve_version = |entry: &toml::Value| -> Option<String> {
+        let ver = entry.get("version")?;
+        if let Some(s) = extract_gradle_version_str(ver) {
+            return Some(s);
+        }
+        let vref = ver.get("ref").and_then(|r| r.as_str())?;
+        extract_gradle_version_str(versions?.get(vref)?)
+    };
+    if let Some(plugins) = val.get("plugins").and_then(|v| v.as_table()) {
+        for entry in plugins.values() {
+            let ver = if let Some(s) = entry.as_str() {
+                s.strip_prefix("org.springframework.boot:").map(ToString::to_string)
+            } else if entry.get("id").and_then(|v| v.as_str()) == Some("org.springframework.boot") {
+                resolve_version(entry)
+            } else {
+                None
+            };
+            if let Some(v) = ver
+                && let Some((major, _)) = parse_lower_bound_version(&v)
+                && major > 4
+            {
+                push_hint(hints, diags, rel, "jvm", "spring-boot", &v, "3.x/4.x");
+                return;
+            }
+        }
+    }
+    if let Some(libs) = val.get("libraries").and_then(|v| v.as_table()) {
+        for entry in libs.values() {
+            let matches_sb = if let Some(s) = entry.as_str() {
+                s.starts_with("org.springframework.boot:")
+            } else {
+                entry
+                    .get("module")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|m| m.starts_with("org.springframework.boot:"))
+                    || entry.get("group").and_then(|v| v.as_str())
+                        == Some("org.springframework.boot")
+            };
+            if !matches_sb {
+                continue;
+            }
+            let ver = if let Some(s) = entry.as_str() {
+                s.split(':').nth(2).map(ToString::to_string)
+            } else {
+                resolve_version(entry)
+            };
+            if let Some(v) = ver
+                && let Some((major, _)) = parse_lower_bound_version(&v)
+                && major > 4
+            {
+                push_hint(hints, diags, rel, "jvm", "spring-boot", &v, "3.x/4.x");
+                return;
+            }
         }
     }
 }
@@ -732,7 +884,14 @@ pub fn check_manifest_versions(
         let name = file_name(fp);
         if !matches!(
             name,
-            "pyproject.toml" | "go.mod" | "package.json" | "Cargo.toml" | "pom.xml" | "build.gradle" | "build.gradle.kts"
+            "pyproject.toml"
+                | "go.mod"
+                | "package.json"
+                | "Cargo.toml"
+                | "pom.xml"
+                | "build.gradle"
+                | "build.gradle.kts"
+                | "libs.versions.toml"
         ) {
             continue;
         }
@@ -745,6 +904,7 @@ pub fn check_manifest_versions(
             "Cargo.toml" => check_cargo_toml(&rel, &text, &mut hints, &mut diags),
             "pom.xml" => check_pom_xml(&rel, &text, &mut hints, &mut diags),
             "build.gradle" | "build.gradle.kts" => check_gradle(&rel, &text, &mut hints, &mut diags),
+            "libs.versions.toml" => check_gradle_version_catalog(&rel, &text, &mut hints, &mut diags),
             _ => {}
         }
     }
@@ -753,7 +913,10 @@ pub fn check_manifest_versions(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_go_module, parse_lower_bound_version};
+    use super::{
+        check_cargo_toml, check_gradle_version_catalog, check_package_json, check_pom_xml,
+        check_pyproject, is_go_module, parse_lower_bound_version,
+    };
 
     #[test]
     fn parse_lower_bound_handles_upper_before_lower() {
@@ -768,5 +931,107 @@ mod tests {
         assert!(is_go_module("github.com/gofiber/fiber/v2", "github.com/gofiber/fiber"));
         assert!(is_go_module("github.com/gofiber/fiber/v12", "github.com/gofiber/fiber"));
         assert!(!is_go_module("github.com/gofiber/fiber/validator", "github.com/gofiber/fiber"));
+    }
+
+    #[test]
+    fn manifest_checks_cover_extended_sections() {
+        let mut hints = Vec::new();
+        let mut diags = Vec::new();
+        check_cargo_toml(
+            "Cargo.toml",
+            "[workspace.package]\nedition = \"2027\"\n[workspace.dependencies]\naxum = \"0.9\"\n[build-dependencies]\nrocket = \"0.6\"\n[target.'cfg(unix)'.dependencies]\nactix-web = \"5.0\"\n",
+            &mut hints,
+            &mut diags,
+        );
+        let cargo_pkgs: Vec<&str> = hints.iter().map(|h| h["package"].as_str().unwrap()).collect();
+        assert_eq!(cargo_pkgs, vec!["edition", "rocket", "axum", "actix-web"]);
+
+        hints.clear();
+        diags.clear();
+        check_pyproject(
+            "pyproject.toml",
+            "[dependency-groups]\ndev = [{ include-group = \"lint\" }, \"fastapi>=1.0\"]\n",
+            &mut hints,
+            &mut diags,
+        );
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["package"], "fastapi");
+
+        hints.clear();
+        diags.clear();
+        check_package_json(
+            "package.json",
+            r#"{"dependencies":{"@modelcontextprotocol/server":"^2.0.0","fastmcp":"^4.0.0"}}"#,
+            &mut hints,
+            &mut diags,
+        );
+        let node_pkgs: Vec<&str> = hints.iter().map(|h| h["package"].as_str().unwrap()).collect();
+        assert!(node_pkgs.contains(&"@modelcontextprotocol/server"));
+        assert!(node_pkgs.contains(&"fastmcp"));
+
+        hints.clear();
+        diags.clear();
+        check_pom_xml(
+            "pom.xml",
+            "<project><properties><spring-boot.version>5.0.0</spring-boot.version></properties><dependencyManagement><dependencies><dependency><artifactId>spring-boot-dependencies</artifactId><version>5.1.0</version></dependency></dependencies></dependencyManagement></project>",
+            &mut hints,
+            &mut diags,
+        );
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["package"], "spring-boot");
+
+        hints.clear();
+        diags.clear();
+        check_pom_xml(
+            "pom.xml",
+            "<project><properties><spring-boot.version>5.2.0</spring-boot.version></properties></project>",
+            &mut hints,
+            &mut diags,
+        );
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["declared"], "5.2.0");
+
+        hints.clear();
+        diags.clear();
+        check_gradle_version_catalog(
+            "gradle/libs.versions.toml",
+            "[versions]\nspringBoot = \"5.0.0\"\n[plugins]\nspring-boot = { id = \"org.springframework.boot\", version.ref = \"springBoot\" }\n",
+            &mut hints,
+            &mut diags,
+        );
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["declared"], "5.0.0");
+
+        hints.clear();
+        diags.clear();
+        check_gradle_version_catalog(
+            "gradle/libs.versions.toml",
+            "[libraries]\nsb-bom = \"org.springframework.boot:spring-boot-dependencies:5.3.0\"\n",
+            &mut hints,
+            &mut diags,
+        );
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["declared"], "5.3.0");
+
+        hints.clear();
+        diags.clear();
+        check_gradle_version_catalog(
+            "gradle/libs.versions.toml",
+            "[versions]\nspringBoot = { strictly = \"5.4.0\" }\n[libraries]\nsb-starter = { module = \"org.springframework.boot:spring-boot-starter-web\", version.ref = \"springBoot\" }\n",
+            &mut hints,
+            &mut diags,
+        );
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["declared"], "5.4.0");
+
+        hints.clear();
+        diags.clear();
+        check_pyproject(
+            "pyproject.toml",
+            "[project]\ndependencies = [\"fastapi>=1.0\"]\n[dependency-groups]\ndev = [\"fastapi>=1.1\"]\n",
+            &mut hints,
+            &mut diags,
+        );
+        assert_eq!(hints.len(), 1);
     }
 }

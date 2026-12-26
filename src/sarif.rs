@@ -258,6 +258,11 @@ fn toml_escape_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
             c => out.push(c),
         }
     }
@@ -337,4 +342,18 @@ pub fn build_baseline_toml(res: &Value) -> String {
     }
     lines.push(String::new());
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::toml_escape_string;
+
+    #[test]
+    fn toml_escape_string_handles_control_chars() {
+        let input = "a\0b\x07c\x08d\x0ce\x1bf\x7fg";
+        let escaped = toml_escape_string(input);
+        assert_eq!(escaped, r#""a\u0000b\u0007c\bd\fe\u001bf\u007fg""#);
+        let parsed: toml::Value = toml::from_str(&format!("v = {escaped}")).expect("valid TOML");
+        assert_eq!(parsed["v"].as_str(), Some(input));
+    }
 }

@@ -72,6 +72,23 @@ fn merge_config_dicts(base: toml::Value, override_v: toml::Value) -> toml::Value
     match (base, override_v) {
         (toml::Value::Table(mut b), toml::Value::Table(o)) => {
             for (k, v) in o {
+                if k == "route_rules"
+                    && let (Some(toml::Value::Array(mut existing)), toml::Value::Array(mut added)) =
+                        (b.get(&k).cloned(), v.clone())
+                {
+                    let overridden: std::collections::HashSet<&str> = added
+                        .iter()
+                        .filter_map(|item| item.get("name").and_then(|n| n.as_str()))
+                        .collect();
+                    existing.retain(|item| {
+                        item.get("name")
+                            .and_then(|n| n.as_str())
+                            .is_none_or(|name| !overridden.contains(name))
+                    });
+                    existing.append(&mut added);
+                    b.insert(k, toml::Value::Array(existing));
+                    continue;
+                }
                 if let (Some(existing), true) = (b.get(&k).cloned(), v.is_table())
                     && existing.is_table() {
                         b.insert(k, merge_config_dicts(existing, v));
@@ -482,4 +499,51 @@ pub fn load_config(root: &Path, config_path: Option<&Path>, user_config_path: Op
         return Ok(cfg);
     }
     Ok(ProjectConfig::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_config_dicts;
+
+    #[test]
+    fn merge_config_dicts_concatenates_route_rules_only() {
+        let user: toml::Value = toml::from_str(
+            r#"
+            [project]
+            api_prefixes = ["/user"]
+            [[route_rules]]
+            name = "u1"
+            extensions = [".py"]
+            pattern = "(?P<path>/u)"
+            [[route_rules]]
+            name = "shared"
+            extensions = [".py"]
+            pattern = "(?P<path>/user-shared)"
+            "#,
+        )
+        .unwrap();
+        let proj: toml::Value = toml::from_str(
+            r#"
+            [project]
+            api_prefixes = ["/proj"]
+            [[route_rules]]
+            name = "shared"
+            extensions = [".rs"]
+            pattern = "(?P<path>/proj-shared)"
+            [[route_rules]]
+            name = "p1"
+            extensions = [".go"]
+            pattern = "(?P<path>/p)"
+            "#,
+        )
+        .unwrap();
+        let merged = merge_config_dicts(user, proj);
+        let rules = merged["route_rules"].as_array().unwrap();
+        let names: Vec<&str> = rules.iter().map(|r| r["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["u1", "shared", "p1"]);
+        assert_eq!(rules[1]["pattern"].as_str(), Some("(?P<path>/proj-shared)"));
+        let prefixes = merged["project"]["api_prefixes"].as_array().unwrap();
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(prefixes[0].as_str(), Some("/proj"));
+    }
 }

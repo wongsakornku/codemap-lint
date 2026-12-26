@@ -282,8 +282,18 @@ mod tests {
 
     #[test]
     fn gorilla_mux_multi_method_and_elysia_hint_case() {
-        let defaults = default_compiled_rules();
-        let go_rules: Vec<&CompiledRule> = defaults.iter().filter(|c| c.rule.name == "gorilla-mux").collect();
+        let custom = compile_rules(
+            &[RouteRule {
+                name: "multi-method".to_string(),
+                extensions: vec![".go".to_string()],
+                pattern: r#"(?m)\.HandleFunc\s*\(\s*["`](?P<path>/[^"`]*)["`][^)\n]*\)(?:\s*\.Methods\s*\((?P<methods>[^)]*)\))?"#.to_string(),
+                method: String::new(),
+                prefix: String::new(),
+                hint: "mux".to_string(),
+            }],
+            false,
+        );
+        let go_rules: Vec<&CompiledRule> = custom.iter().collect();
         let mut routes = Vec::new();
         scan_file_with_rules(
             "import \"github.com/gorilla/mux\"\nr.HandleFunc(\"/users\", h).Methods(\"GET\", \"POST\")\n",
@@ -295,6 +305,7 @@ mod tests {
         let methods: Vec<&str> = routes.iter().map(|r| r.method.as_str()).collect();
         assert_eq!(methods, vec!["GET", "POST"]);
 
+        let defaults = default_compiled_rules();
         let elysia_rules: Vec<&CompiledRule> = defaults.iter().filter(|c| c.rule.name == "elysia").collect();
         let mut phantom = Vec::new();
         scan_file_with_rules(

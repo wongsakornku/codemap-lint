@@ -186,6 +186,7 @@ codemap-lint --check --diff HEAD~1 --full
 `codemap-lint` is published to PyPI as prebuilt native Rust wheels (`maturin`, `bindings = "bin"`) with zero Python runtime dependencies.
 
 - **Run without installing:** `uvx codemap-lint --check`
+- **Install via Homebrew (macOS / Linux):** `brew install wongsakornku/tap/codemap-lint` (also installs the `cmlint` short command symlink)
 - **Install from PyPI:** `pip install codemap-lint`, `pipx install codemap-lint`, or `uv tool install codemap-lint`
 - **Run via Python module:** `python -m code_map --check` (thin shim delegating to the native `codemap-lint` executable)
 - **Built-in MCP server:** `codemap-lint mcp` / `codemap-lint mcp --lean` (stdio JSON-RPC server) — see [MCP Server Guide](mcp.md)

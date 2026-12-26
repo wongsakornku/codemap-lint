@@ -223,6 +223,9 @@ fn walk_stmt_calls<'a, const INCLUDE_NESTED: bool>(stmt: &'a Stmt, out: &mut Vec
         Stmt::Match(s) => {
             walk_expr_calls(&s.subject, out);
             for case in &s.cases {
+                if let Some(guard) = &case.guard {
+                    walk_expr_calls(guard, out);
+                }
                 walk_calls(&case.body, out);
             }
         }
@@ -608,6 +611,17 @@ pub fn expr_range(expr: &Expr) -> ast::text_size::TextRange {
 mod tests {
     use super::*;
     use rustpython_parser::ast::text_size::TextRange;
+
+    #[test]
+    fn match_guard_calls_are_collected() {
+        let src = "match x:\n    case y if helper(y):\n        inner(y)\n";
+        let module = PyModule::parse(src, "test.py").unwrap();
+        let mut calls = Vec::new();
+        walk_calls(&module.suite, &mut calls);
+        let names: Vec<&str> = calls.iter().map(|c| call_name(&c.func)).collect();
+        assert!(names.contains(&"helper"), "expected helper in {names:?}");
+        assert!(names.contains(&"inner"), "expected inner in {names:?}");
+    }
 
     #[test]
     fn line_and_col_match_random_locator_across_endings_and_utf8() {

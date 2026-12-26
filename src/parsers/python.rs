@@ -361,6 +361,11 @@ pub(crate) fn outline_python_items(
                         items.push(OutlineItem::new("const", ident(&n.id), module.line_of(a.range), module.end_line_of(a.range)));
                     }
             }
+            Stmt::TypeAlias(ta) => {
+                if let Expr::Name(n) = ta.name.as_ref() {
+                    items.push(OutlineItem::new("type", ident(&n.id), module.line_of(ta.range), module.end_line_of(ta.range)));
+                }
+            }
             _ => {}
         }
     }
@@ -420,6 +425,20 @@ fn fn_spans_from_module(module: &PyModule) -> Vec<(usize, usize, String)> {
                     }
                     rec(module, &s.orelse, spans);
                     rec(module, &s.finalbody, spans);
+                }
+                Stmt::TryStar(s) => {
+                    rec(module, &s.body, spans);
+                    for h in &s.handlers {
+                        let ast::ExceptHandler::ExceptHandler(h) = h;
+                        rec(module, &h.body, spans);
+                    }
+                    rec(module, &s.orelse, spans);
+                    rec(module, &s.finalbody, spans);
+                }
+                Stmt::Match(s) => {
+                    for case in &s.cases {
+                        rec(module, &case.body, spans);
+                    }
                 }
                 _ => {}
             }
@@ -779,6 +798,19 @@ impl PyFindCtx<'_> {
                         }
                     }
                 }
+                Stmt::TypeAlias(ta) => {
+                    if let Expr::Name(n) = ta.name.as_ref() {
+                        let raw = ident(&n.id);
+                        let full = if cls_ctx.is_empty() { raw.to_string() } else { format!("{cls_ctx}.{raw}") };
+                        if self.match_name(raw) || self.match_name(&full) {
+                            let line = module.line_of(ta.range);
+                            if self.seen_defs.insert((self.rel.to_string(), line, full.clone())) {
+                                self.defs.push(json!({"name": full, "kind": "TypeAlias", "file": self.rel, "line": line}));
+                            }
+                        }
+                    }
+                    self.walk_expr(module, &ta.value);
+                }
                 _ => {
                     walk_stmt_exprs(stmt, &mut |expr| {
                         self.walk_expr(module, expr);
@@ -811,9 +843,19 @@ impl PyFindCtx<'_> {
                             self.walk_stmts(module, &s.orelse, cls_ctx);
                             self.walk_stmts(module, &s.finalbody, cls_ctx);
                         }
+                        Stmt::TryStar(s) => {
+                            self.walk_stmts(module, &s.body, cls_ctx);
+                            for h in &s.handlers {
+                                let ast::ExceptHandler::ExceptHandler(h) = h;
+                                self.walk_stmts(module, &h.body, cls_ctx);
+                            }
+                            self.walk_stmts(module, &s.orelse, cls_ctx);
+                            self.walk_stmts(module, &s.finalbody, cls_ctx);
+                        }
                         Stmt::Match(s) => {
                             self.walk_expr(module, &s.subject);
                             for case in &s.cases {
+                                self.walk_pattern(module, &case.pattern);
                                 if let Some(guard) = &case.guard {
                                     self.walk_expr(module, guard);
                                 }
@@ -824,6 +866,45 @@ impl PyFindCtx<'_> {
                     }
                 }
             }
+        }
+    }
+
+    fn walk_pattern(&mut self, module: &PyModule, pat: &ast::Pattern) {
+        match pat {
+            ast::Pattern::MatchValue(p) => self.walk_expr(module, &p.value),
+            ast::Pattern::MatchSequence(p) => {
+                for sub in &p.patterns {
+                    self.walk_pattern(module, sub);
+                }
+            }
+            ast::Pattern::MatchMapping(p) => {
+                for k in &p.keys {
+                    self.walk_expr(module, k);
+                }
+                for sub in &p.patterns {
+                    self.walk_pattern(module, sub);
+                }
+            }
+            ast::Pattern::MatchClass(p) => {
+                self.walk_expr(module, &p.cls);
+                for sub in &p.patterns {
+                    self.walk_pattern(module, sub);
+                }
+                for sub in &p.kwd_patterns {
+                    self.walk_pattern(module, sub);
+                }
+            }
+            ast::Pattern::MatchAs(p) => {
+                if let Some(sub) = &p.pattern {
+                    self.walk_pattern(module, sub);
+                }
+            }
+            ast::Pattern::MatchOr(p) => {
+                for sub in &p.patterns {
+                    self.walk_pattern(module, sub);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1227,14 +1308,29 @@ fn stmts_read_env_param(stmts: &[Stmt], param: &str) -> bool {
         }
         let sub = match stmt {
             Stmt::For(s) => stmts_read_env_param(&s.body, param) || stmts_read_env_param(&s.orelse, param),
+            Stmt::AsyncFor(s) => stmts_read_env_param(&s.body, param) || stmts_read_env_param(&s.orelse, param),
             Stmt::If(s) => stmts_read_env_param(&s.body, param) || stmts_read_env_param(&s.orelse, param),
             Stmt::While(s) => stmts_read_env_param(&s.body, param) || stmts_read_env_param(&s.orelse, param),
             Stmt::With(s) => stmts_read_env_param(&s.body, param),
+            Stmt::AsyncWith(s) => stmts_read_env_param(&s.body, param),
             Stmt::Try(s) => {
                 stmts_read_env_param(&s.body, param)
                     || s.handlers.iter().any(|h| { let ast::ExceptHandler::ExceptHandler(h) = h; stmts_read_env_param(&h.body, param) })
                     || stmts_read_env_param(&s.orelse, param)
                     || stmts_read_env_param(&s.finalbody, param)
+            }
+            Stmt::TryStar(s) => {
+                stmts_read_env_param(&s.body, param)
+                    || s.handlers.iter().any(|h| { let ast::ExceptHandler::ExceptHandler(h) = h; stmts_read_env_param(&h.body, param) })
+                    || stmts_read_env_param(&s.orelse, param)
+                    || stmts_read_env_param(&s.finalbody, param)
+            }
+            Stmt::Match(s) => {
+                expr_reads_env_param(&s.subject, param)
+                    || s.cases.iter().any(|case| {
+                        case.guard.as_deref().is_some_and(|g| expr_reads_env_param(g, param))
+                            || stmts_read_env_param(&case.body, param)
+                    })
             }
             _ => false,
         };
@@ -1461,4 +1557,75 @@ pub fn extract_python_facts(files: &[String], root: &Path, cache: &mut FileCache
         facts.api_calls.extend(extract_python_api_calls(files, root, cache));
     }
     facts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_in_file(fp: &str, root: &Path, cache: &mut FileCache, query: &str) -> Value {
+        let excl = HashSet::new();
+        let mut covered = HashSet::new();
+        let sq = SymbolQuery { query, limit: 50, exact: true, case_sensitive: true };
+        find_python_symbols(sq, &[fp.to_string()], root, cache, &excl, &mut covered)
+    }
+
+    #[test]
+    fn match_pattern_trystar_and_type_alias_are_supported() {
+        let src = "\
+type UserId = int
+match x:
+    case mod.MyCls(consts.MY_CONST) if helper():
+        def inner():
+            return a
+try:
+    pass
+except* ValueError:
+    def nested():
+        return 1
+";
+        let module = PyModule::parse(src, "sample.py").unwrap();
+        let spans = fn_spans_from_module(&module);
+        let span_names: Vec<&str> = spans.iter().map(|s| s.2.as_str()).collect();
+        assert!(span_names.contains(&"inner"), "{span_names:?}");
+        assert!(span_names.contains(&"nested"), "{span_names:?}");
+
+        let dir = std::env::temp_dir().join(format!("codemap-lint-py4a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("sample.py");
+        std::fs::write(&fp, src).unwrap();
+        let fp_s = fp.to_string_lossy().into_owned();
+        let mut cache = FileCache::new(None);
+        let outlined = outline_python_items(&fp_s, &mut cache, "structure", false, false, &[]);
+        assert!(outlined.iter().any(|i| i.kind == "type" && i.name == "UserId"), "{outlined:?}");
+
+        let my_cls = find_in_file(&fp_s, &dir, &mut cache, "MyCls");
+        assert!(
+            my_cls["attrs"].as_array().is_some_and(|a| !a.is_empty()),
+            "expected MyCls attr pattern match in {my_cls}"
+        );
+        let my_const = find_in_file(&fp_s, &dir, &mut cache, "MY_CONST");
+        assert!(
+            my_const["const_refs"].as_array().is_some_and(|a| !a.is_empty()),
+            "expected MY_CONST pattern match in {my_const}"
+        );
+
+        let user_id = find_in_file(&fp_s, &dir, &mut cache, "UserId");
+        assert!(
+            user_id["definitions"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|d| d["kind"] == "TypeAlias" && d["name"] == "UserId")),
+            "{user_id}"
+        );
+
+        let nested = find_in_file(&fp_s, &dir, &mut cache, "nested");
+        assert!(
+            nested["definitions"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|d| d["name"] == "nested")),
+            "{nested}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

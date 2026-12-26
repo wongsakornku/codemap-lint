@@ -1162,9 +1162,19 @@ impl NodeWebAdapter {
                 (maybe_imports_framework(src), maybe_raw_http_server(src))
             };
             if check_fw || check_raw {
-                let js = cache.shared_js(fp);
-                if (check_fw && has_framework_import(&js)) || (check_raw && has_raw_http_server(&js)) {
-                    return true;
+                if let Some(oxc) = cache.shared_oxc(fp) {
+                    let fw_hit = check_fw && oxc.imports.iter().any(|m| PACKAGES.contains(&m.as_str()));
+                    let raw_hit = check_raw
+                        && oxc.has_create_server_call
+                        && oxc.imports.iter().any(|m| RAW_HTTP_MODULES.contains(&m.as_str()));
+                    if fw_hit || raw_hit {
+                        return true;
+                    }
+                } else {
+                    let js = cache.shared_js(fp);
+                    if (check_fw && has_framework_import(&js)) || (check_raw && has_raw_http_server(&js)) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1481,5 +1491,24 @@ impl NodeWebAdapter {
             dst.extend(local_positions);
         }
         facts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_ignores_commented_out_framework_import_in_ts() {
+        let dir = std::env::temp_dir().join(format!("codemap-lint-node-oxc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("app.ts");
+        std::fs::write(&fp, "// import express from \"express\";\nexport const x = 1;\n").unwrap();
+        let mut files = DiscoveredFiles::default();
+        files.ts_files.push(fp.to_string_lossy().into_owned());
+        let mut cache = FileCache::new(None);
+        assert!(!NodeWebAdapter.detect(&files, &mut cache));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

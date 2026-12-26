@@ -979,11 +979,32 @@ pub fn check_docs(root: &std::path::Path, cache: &mut FileCache, discovered: &Di
             }
         }
         if let (Some(am), Some(cm)) = (&agents_meta, &claude_meta) {
-            let is_symlink = am.file_type().is_symlink() || cm.file_type().is_symlink();
-            let agents_text = if is_symlink { String::new() } else { std::fs::read_to_string(&agents_path).unwrap_or_default() };
-            let claude_text = if is_symlink { String::new() } else { std::fs::read_to_string(&claude_path).unwrap_or_default() };
+            let resolve = |p: &std::path::Path| match cache.source_root() {
+                Some(sr) => crate::discovery::canonical_within_root(p, sr),
+                None => p.canonicalize().ok(),
+            };
+            let agents_real = resolve(&agents_path);
+            let claude_real = resolve(&claude_path);
+            let is_linked_symlink = (am.file_type().is_symlink() || cm.file_type().is_symlink())
+                && matches!((&agents_real, &claude_real), (Some(a), Some(b)) if a == b);
+            let agents_text = if is_linked_symlink {
+                String::new()
+            } else {
+                agents_real
+                    .as_deref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .unwrap_or_default()
+            };
+            let claude_text = if is_linked_symlink {
+                String::new()
+            } else {
+                claude_real
+                    .as_deref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .unwrap_or_default()
+            };
             let has_include = claude_text.contains("@AGENTS.md") || agents_text.contains("@CLAUDE.md");
-            if !is_symlink && !has_include {
+            if !is_linked_symlink && !has_include {
                 agent_doc_issues.push(json!({
                     "file": "CLAUDE.md",
                     "kind": "unlinked_agent_docs",
@@ -1017,5 +1038,31 @@ mod tests {
         assert!(!is_public_host("::ffff:10.0.0.1"));
         assert!(is_public_host("::ffff:8.8.8.8"));
         assert!(is_public_host("2606:4700:4700::1111"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_docs_verifies_agent_doc_symlink_target() {
+        let root = std::env::temp_dir().join(format!("codemap-lint-docs4a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# Agents\n").unwrap();
+        std::fs::write(root.join("OTHER.md"), "# Other\n").unwrap();
+        std::os::unix::fs::symlink(root.join("OTHER.md"), root.join("CLAUDE.md")).unwrap();
+
+        let mut cache = crate::cache::FileCache::new(None);
+        let disc = crate::models::DiscoveredFiles::default();
+        let facts = crate::models::LayerFacts::default();
+        let cfg = crate::models::ProjectConfig::default();
+
+        let res_unrelated = super::check_docs(&root, &mut cache, &disc, &facts, &cfg, None);
+        let issues = res_unrelated["agent_doc_issues"].as_array().expect("expected issue");
+        assert!(issues.iter().any(|i| i["kind"] == "unlinked_agent_docs"), "{issues:?}");
+
+        std::fs::remove_file(root.join("CLAUDE.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("AGENTS.md"), root.join("CLAUDE.md")).unwrap();
+        let res_linked = super::check_docs(&root, &mut cache, &disc, &facts, &cfg, None);
+        assert!(res_linked.get("agent_doc_issues").is_none(), "{res_linked:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,3 +1,6 @@
+[project]
+exclude = ["tests/fixtures"]
+
 [docs]
 files = ["README.md", "docs/**/*.md"]
 ignore_tokens = [

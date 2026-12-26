@@ -7,7 +7,7 @@
 - CLI & entry point: `src/main.rs`, `src/cli.rs`
 - Engine: `src/engine.rs`
 - Python shim: `python/code_map/__init__.py`, `python/code_map/__main__.py`
-- Integration tests & bench: `tests/cli.rs`, `scripts/benchmark.py`
+- Integration tests & bench: `tests/cli.rs`, `tests/lang_versions.rs` (`tests/fixtures/lang_versions/`), `scripts/benchmark.py`
 - Detailed CLI flags & JSON fields: `docs/cli-reference.md` (don't duplicate here; check it or `--help` when needed)
 
 ## Module Map
@@ -19,11 +19,12 @@
 - `src/discovery.rs`: Workspace file discovery and nested git repo detection.
 - `src/config.rs` / `src/constants.rs` / `src/models.rs`: Configuration loading, shared constants (`VERSION`), and core data models (`DiscoveredFiles`, `LayerFacts`, `ProjectConfig`).
 - `src/cache.rs`: File parse cache (`.codemap-cache/`).
-- `src/parsers/`: Language and format parsers (`python`, `py_ast`, `javascript`, `js_source`, `typescript`, `vue_sfc`, `go_lang`, `rust_lang`, `java_spring`, `html_templates`, `css`, `env_shell`, `sql`, `robot`, `common`).
-- `src/frameworks/`: Framework adapters extracting routes/wiring (`fastapi`, `flask`, `django`, `nextjs`, `node_web`, `tanstack`, `sveltekit`, `trpc`, `mcp`, `vite`, `go_web`, `rust_web`, `spring`, `common`).
+- `src/parsers/`: Language and format parsers (`python`, `py_ast`, `javascript`, `js_source`, `typescript`, `oxc_ts`, `vue_sfc`, `go_lang`, `rust_lang`, `java_spring`, `html_templates`, `css`, `env_shell`, `sql`, `robot`, `common`).
+- `src/frameworks/`: Framework adapters registered via `mod.rs` (`FrameworkAdapter` trait + `ALL_ADAPTERS`) extracting routes/wiring (`fastapi`, `flask`, `django`, `nextjs`, `node_web`, `tanstack`, `sveltekit`, `trpc`, `mcp`, `vite`, `go_web`, `rust_web`, `spring`, `custom_rules` with `default_route_rules.toml`, `common`).
+- `src/compatibility.rs`: Manifest version compatibility guards (`VER001`) and silent-miss route diagnostics (`ROUTE001`).
 - `src/checkers.rs`: Cross-layer wiring checks, config/env checks, and doc checks.
 - `src/graph.rs` / `src/hotspots.rs` / `src/diff_scope.rs`: Call graph tracing, git change hotspots, and `--diff` scoping.
-- `src/formatters.rs`: Text and JSON output formatting.
+- `src/formatters.rs` / `src/sarif.rs`: Text/JSON output formatting, SARIF output formatting, and baseline TOML generation.
 - `src/profile.rs`: Opt-in stage profiling (`CODEMAP_PROFILE=1`, prints timing breakdown to `stderr`).
 
 ## Shared Helpers & Constants
@@ -31,9 +32,10 @@
 Reuse existing shared helpers instead of duplicating them in individual modules:
 
 - `src/constants.rs`: Global constants (`VERSION`, file extensions, `HTTP_VERBS`, report keys).
-- `src/frameworks/common.rs`: Path and route helpers (`file_name`, `posix_dirname`, `normalize_api_path`, `join_url_prefix`, `join_route_path`, `route_service_for`, `RouteMatcher`).
+- `src/frameworks/common.rs`: Path and route helpers (`file_name`, `posix_dirname`, `normalize_api_path`, `join_url_prefix`, `join_route_path`, `route_service_for`, `MethodSet`, `MethodRouteMatcher`, `GenericRouteMatcher`, `RouteMatcher`).
 - `src/parsers/common.rs`: Outline/text/result helpers and query options (`SymbolQuery`, `cap_outline_text`, `collapse_ws`, `enclosing_fn`, `exact_text_pattern`, `sub_limit`, `cap_results`).
 - `src/parsers/javascript.rs`: Shared JS/TS extraction option structs (`ApiScanOptions`, `JsExtractContext`) used by `extract_api_calls_*`, `extract_js_facts`, and `extract_ts_facts`.
+- `src/parsers/oxc_ts.rs`: Shared `oxc_parser` AST outline and cached `OxcFileSummary` (`parse_oxc_summary`, `FileCache::shared_oxc`) for JS/TS imports, env reads, function spans, and adapter markers (falls back to `JsSource`/regex on diagnostics or `.vue`).
 - `src/parsers/js_source.rs`: Shared JS/TS constants (`JS_CONTROL`, `JS_SKIP_PREFIXES`) and `JsSource` methods (`text_at`, `words_are`, `words_eq_at`) — don't write local `js_text` / `js_words` / `words_eq` wrappers.
 - Use `slice.partition_point(|&v| v <= x)` directly instead of adding local `bisect_right` wrappers.
 
@@ -67,3 +69,4 @@ python3 scripts/benchmark.py --runs 5 --json
 - Keep `dependencies = []` (zero Python runtime dependencies).
 - Run `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets` before finishing changes, and `scripts/benchmark.py` when editing hot parsers or matchers.
 - When changing tokenization, parse caching, or `LayerFacts`, test cold, warm, edited, and corrupt `--parse-cache` entries.
+- When changing language parsers or framework adapters, keep `tests/lang_versions.rs` (`tests/fixtures/lang_versions/`) green.

@@ -592,11 +592,21 @@ impl TrpcAdapter {
     }
 
     pub fn detect(&self, files: &DiscoveredFiles, cache: &mut FileCache) -> bool {
-        files
-            .ts_files
-            .iter()
-            .chain(files.js_non_vendor_files.iter())
-            .any(|fp| has_trpc_marker(cache.text_ref(fp)))
+        cache.prepare_texts(&files.ts_files);
+        cache.prepare_texts(&files.js_non_vendor_files);
+        for fp in files.ts_files.iter().chain(files.js_non_vendor_files.iter()) {
+            if !has_trpc_marker(cache.text_ref(fp)) {
+                continue;
+            }
+            if let Some(oxc) = cache.shared_oxc(fp) {
+                if oxc.has_trpc_ident || oxc.imports.iter().any(|m| m.starts_with("@trpc/")) {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn extract_facts(
@@ -854,5 +864,24 @@ impl TrpcAdapter {
         }
 
         facts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_ignores_commented_out_trpc_import_in_ts() {
+        let dir = std::env::temp_dir().join(format!("codemap-lint-trpc-oxc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("router.ts");
+        std::fs::write(&fp, "// import { initTRPC } from \"@trpc/server\";\nexport const x = 1;\n").unwrap();
+        let mut files = DiscoveredFiles::default();
+        files.ts_files.push(fp.to_string_lossy().into_owned());
+        let mut cache = FileCache::new(None);
+        assert!(!TrpcAdapter.detect(&files, &mut cache));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

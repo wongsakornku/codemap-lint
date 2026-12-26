@@ -999,7 +999,7 @@ pub fn kotlin_string_constants(lines: &[String]) -> Vec<(String, String)> {
     let mut package = String::new();
     let mut owner = String::new();
     let mut depth = 0i32;
-    let (code, masks) = jvm_source_lines(lines);
+    let (code, masks) = jvm_source_lines_lang(lines, true);
     let nonempty: Vec<usize> = code.iter().enumerate().filter(|(_, l)| !l.trim().is_empty()).map(|(i, _)| i).collect();
     for (index, &i) in nonempty.iter().enumerate() {
         let line = &code[i];
@@ -1039,7 +1039,7 @@ pub fn index_kotlin_string_constants(files: &[String], cache: &mut FileCache) ->
 
 pub fn kotlin_mapping_imports(lines: &[String], constants: &HashMap<String, Vec<String>>) -> HashMap<String, String> {
     let mut fields = HashMap::new();
-    for line in jvm_source_lines(lines).0 {
+    for line in jvm_source_lines_lang(lines, true).0 {
         if let Some(m) = kotlin_import_re().captures(&line) {
             let target = m[1].to_string();
             let alias = m.get(2).map(|g| g.as_str().to_string());
@@ -1159,13 +1159,15 @@ pub fn iter_java_members_lang(
             if mask_state.in_text_block {
                 continue;
             }
-            let delta = bracket_line.chars().filter(|c| *c == '{').count() as i32
-                - bracket_line.chars().filter(|c| *c == '}').count() as i32;
-            advance(delta, &mut brace_depth, &mut pending_class, &mut class_stack);
-            if bracket_line.contains(';') {
-                pending_anns.clear();
+            if in_ann_parens == 0 {
+                let delta = bracket_line.chars().filter(|c| *c == '{').count() as i32
+                    - bracket_line.chars().filter(|c| *c == '}').count() as i32;
+                advance(delta, &mut brace_depth, &mut pending_class, &mut class_stack);
+                if bracket_line.contains(';') {
+                    pending_anns.clear();
+                }
+                continue;
             }
-            continue;
         }
         let mut stripped = code_line.trim().to_string();
         if stripped.is_empty() {
@@ -1238,9 +1240,9 @@ pub fn iter_java_members_lang(
             pending_class = None;
             let outer = brace_depth;
             advance(delta, &mut brace_depth, &mut pending_class, &mut class_stack);
-            if has_open_brace {
-                class_stack.push((brace_depth, name, class_prefixes, fields));
-            } else if !has_semi {
+            if brace_depth > outer {
+                class_stack.push((outer + 1, name, class_prefixes, fields));
+            } else if !has_open_brace && !has_semi {
                 pending_class = Some((outer, name, class_prefixes, fields));
             }
             continue;
@@ -1742,7 +1744,7 @@ pub fn find_java_symbols(
             continue;
         }
         lines_by_file.insert(rel.clone(), lines.clone());
-        for member in iter_java_members(&lines, false, None) {
+        for member in iter_java_members_lang(&lines, false, None, rel.ends_with(".kt")) {
             let short_name = member.name.rsplit('.').next().unwrap_or(&member.name);
             if match_name(short_name) || match_name(&member.name) {
                 defs.push(json!({"name": member.name, "kind": member.kind, "file": rel, "line": member.lineno}));
@@ -1793,7 +1795,7 @@ pub fn find_java_symbols(
     if let Some(pat) = &qualified {
         for rel in lines_by_file.keys() {
             if !masks.contains_key(rel) {
-                masks.insert(rel.clone(), jvm_source_lines(&lines_by_file[rel]).1);
+                masks.insert(rel.clone(), jvm_source_lines_lang(&lines_by_file[rel], rel.ends_with(".kt")).1);
             }
             let source = masks[rel].join("\n");
             let newlines: Vec<usize> = source.match_indices('\n').map(|(i, _)| i).collect();
@@ -1890,7 +1892,7 @@ pub fn find_java_symbols(
             let line = calls[i]["line"].as_u64().unwrap_or(0) as usize;
             let cname = calls[i]["name"].as_str().unwrap_or("").to_string();
             if !masks.contains_key(&rel) {
-                masks.insert(rel.clone(), jvm_source_lines(&lines_by_file[&rel]).1);
+                masks.insert(rel.clone(), jvm_source_lines_lang(&lines_by_file[&rel], rel.ends_with(".kt")).1);
             }
             if !types_by_file.contains_key(&rel) {
                 types_by_file.insert(rel.clone(), field_types(&masks[&rel]));
@@ -1939,7 +1941,7 @@ pub fn find_java_symbols(
             return;
         }
         if !masks.contains_key(rel) {
-            masks.insert(rel.to_string(), jvm_source_lines(&lines_by_file[rel]).1);
+            masks.insert(rel.to_string(), jvm_source_lines_lang(&lines_by_file[rel], rel.ends_with(".kt")).1);
         }
         if !types_by_file.contains_key(rel) {
             types_by_file.insert(rel.to_string(), field_types(&masks[rel]));
@@ -1985,7 +1987,7 @@ pub fn find_java_symbols(
         let lines = &lines_by_file[rel];
         let end = java_block_end(lines, lineno - 1, rel.ends_with(".kt"));
         if !masks.contains_key(rel) {
-            masks.insert(rel.clone(), jvm_source_lines(lines).1);
+            masks.insert(rel.clone(), jvm_source_lines_lang(lines, rel.ends_with(".kt")).1);
         }
         let ops = operators(lines, &masks[rel], *lineno, end);
         add_context(rel, *lineno, name, end, ops, true, &mut masks, &mut types_by_file, &lines_by_file, &mut seen_contexts, &mut contexts, wants_step);
@@ -2004,7 +2006,7 @@ pub fn find_java_symbols(
                 let step_hit = wants_step && body.contains("StepVerifier");
                 if step_hit || (wants_ops && probe.contains(&needle)) {
                     if !masks.contains_key(rel) {
-                        masks.insert(rel.clone(), jvm_source_lines(lines).1);
+                        masks.insert(rel.clone(), jvm_source_lines_lang(lines, rel.ends_with(".kt")).1);
                     }
                     let ops = operators(lines, &masks[rel], *lineno, end);
                     if step_hit || ops.iter().any(|op| match_name(op["name"].as_str().unwrap_or(""))) {
@@ -2132,7 +2134,8 @@ fn property_source_files(lines: &[String], source: &Path, root: &Path) -> Vec<St
         }
     }
     let mut out = Vec::new();
-    for member in iter_java_members(lines, false, None) {
+    let is_kt = source.extension().and_then(|s| s.to_str()) == Some("kt");
+    for member in iter_java_members_lang(lines, false, None, is_kt) {
         if member.kind == "fn" || member.kind == "method" {
             continue;
         }
@@ -2334,5 +2337,43 @@ mod tests {
             .find(|m| m.name == "WinController.real")
             .unwrap_or_else(|| panic!("kt real method preserved; got: {kt_members:?}"));
         assert!(kt_real.ann_entries.iter().any(|(_, a)| a.contains("/real")));
+    }
+
+    #[test]
+    fn java_class_header_balanced_braces_and_text_block_in_annotation() {
+        let header_lines: Vec<String> = vec![
+            "@RestController",
+            "public class ArrayController { private int[] nums = {1, 2};",
+            r#"    @GetMapping("/arr")"#,
+            "    public String arr() { return \"ok\"; }",
+            "}",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let header_members = iter_java_members_lang(&header_lines, false, None, false);
+        assert!(
+            header_members.iter().any(|m| m.name == "ArrayController.arr"),
+            "expected ArrayController.arr in {header_members:?}"
+        );
+
+        let ann_lines: Vec<String> = vec![
+            "@RestController",
+            r#"@RequestMapping(value = """"#,
+            "/api/tb",
+            r#"""")"#,
+            "public class TbController {",
+            r#"    @GetMapping("/ok")"#,
+            "    public String ok() { return \"ok\"; }",
+            "}",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let ann_members = iter_java_members_lang(&ann_lines, false, None, false);
+        assert!(
+            ann_members.iter().any(|m| m.name == "TbController.ok"),
+            "expected TbController.ok in {ann_members:?}"
+        );
     }
 }

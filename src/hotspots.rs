@@ -142,7 +142,10 @@ fn collect_status(
         return false;
     };
 
-    for item in iter.flatten() {
+    for item in iter {
+        let Ok(item) = item else {
+            return false;
+        };
         match item {
             Item::TreeIndex(change) => push_tree_index_change(change, prefix, out),
             Item::IndexWorktree(iw) => match iw {
@@ -231,6 +234,46 @@ pub fn git_change_counts(root: &Path, since_days: u32) -> HashMap<String, usize>
     counts
 }
 
+fn merge_changed_files(raw_entries: Vec<ChangedFile>) -> Vec<ChangedFile> {
+    let mut dedup: BTreeMap<String, ChangedFile> = BTreeMap::new();
+    for entry in raw_entries {
+        if entry.file.is_empty() {
+            continue;
+        }
+        match dedup.get_mut(&entry.file) {
+            Some(existing)
+                if matches!(existing.status.as_str(), "A" | "C") && entry.status == "D" =>
+            {
+                dedup.remove(&entry.file);
+            }
+            Some(existing) if existing.status == "R" && entry.status == "D" => {
+                let old = existing.old_file.take();
+                dedup.remove(&entry.file);
+                if let Some(old_file) = old {
+                    dedup.entry(old_file.clone()).or_insert(ChangedFile {
+                        file: old_file,
+                        status: "D".to_string(),
+                        old_file: None,
+                    });
+                }
+            }
+            Some(existing)
+                if existing.status == "D" && matches!(entry.status.as_str(), "A" | "M") =>
+            {
+                existing.status = "M".to_string();
+            }
+            Some(existing) if entry.status == "D" => {
+                existing.status = "D".to_string();
+            }
+            Some(_) => {}
+            None => {
+                dedup.insert(entry.file.clone(), entry);
+            }
+        }
+    }
+    dedup.into_values().collect()
+}
+
 pub fn git_diff_files(root: &Path, git_ref: &str) -> GitDiffOutcome {
     if !git_ref.is_empty() && git_ref.starts_with('-') {
         return GitDiffOutcome::Err {
@@ -249,7 +292,13 @@ pub fn git_diff_files(root: &Path, git_ref: &str) -> GitDiffOutcome {
 
     let mut raw_entries = Vec::new();
     if git_ref.is_empty() {
-        let _ = collect_status(&repo, &prefix, true, &mut raw_entries);
+        if !collect_status(&repo, &prefix, true, &mut raw_entries) {
+            return GitDiffOutcome::Err {
+                git_ref: "HEAD".to_string(),
+                error: "failed to read git status".to_string(),
+                reason: "git_status_failed".to_string(),
+            };
+        }
     } else {
         let Ok(ref_tree) = repo
             .rev_parse_single(git_ref)
@@ -269,23 +318,32 @@ pub fn git_diff_files(root: &Path, git_ref: &str) -> GitDiffOutcome {
                 reason: "unborn_head".to_string(),
             };
         };
-        if let Ok(changes) = repo.diff_tree_to_tree(Some(&ref_tree), Some(&head_tree), None) {
-            for change in changes {
-                push_tree_change(change, &prefix, &mut raw_entries);
+        match repo.diff_tree_to_tree(Some(&ref_tree), Some(&head_tree), None) {
+            Ok(changes) => {
+                for change in changes {
+                    push_tree_change(change, &prefix, &mut raw_entries);
+                }
+            }
+            Err(_) => {
+                return GitDiffOutcome::Err {
+                    git_ref: git_ref.to_string(),
+                    error: "failed to diff git trees".to_string(),
+                    reason: "git_diff_failed".to_string(),
+                };
             }
         }
-        let _ = collect_status(&repo, &prefix, false, &mut raw_entries);
-    }
-
-    let mut dedup: BTreeMap<String, ChangedFile> = BTreeMap::new();
-    for entry in raw_entries {
-        if !entry.file.is_empty() {
-            dedup.entry(entry.file.clone()).or_insert(entry);
+        if !collect_status(&repo, &prefix, false, &mut raw_entries) {
+            return GitDiffOutcome::Err {
+                git_ref: git_ref.to_string(),
+                error: "failed to read git status".to_string(),
+                reason: "git_status_failed".to_string(),
+            };
         }
     }
+
     GitDiffOutcome::Ok {
         git_ref: if git_ref.is_empty() { "HEAD".to_string() } else { git_ref.to_string() },
-        files: dedup.into_values().collect(),
+        files: merge_changed_files(raw_entries),
     }
 }
 
@@ -312,4 +370,52 @@ pub(crate) fn git_previous_text(root: &Path, git_ref: &str, path: &str, max_byte
         return None;
     }
     Some(String::from_utf8_lossy(data).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cf(file: &str, status: &str) -> ChangedFile {
+        ChangedFile {
+            file: file.to_string(),
+            status: status.to_string(),
+            old_file: None,
+        }
+    }
+
+    #[test]
+    fn merge_changed_files_reconciles_add_mod_delete() {
+        let merged = merge_changed_files(vec![
+            cf("temp.py", "A"),
+            cf("temp.py", "D"),
+            cf("copied.py", "C"),
+            cf("copied.py", "D"),
+            cf("gone.py", "M"),
+            cf("gone.py", "D"),
+            cf("new.py", "A"),
+            cf("new.py", "M"),
+            cf("recreated.py", "D"),
+            cf("recreated.py", "A"),
+            ChangedFile {
+                file: "moved.py".to_string(),
+                status: "R".to_string(),
+                old_file: Some("orig.py".to_string()),
+            },
+            cf("moved.py", "D"),
+        ]);
+        let summary: Vec<(&str, &str)> = merged
+            .iter()
+            .map(|c| (c.file.as_str(), c.status.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("gone.py", "D"),
+                ("new.py", "A"),
+                ("orig.py", "D"),
+                ("recreated.py", "M"),
+            ]
+        );
+    }
 }

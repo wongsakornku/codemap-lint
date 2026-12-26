@@ -190,12 +190,33 @@ impl McpAdapter {
     }
 
     pub fn detect(&self, files: &DiscoveredFiles, cache: &mut FileCache) -> bool {
-        files.py_files.iter().any(|fp| has_py_mcp_marker(cache.text_ref(fp)))
-            || files
-                .ts_files
-                .iter()
-                .chain(files.js_non_vendor_files.iter())
-                .any(|fp| has_js_mcp_marker(cache.text_ref(fp)))
+        if files.py_files.iter().any(|fp| has_py_mcp_marker(cache.text_ref(fp))) {
+            return true;
+        }
+        for fp in files.ts_files.iter().chain(files.js_non_vendor_files.iter()) {
+            if !has_js_mcp_marker(cache.text_ref(fp)) {
+                continue;
+            }
+            if let Some(oxc) = cache.shared_oxc(fp) {
+                const JS_MCP_PKGS: &[&str] = &[
+                    "@modelcontextprotocol/sdk",
+                    "@modelcontextprotocol/server",
+                    "fastmcp",
+                ];
+                if oxc.has_mcp_ident
+                    || oxc.imports.iter().any(|m| {
+                        JS_MCP_PKGS.iter().any(|pkg| {
+                            m == pkg || m.strip_prefix(pkg).is_some_and(|rest| rest.starts_with('/'))
+                        })
+                    })
+                {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn extract_facts(
@@ -350,5 +371,38 @@ impl McpAdapter {
         }
 
         facts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_ignores_commented_out_mcp_import_in_ts() {
+        let dir = std::env::temp_dir().join(format!("codemap-lint-mcp-oxc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("server.ts");
+        std::fs::write(&fp, "// import { McpServer } from \"@modelcontextprotocol/sdk\";\nexport const x = 1;\n").unwrap();
+        let mut files = DiscoveredFiles::default();
+        files.ts_files.push(fp.to_string_lossy().into_owned());
+        let mut cache = FileCache::new(None);
+        assert!(!McpAdapter.detect(&files, &mut cache));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_accepts_mcp_sdk_subpath_import() {
+        let dir = std::env::temp_dir().join(format!("codemap-lint-mcp-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("server.ts");
+        std::fs::write(&fp, "import { Server } from \"@modelcontextprotocol/sdk/server/index.js\";\nexport const s = new Server();\n").unwrap();
+        let mut files = DiscoveredFiles::default();
+        files.ts_files.push(fp.to_string_lossy().into_owned());
+        let mut cache = FileCache::new(None);
+        assert!(McpAdapter.detect(&files, &mut cache));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

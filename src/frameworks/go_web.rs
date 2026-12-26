@@ -32,6 +32,7 @@ fn framework_of(path: &str) -> &'static str {
         "github.com/labstack/echo" => "echo",
         "github.com/go-chi/chi" => "chi",
         "github.com/gofiber/fiber" => "fiber",
+        "github.com/gorilla/mux" => "gorilla",
         "net/http" => "http",
         _ => "",
     }
@@ -43,6 +44,7 @@ fn constructors(framework: &str) -> &'static [&'static str] {
         "echo" => &["New"],
         "chi" => &["NewRouter", "NewMux"],
         "fiber" => &["New"],
+        "gorilla" => &["NewRouter"],
         "http" => &["NewServeMux"],
         _ => &[],
     }
@@ -54,6 +56,7 @@ fn router_types(framework: &str) -> &'static [&'static str] {
         "echo" => &["Echo", "Group"],
         "chi" => &["Router", "Mux"],
         "fiber" => &["App", "Router", "Group"],
+        "gorilla" => &["Router"],
         "http" => &["ServeMux"],
         _ => &[],
     }
@@ -543,9 +546,24 @@ impl GoWebFile {
                         })
                     });
                 }
+                Some(Binding::Router(router)) if method == "PathPrefix" && router.framework == "gorilla" => {
+                    let args = self.go.parts(opening);
+                    let path = args.first().and_then(|(s, e)| self.go.string(*s, *e));
+                    value = path.map(|path| {
+                        Binding::Router(Router {
+                            prefix: join_url_prefix(&router.prefix, &path),
+                            ..router
+                        })
+                    });
+                }
                 Some(Binding::Router(router))
                     if (method == "With" && router.framework == "chi")
-                        || (method == "Use" && router.framework == "fiber") =>
+                        || (method == "Use" && router.framework == "fiber")
+                        || (router.framework == "gorilla"
+                            && matches!(
+                                method.as_str(),
+                                "Subrouter" | "NewRoute" | "Headers" | "Host" | "Schemes" | "Queries" | "Name"
+                            )) =>
                 {
                     value = Some(Binding::Router(router));
                 }
@@ -735,6 +753,76 @@ impl GoWebFile {
         let mut path_arg = 0usize;
         let verbs: Vec<String>;
         let upper = method.to_uppercase();
+        if framework == "gorilla" {
+            if !matches!(method.as_str(), "Handle" | "HandleFunc" | "Path" | "Methods" | "NewRoute") {
+                return;
+            }
+            let mut path: Option<String> = None;
+            let mut handler = String::new();
+            let mut verbs = Vec::new();
+            let mut apply_step = |step: &str, step_open: usize| {
+                let step_args = self.go.parts(step_open);
+                match step {
+                    "Handle" | "HandleFunc" => {
+                        if let Some(p) = step_args.first().and_then(|(s, e)| self.go.string(*s, *e)) {
+                            path = Some(p);
+                        }
+                        if step_args.len() > 1 {
+                            handler = self.handler(&step_args, 0);
+                        }
+                    }
+                    "Path" => {
+                        if let Some(p) = step_args.first().and_then(|(s, e)| self.go.string(*s, *e)) {
+                            path = Some(p);
+                        }
+                    }
+                    "Handler" | "HandlerFunc" => {
+                        if let Some(&(s, e)) = step_args.first() {
+                            handler = self
+                                .function_ref(s)
+                                .filter(|(_, stop)| *stop == e)
+                                .map(|(function, _)| function.node_id())
+                                .unwrap_or_default();
+                        }
+                    }
+                    "Methods" => {
+                        for span in step_args {
+                            let verb = self.method_name(span);
+                            if !verb.is_empty() {
+                                verbs.push(verb);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            apply_step(&method, opening);
+            let mut pos = self.go.closes[&opening] + 1;
+            while self.go.text(pos) == "." {
+                let chained = self.go.text(pos + 1).to_string();
+                let c_open = pos + 2;
+                if self.go.text(c_open) != "(" || !self.go.closes.contains_key(&c_open) {
+                    break;
+                }
+                apply_step(&chained, c_open);
+                pos = self.go.closes[&c_open] + 1;
+            }
+            if let Some(raw_path) = path {
+                let full_path = with_prefix(&router.prefix, &raw_path);
+                if verbs.is_empty() {
+                    verbs.push("ANY".to_string());
+                }
+                for verb in verbs {
+                    self.routes.entry(router.owner.clone()).or_default().push(Endpoint {
+                        method: verb,
+                        path: full_path.clone(),
+                        line,
+                        handler: handler.clone(),
+                    });
+                }
+            }
+            return;
+        }
         if framework == "http" {
             if method != "Handle" && method != "HandleFunc" {
                 return;
@@ -816,6 +904,7 @@ impl GoWebAdapter {
             "github.com/labstack/echo",
             "github.com/go-chi/chi",
             "github.com/gofiber/fiber",
+            "github.com/gorilla/mux",
             "net/http",
         ];
         let mut facts = LayerFacts::default();

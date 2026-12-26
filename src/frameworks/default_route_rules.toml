@@ -22,12 +22,6 @@ hint = "huma."
 pattern = '''(?m)\bhuma\.(?P<method>Get|Post|Put|Patch|Delete)\s*\(\s*[\w.]+\s*,\s*["`](?P<path>/[^"`]*)["`]'''
 
 [[route_rules]]
-name = "gorilla-mux"
-extensions = [".go"]
-hint = "gorilla/mux"
-pattern = '''(?m)\.HandleFunc\s*\(\s*["`](?P<path>/[^"`]*)["`][^)\n]*\)(?:\s*\.Methods\s*\((?P<methods>[^)]*)\))?'''
-
-[[route_rules]]
 name = "elysia"
 extensions = [".ts", ".js", ".mts", ".mjs", ".cts", ".cjs"]
 hint = "Elysia"
