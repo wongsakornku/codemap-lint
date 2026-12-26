@@ -43,7 +43,6 @@ macro_rules! re {
     };
 }
 
-re!(java_str_comment_re, r#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//.*$"#);
 re!(
     java_class_re,
     r"^\s*(?:(?:public|protected|private|abstract|final|static|sealed|non-sealed)\s+)*(class|interface|enum|record)\s+([A-Za-z_][\w$]*)\b"
@@ -86,7 +85,7 @@ re!(
 );
 re!(
     spring_method_map_re,
-    r#"@(Get|Post|Put|Delete|Patch|Request|Http)(?:Mapping|Exchange)(?:\s*\(([^)]*)\))?"#
+    r#"@(?:(Get|Post|Put|Delete|Patch|Request)Mapping|(Get|Post|Put|Delete|Patch|Http)Exchange)(?:\s*\(([^)]*)\))?"#
 );
 re!(
     http_exchange_method_re,
@@ -98,7 +97,7 @@ re!(
     string_field_re,
     r#"^\s*(?:(?:public|private|protected|static)\s+)*final\s+(?:static\s+)?String\s+(\w+)\s*=\s*("[^"]*")\s*;"#
 );
-re!(path_arg_re, r"(?:^|,)\s*(?:path|value)\s*=\s*");
+re!(path_arg_re, r"(?:^|,)\s*(?:path|value|url)\s*=\s*");
 re!(kotlin_package_re, r"^\s*package\s+([\w.]+)\s*;?\s*$");
 re!(kotlin_object_re, r"^\s*(?:public\s+|internal\s+)?object\s+(\w+)\s*\{");
 re!(
@@ -254,6 +253,7 @@ fn unique_paths(paths: impl IntoIterator<Item = SpringPath>) -> Vec<SpringPath> 
 pub struct JvmMaskState {
     pub in_block_comment: bool,
     pub in_text_block: bool,
+    pub is_kotlin: bool,
 }
 
 pub fn mask_jvm_comments_and_strings(line: &str, in_block_comment: bool) -> (String, String, bool) {
@@ -262,6 +262,7 @@ pub fn mask_jvm_comments_and_strings(line: &str, in_block_comment: bool) -> (Str
         JvmMaskState {
             in_block_comment,
             in_text_block: false,
+            is_kotlin: false,
         },
     );
     (code, masked, next.in_block_comment)
@@ -296,17 +297,17 @@ pub fn mask_jvm_comments_and_strings_state(line: &str, state: JvmMaskState) -> (
                 i += 2;
                 continue;
             }
-            code_chars.push(' ');
-            bracket_chars.push(' ');
+            code_chars.extend(std::iter::repeat_n(' ', ch.len_utf8()));
+            bracket_chars.extend(std::iter::repeat_n(' ', ch.len_utf8()));
             i += 1;
             continue;
         }
         if in_text_block {
-            if ch == '\\' && i + 1 < n {
+            if !state.is_kotlin && ch == '\\' && i + 1 < n {
                 let next_ch = chars[i + 1];
                 code_chars.push(ch);
                 code_chars.push(next_ch);
-                bracket_chars.extend([' ', ' ']);
+                bracket_chars.extend(std::iter::repeat_n(' ', ch.len_utf8() + next_ch.len_utf8()));
                 i += 2;
                 continue;
             }
@@ -318,7 +319,7 @@ pub fn mask_jvm_comments_and_strings_state(line: &str, state: JvmMaskState) -> (
                 continue;
             }
             code_chars.push(ch);
-            bracket_chars.push(' ');
+            bracket_chars.extend(std::iter::repeat_n(' ', ch.len_utf8()));
             i += 1;
             continue;
         }
@@ -327,12 +328,12 @@ pub fn mask_jvm_comments_and_strings_state(line: &str, state: JvmMaskState) -> (
                 let next_ch = chars[i + 1];
                 code_chars.push(ch);
                 code_chars.push(next_ch);
-                bracket_chars.extend([' ', ' ']);
+                bracket_chars.extend(std::iter::repeat_n(' ', ch.len_utf8() + next_ch.len_utf8()));
                 i += 2;
                 continue;
             }
             code_chars.push(ch);
-            bracket_chars.push(' ');
+            bracket_chars.extend(std::iter::repeat_n(' ', ch.len_utf8()));
             if (in_dq && ch == '"') || (in_sq && ch == '\'') {
                 in_dq = false;
                 in_sq = false;
@@ -350,7 +351,7 @@ pub fn mask_jvm_comments_and_strings_state(line: &str, state: JvmMaskState) -> (
                 continue;
             }
             if nxt == '/' {
-                let rest = n - i;
+                let rest = chars[i..].iter().map(|ch| ch.len_utf8()).sum();
                 code_chars.extend(std::iter::repeat_n(' ', rest));
                 bracket_chars.extend(std::iter::repeat_n(' ', rest));
                 break;
@@ -383,14 +384,22 @@ pub fn mask_jvm_comments_and_strings_state(line: &str, state: JvmMaskState) -> (
         JvmMaskState {
             in_block_comment: in_block,
             in_text_block,
+            is_kotlin: state.is_kotlin,
         },
     )
 }
 
 pub fn jvm_source_lines(lines: &[String]) -> (Vec<String>, Vec<String>) {
+    jvm_source_lines_lang(lines, false)
+}
+
+pub(crate) fn jvm_source_lines_lang(lines: &[String], is_kotlin: bool) -> (Vec<String>, Vec<String>) {
     let mut code_lines = Vec::with_capacity(lines.len());
     let mut masked_lines = Vec::with_capacity(lines.len());
-    let mut state = JvmMaskState::default();
+    let mut state = JvmMaskState {
+        is_kotlin,
+        ..JvmMaskState::default()
+    };
     for raw in lines {
         let (code, masked, next) = mask_jvm_comments_and_strings_state(raw, state);
         state = next;
@@ -891,13 +900,16 @@ fn match_conditional_value(s: &str) -> Option<(String, Option<String>)> {
     Some((caps[1].to_string(), caps.get(2).map(|m| m.as_str().to_string())))
 }
 
-fn class_strings(lines: &[String], start: usize) -> HashMap<String, String> {
+fn class_strings(lines: &[String], start: usize, is_kotlin: bool) -> HashMap<String, String> {
     let mut fields = HashMap::new();
     let mut depth = 0i32;
-    let mut in_comment = false;
+    let mut mask_state = JvmMaskState {
+        is_kotlin,
+        ..JvmMaskState::default()
+    };
     for line in lines.iter().skip(start) {
-        let (code, brackets, next) = mask_jvm_comments_and_strings(line, in_comment);
-        in_comment = next;
+        let (code, brackets, next) = mask_jvm_comments_and_strings_state(line, mask_state);
+        mask_state = next;
         if depth == 1
             && let Some(field) = string_field_re().captures(&code) {
                 fields.insert(field[1].to_string(), field[2].to_string());
@@ -926,8 +938,8 @@ fn resolve_mapping(ann: &str, fields: &HashMap<String, String>) -> String {
 pub fn extract_spring_mapping_specs(ann_text: &str, default_method: Option<&str>) -> Vec<(String, SpringPath)> {
     let mut out = Vec::new();
     for m in spring_method_map_re().captures_iter(ann_text) {
-        let kind = m[1].to_uppercase();
-        let args = m.get(2).map(|g| g.as_str()).unwrap_or("").trim();
+        let kind = m.get(1).or_else(|| m.get(2)).unwrap().as_str().to_uppercase();
+        let args = m.get(3).map(|g| g.as_str()).unwrap_or("").trim();
         let methods = if kind == "REQUEST" || kind == "HTTP" {
             let found: Vec<String> = req_method_re().captures_iter(args).map(|c| c[1].to_string()).collect();
             if !found.is_empty() {
@@ -1047,12 +1059,17 @@ pub fn kotlin_mapping_imports(lines: &[String], constants: &HashMap<String, Vec<
     fields
 }
 
-fn java_block_end(lines: &[String], start_idx: usize) -> usize {
+fn java_block_end(lines: &[String], start_idx: usize, is_kotlin: bool) -> usize {
     let mut brace_depth = 0i32;
     let mut paren_depth = 0i32;
     let mut seen_open = false;
+    let mut state = JvmMaskState {
+        is_kotlin,
+        ..JvmMaskState::default()
+    };
     for idx in start_idx..lines.len() {
-        let cleaned = java_str_comment_re().replace_all(&lines[idx], "").into_owned();
+        let (_, cleaned, next) = mask_jvm_comments_and_strings_state(&lines[idx], state);
+        state = next;
         for ch in cleaned.chars() {
             if ch == '(' {
                 paren_depth += 1;
@@ -1101,15 +1118,27 @@ fn match_jvm_class(line: &str) -> Option<(String, String, String)> {
 }
 
 pub fn iter_java_members(lines: &[String], include_end: bool, mapping_imports: Option<&HashMap<String, String>>) -> Vec<JavaMember> {
+    iter_java_members_lang(lines, include_end, mapping_imports, false)
+}
+
+pub fn iter_java_members_lang(
+    lines: &[String],
+    include_end: bool,
+    mapping_imports: Option<&HashMap<String, String>>,
+    is_kotlin: bool,
+) -> Vec<JavaMember> {
     let mut out = Vec::new();
     let mut pending_anns: Vec<(usize, String)> = Vec::new();
     let mut in_ann_parens = 0i32;
     let mut brace_depth = 0i32;
     type ClassFrame = (i32, String, Vec<SpringPath>, HashMap<String, String>);
     let mut class_stack: Vec<ClassFrame> = Vec::new();
-    let has_fields = lines.iter().any(|l| l.contains("Mapping")) && lines.iter().any(|l| string_field_re().is_match(l));
+    let has_fields = lines.iter().any(|l| l.contains("Mapping") || l.contains("Exchange")) && lines.iter().any(|l| string_field_re().is_match(l));
     let mut pending_class: Option<ClassFrame> = None;
-    let mut in_block_comment = false;
+    let mut mask_state = JvmMaskState {
+        is_kotlin,
+        ..JvmMaskState::default()
+    };
 
     let advance = |delta: i32, brace_depth: &mut i32, pending_class: &mut Option<ClassFrame>, class_stack: &mut Vec<ClassFrame>| {
         let prev = *brace_depth;
@@ -1123,8 +1152,21 @@ pub fn iter_java_members(lines: &[String], include_end: bool, mapping_imports: O
 
     for (idx, raw) in lines.iter().enumerate() {
         let lineno = idx + 1;
-        let (mut code_line, mut bracket_line, next_comment) = mask_jvm_comments_and_strings(raw, in_block_comment);
-        in_block_comment = next_comment;
+        let was_in_text_block = mask_state.in_text_block;
+        let (mut code_line, mut bracket_line, next_state) = mask_jvm_comments_and_strings_state(raw, mask_state);
+        mask_state = next_state;
+        if was_in_text_block {
+            if mask_state.in_text_block {
+                continue;
+            }
+            let delta = bracket_line.chars().filter(|c| *c == '{').count() as i32
+                - bracket_line.chars().filter(|c| *c == '}').count() as i32;
+            advance(delta, &mut brace_depth, &mut pending_class, &mut class_stack);
+            if bracket_line.contains(';') {
+                pending_anns.clear();
+            }
+            continue;
+        }
         let mut stripped = code_line.trim().to_string();
         if stripped.is_empty() {
             continue;
@@ -1169,8 +1211,8 @@ pub fn iter_java_members(lines: &[String], include_end: bool, mapping_imports: O
             if kind == "class" && data_class_re().is_match(&matched) {
                 kind = "data class".into();
             }
-            let end = if include_end { java_block_end(lines, idx) } else { lineno };
-            let mut fields = if has_fields { class_strings(lines, idx) } else { HashMap::new() };
+            let end = if include_end { java_block_end(lines, idx, is_kotlin) } else { lineno };
+            let mut fields = if has_fields { class_strings(lines, idx, is_kotlin) } else { HashMap::new() };
             let extras: Vec<(String, String)> = fields.iter().map(|(f, v)| (format!("{name}.{f}"), v.clone())).collect();
             fields.extend(extras);
             if let Some(imports) = mapping_imports {
@@ -1215,7 +1257,7 @@ pub fn iter_java_members(lines: &[String], include_end: bool, mapping_imports: O
                     pending_class = None;
                 }
                 let mname = kfm[1].trim_matches('`').to_string();
-                let end = if include_end { java_block_end(lines, idx) } else { lineno };
+                let end = if include_end { java_block_end(lines, idx, is_kotlin) } else { lineno };
                 if let Some(cls) = class_stack.last().filter(|c| brace_depth == c.0) {
                     out.push(JavaMember {
                         lineno,
@@ -1247,7 +1289,7 @@ pub fn iter_java_members(lines: &[String], include_end: bool, mapping_imports: O
                 let cls = class_stack.last().unwrap();
                 let before = &code_line[..mm.get(1).unwrap().start()];
                 if !JAVA_CONTROL.contains(&mname.as_str()) && (mname == cls.1 || !before.trim().is_empty()) {
-                    let end = if include_end { java_block_end(lines, idx) } else { lineno };
+                    let end = if include_end { java_block_end(lines, idx, is_kotlin) } else { lineno };
                     out.push(JavaMember {
                         lineno,
                         kind: "method".into(),
@@ -1553,9 +1595,17 @@ pub fn maven_entries(text: &str, rel: &str) -> Vec<Value> {
 }
 
 pub fn outline_java(lines: &[String], mapping_imports: Option<&HashMap<String, String>>) -> Vec<OutlineItem> {
+    outline_java_lang(lines, mapping_imports, false)
+}
+
+pub(crate) fn outline_java_lang(
+    lines: &[String],
+    mapping_imports: Option<&HashMap<String, String>>,
+    is_kotlin: bool,
+) -> Vec<OutlineItem> {
     let mut items = Vec::new();
-    let masked = jvm_source_lines(lines).1;
-    for member in iter_java_members(lines, true, mapping_imports) {
+    let masked = jvm_source_lines_lang(lines, is_kotlin).1;
+    for member in iter_java_members_lang(lines, true, mapping_imports, is_kotlin) {
         let ann_blob = member.ann_entries.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" ");
         if member.kind != "method" && member.kind != "fn" {
             let mut badges: Vec<String> = SPRING_CLASS_BADGE_ANNS.iter().filter(|a| ann_blob.contains(*a)).map(|s| s.to_string()).collect();
@@ -1765,11 +1815,14 @@ pub fn find_java_symbols(
     if qualified.is_none()
         && let Some(call_pat) = &call_pat {
             for (rel, lines) in &lines_by_file {
-                let mut in_block = false;
+                let mut mask_state = JvmMaskState {
+                    is_kotlin: rel.ends_with(".kt"),
+                    ..JvmMaskState::default()
+                };
                 for (idx, raw_line) in lines.iter().enumerate() {
                     let lineno = idx + 1;
-                    let (_code, bracket_line, next) = mask_jvm_comments_and_strings(raw_line, in_block);
-                    in_block = next;
+                    let (_code, bracket_line, next) = mask_jvm_comments_and_strings_state(raw_line, mask_state);
+                    mask_state = next;
                     if def_locs.contains(&(rel.clone(), lineno)) {
                         continue;
                     }
@@ -1815,7 +1868,7 @@ pub fn find_java_symbols(
         let mut idx = methods.partition_point(|(start, _)| *start <= line) as isize - 1;
         while idx >= 0 {
             let (start, name) = &methods[idx as usize];
-            let end = *ends.entry(*start).or_insert_with(|| java_block_end(lines, start - 1));
+            let end = *ends.entry(*start).or_insert_with(|| java_block_end(lines, start - 1, rel.ends_with(".kt")));
             if *start <= line && line <= end {
                 return name.clone();
             }
@@ -1930,7 +1983,7 @@ pub fn find_java_symbols(
 
     for (rel, lineno, name) in &exact_methods {
         let lines = &lines_by_file[rel];
-        let end = java_block_end(lines, lineno - 1);
+        let end = java_block_end(lines, lineno - 1, rel.ends_with(".kt"));
         if !masks.contains_key(rel) {
             masks.insert(rel.clone(), jvm_source_lines(lines).1);
         }
@@ -1945,7 +1998,7 @@ pub fn find_java_symbols(
                 if seen_contexts.contains(&(rel.clone(), *lineno)) {
                     continue;
                 }
-                let end = java_block_end(lines, lineno - 1);
+                let end = java_block_end(lines, lineno - 1, rel.ends_with(".kt"));
                 let body = lines[lineno - 1..end.min(lines.len())].join("\n");
                 let probe = if case_sensitive { body.clone() } else { body.to_lowercase() };
                 let step_hit = wants_step && body.contains("StepVerifier");
@@ -2110,7 +2163,7 @@ pub fn extract_java_facts(
 ) -> LayerFacts {
     let mut facts = LayerFacts::default();
     let add_defs = |fp: &str, cache: &mut FileCache, facts: &mut LayerFacts| {
-        let lines = cache.read_lines(fp);
+        let lines = cache.shared_lines(fp);
         let keys: Vec<String> = if fp.ends_with(".properties") {
             parse_spring_properties(&lines).into_iter().collect()
         } else {
@@ -2130,47 +2183,68 @@ pub fn extract_java_facts(
     let mut resources: Option<HashSet<String>> = None;
     for fp in java_files {
         let rel = rel_path(fp, root);
-        let src = cache.read_text(fp);
-        if src.contains("PropertySource") {
+        let (has_prop_src, has_webclient, has_cfg_props, has_cond_prop, has_val, has_env) = {
+            let src = cache.text_ref(fp);
+            (
+                src.contains("PropertySource"),
+                include_webclient && src.contains("WebClient") && src.contains(".uri"),
+                src.contains("ConfigurationProperties"),
+                src.contains("ConditionalOnProperty"),
+                src.contains("Value("),
+                src.contains("System.getenv"),
+            )
+        };
+        if !(has_prop_src || has_webclient || has_cfg_props || has_cond_prop || has_val || has_env) {
+            continue;
+        }
+        let lines = cache.shared_lines(fp);
+        if has_prop_src {
             if resources.is_none() {
                 resources = Some(resource_files.iter().cloned().collect());
             }
-            for resource in property_source_files(&cache.read_lines(fp), Path::new(fp), root) {
+            for resource in property_source_files(&lines, Path::new(fp), root) {
                 if resources.as_ref().is_some_and(|r| r.contains(&resource)) && !config_files.contains(&resource) {
                     config_files.insert(resource.clone());
                     add_defs(&resource, cache, &mut facts);
                 }
             }
         }
-        if include_webclient && src.contains("WebClient") && src.contains(".uri") {
-            facts.webclient.extend(webclient_calls(&cache.read_lines(fp), &rel));
+        if has_webclient {
+            facts.webclient.extend(webclient_calls(&lines, &rel));
         }
-        if src.contains("ConfigurationProperties") {
-            for key in configuration_property_keys(&cache.read_lines(fp)) {
+        if has_cfg_props {
+            for key in configuration_property_keys(&lines) {
                 facts.config_used_keys.insert(key);
             }
         }
-        if src.contains("ConditionalOnProperty") {
-            for (lineno, key) in conditional_property_reads(&cache.read_lines(fp)) {
+        if has_cond_prop {
+            for (lineno, key) in conditional_property_reads(&lines) {
                 facts.config_used_keys.insert(key.clone());
                 facts.config_reads.entry(key).or_default().push(json!({
                     "file": rel, "line": lineno, "via": "@ConditionalOnProperty",
                 }));
             }
         }
-        let has_val = src.contains("Value(");
-        let has_env = src.contains("System.getenv");
         if !has_val && !has_env {
             continue;
         }
-        let mut in_comment = false;
-        for (idx, raw) in cache.read_lines(fp).into_iter().enumerate() {
+        let mut mask_state = JvmMaskState {
+            is_kotlin: fp.ends_with(".kt"),
+            ..JvmMaskState::default()
+        };
+        for (idx, raw) in lines.iter().enumerate() {
             let lineno = idx + 1;
-            if !in_comment && !raw.contains("/*") && !raw.contains("Value(") && !raw.contains("System.getenv") {
+            if !mask_state.in_block_comment
+                && !mask_state.in_text_block
+                && !raw.contains("/*")
+                && !raw.contains("\"\"\"")
+                && !raw.contains("Value(")
+                && !raw.contains("System.getenv")
+            {
                 continue;
             }
-            let (line, masked, next) = mask_jvm_comments_and_strings(&raw, in_comment);
-            in_comment = next;
+            let (line, masked, next) = mask_jvm_comments_and_strings_state(raw, mask_state);
+            mask_state = next;
             if has_val && masked.contains("Value(") {
                 for m in value_pat().captures_iter(&line) {
                     let start = m.get(0).unwrap().start();
@@ -2203,4 +2277,62 @@ pub fn extract_java_facts(
         facts.config_strict_reads.clear();
     }
     facts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_exchange_url_and_no_cross_product() {
+        let specs = extract_spring_mapping_specs(r#"@HttpExchange(url = "/api/users", method = "GET")"#, None);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].0, "GET");
+        assert_eq!(specs[0].1, SpringPath::Literal("/api/users".to_string()));
+        assert!(extract_spring_mapping_specs(r#"@HttpMapping("/bad")"#, None).is_empty());
+        assert!(extract_spring_mapping_specs(r#"@RequestExchange("/bad")"#, None).is_empty());
+    }
+
+    #[test]
+    fn java_text_block_and_kotlin_raw_string_do_not_corrupt_members() {
+        let java_lines: Vec<String> = vec![
+            "@RestController",
+            "public class FooController {",
+            r#"    String doc = """"#,
+            "        }",
+            r#"        @GetMapping("/fake")"#,
+            r#"        """;"#,
+            r#"    @GetMapping("/real")"#,
+            "    public String real() { return \"ok\"; }",
+            "}",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let java_members = iter_java_members_lang(&java_lines, false, None, false);
+        let real = java_members
+            .iter()
+            .find(|m| m.name == "FooController.real")
+            .unwrap_or_else(|| panic!("real method preserved; got: {java_members:?}"));
+        assert!(real.ann_entries.iter().any(|(_, a)| a.contains("/real")));
+        assert!(!java_members.iter().any(|m| m.ann_entries.iter().any(|(_, a)| a.contains("/fake"))));
+
+        let kt_lines: Vec<String> = vec![
+            "@RestController",
+            "class WinController {",
+            "    val p = \"\"\"C:\\tmp\\\"\"\"",
+            r#"    @GetMapping("/real")"#,
+            "    fun real(): String = \"ok\"",
+            "}",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let kt_members = iter_java_members_lang(&kt_lines, false, None, true);
+        let kt_real = kt_members
+            .iter()
+            .find(|m| m.name == "WinController.real")
+            .unwrap_or_else(|| panic!("kt real method preserved; got: {kt_members:?}"));
+        assert!(kt_real.ann_entries.iter().any(|(_, a)| a.contains("/real")));
+    }
 }

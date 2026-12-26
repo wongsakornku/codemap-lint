@@ -204,6 +204,7 @@ impl DjangoAdapter {
     }
 
     pub fn detect(&self, files: &DiscoveredFiles, cache: &mut FileCache) -> bool {
+        cache.prepare_texts(&files.py_files);
         files
             .py_files
             .iter()
@@ -292,7 +293,12 @@ impl DjangoAdapter {
             })
             .cloned()
             .collect();
-        if !ninja_files.is_empty() && files.py_files.iter().any(|fp| cache.text_ref(fp).contains("ninja")) {
+        if !ninja_files.is_empty()
+            && files.py_files.iter().any(|fp| {
+                let txt = cache.text_ref(fp);
+                txt.contains("from ninja") || txt.contains("import ninja") || txt.contains("NinjaAPI")
+            })
+        {
             cache.prepare_py_ast(&ninja_files);
             let mut scoped_prefixes: HashMap<(String, String), Vec<String>> = HashMap::new();
             let mut fallback_prefixes: HashMap<String, Vec<String>> = HashMap::new();

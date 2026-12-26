@@ -262,33 +262,35 @@ fn parse_lower_bound_version(spec: &str) -> Option<(u32, u32)> {
     // Evaluate comma/space-separated constraints (e.g. ">=3.11,<3.15" -> 3.11).
     let mut best: Option<(u32, u32)> = None;
     for part in trimmed.split([',', ';']) {
-        let p = part.trim().trim_matches(['(', ')']).trim();
-        if p.starts_with('<') || p.starts_with("!=") {
-            continue;
-        }
-        let rest = p
-            .trim_start_matches(">=")
-            .trim_start_matches("==")
-            .trim_start_matches("~=")
-            .trim_start_matches('>')
-            .trim_start_matches('^')
-            .trim_start_matches('~')
-            .trim_start_matches('=')
-            .trim_start_matches('v')
-            .trim();
-        if let Some(caps) = version_pair_re().captures(rest) {
-            let major: u32 = caps.get(1)?.as_str().parse().ok()?;
-            let minor: u32 = caps
-                .get(2)
-                .and_then(|m| m.as_str().parse().ok())
-                .unwrap_or(0);
-            let pair = if p.starts_with('>') && !p.starts_with(">=") {
-                (major, minor.saturating_add(1))
+        let mut tokens = part.split_whitespace().map(|tok| tok.trim_matches(['(', ')'])).peekable();
+        while let Some(token) = tokens.next() {
+            let operator_len = token.bytes().take_while(|b| matches!(b, b'>' | b'<' | b'=' | b'!' | b'~' | b'^')).count();
+            let (operator, version) = token.split_at(operator_len);
+            let version = if !operator.is_empty() && version.is_empty()
+                && tokens.peek().is_some_and(|next| next.starts_with(|c: char| c.is_ascii_digit() || c == 'v'))
+            {
+                tokens.next().unwrap_or_default()
             } else {
-                (major, minor)
+                version
             };
-            if best.is_none_or(|b| pair > b) {
-                best = Some(pair);
+            if operator.starts_with('<') || operator == "!=" {
+                continue;
+            }
+            let rest = version.trim_start_matches('v');
+            if let Some(caps) = version_pair_re().captures(rest) {
+                let major: u32 = caps.get(1)?.as_str().parse().ok()?;
+                let minor: u32 = caps
+                    .get(2)
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0);
+                let pair = if operator == ">" {
+                    (major, minor.saturating_add(1))
+                } else {
+                    (major, minor)
+                };
+                if best.is_none_or(|b| pair > b) {
+                    best = Some(pair);
+                }
             }
         }
     }
@@ -447,9 +449,10 @@ fn check_pyproject(
 
 fn is_go_module(module: &str, base: &str) -> bool {
     module == base
-        || module
-            .strip_prefix(base)
-            .is_some_and(|rest| rest.starts_with("/v"))
+        || module.strip_prefix(base).is_some_and(|rest| {
+            rest.strip_prefix("/v")
+                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 fn check_go_mod(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>) {
@@ -662,36 +665,55 @@ fn check_cargo_toml(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut V
 }
 
 fn check_pom_xml(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>) {
-    static SPRING_BOOT_RE: OnceLock<Regex> = OnceLock::new();
-    let sb_re = SPRING_BOOT_RE.get_or_init(|| {
-        Regex::new(r"(?s)<artifactId>\s*spring-boot-starter-parent\s*</artifactId>\s*<version>\s*([^<\s]+)\s*</version>")
-            .unwrap()
-    });
-    if let Some(caps) = sb_re.captures(text)
-        && let Some((major, _)) = parse_lower_bound_version(&caps[1])
-        && major > 4
-    {
-        push_hint(hints, diags, rel, "jvm", "spring-boot", &caps[1], "3.x/4.x");
+    static XML_COMMENT_RE: OnceLock<Regex> = OnceLock::new();
+    let comment_re = XML_COMMENT_RE.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+    let cleaned = comment_re.replace_all(text, "");
+    static PARENT_RE: OnceLock<Regex> = OnceLock::new();
+    let parent_re = PARENT_RE.get_or_init(|| Regex::new(r"(?s)<parent>(.*?)</parent>").unwrap());
+    static ARTIFACT_RE: OnceLock<Regex> = OnceLock::new();
+    let artifact_re = ARTIFACT_RE.get_or_init(|| Regex::new(r"<artifactId>\s*([^<\s]+)\s*</artifactId>").unwrap());
+    static VERSION_RE: OnceLock<Regex> = OnceLock::new();
+    let version_re = VERSION_RE.get_or_init(|| Regex::new(r"<version>\s*([^<\s]+)\s*</version>").unwrap());
+    for parent in parent_re.captures_iter(&cleaned) {
+        let body = &parent[1];
+        if artifact_re
+            .captures(body)
+            .is_some_and(|a| &a[1] == "spring-boot-starter-parent")
+            && let Some(ver) = version_re.captures(body)
+            && let Some((major, _)) = parse_lower_bound_version(&ver[1])
+            && major > 4
+        {
+            push_hint(hints, diags, rel, "jvm", "spring-boot", &ver[1], "3.x/4.x");
+            break;
+        }
     }
     static JAVA_VER_RE: OnceLock<Regex> = OnceLock::new();
     let jv_re = JAVA_VER_RE.get_or_init(|| {
         Regex::new(r"<(?:java\.version|maven\.compiler\.(?:source|release))>\s*(\d+)\s*</").unwrap()
     });
-    if let Some(caps) = jv_re.captures(text)
-        && let Ok(ver) = caps[1].parse::<u32>()
-        && ver > 25
-    {
-        push_hint(hints, diags, rel, "jvm", "java", &caps[1], "25");
+    for caps in jv_re.captures_iter(&cleaned) {
+        if let Ok(ver) = caps[1].parse::<u32>()
+            && ver > 25
+        {
+            push_hint(hints, diags, rel, "jvm", "java", &caps[1], "25");
+            break;
+        }
     }
 }
 
 fn check_gradle(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>) {
+    let no_block = mask_block_comments(text, false);
+    let cleaned: String = no_block
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
     static SB_PLUGIN_RE: OnceLock<Regex> = OnceLock::new();
     let re = SB_PLUGIN_RE.get_or_init(|| {
         Regex::new(r#"org\.springframework\.boot["']?\s*(?:\)|,)?\s*version\s*\(?["']([^"']+)["']"#)
             .unwrap()
     });
-    if let Some(caps) = re.captures(text)
+    if let Some(caps) = re.captures(&cleaned)
         && let Some((major, _)) = parse_lower_bound_version(&caps[1])
         && major > 4
     {
@@ -727,4 +749,24 @@ pub fn check_manifest_versions(
         }
     }
     (hints, diags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_go_module, parse_lower_bound_version};
+
+    #[test]
+    fn parse_lower_bound_handles_upper_before_lower() {
+        assert_eq!(parse_lower_bound_version("<17.0.0 >=16.0.0"), Some((16, 0)));
+        assert_eq!(parse_lower_bound_version(">= 3.11, < 3.30"), Some((3, 11)));
+        assert_eq!(parse_lower_bound_version("< 17.0.0 >= 16.0.0"), Some((16, 0)));
+        assert_eq!(parse_lower_bound_version("!= 3.14, < 3.30"), None);
+    }
+
+    #[test]
+    fn is_go_module_requires_numeric_version_suffix() {
+        assert!(is_go_module("github.com/gofiber/fiber/v2", "github.com/gofiber/fiber"));
+        assert!(is_go_module("github.com/gofiber/fiber/v12", "github.com/gofiber/fiber"));
+        assert!(!is_go_module("github.com/gofiber/fiber/validator", "github.com/gofiber/fiber"));
+    }
 }

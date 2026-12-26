@@ -24,6 +24,16 @@ pub trait FrameworkAdapter: Sync {
     fn id(&self) -> &'static str;
     fn detect(&self, files: &DiscoveredFiles, root: &Path, cache: &mut FileCache) -> bool;
     fn outline_relevant(&self, paths: &[String], cache: &mut FileCache) -> bool;
+    fn detect_with_config(
+        &self, files: &DiscoveredFiles, root: &Path, cache: &mut FileCache, _config: &ProjectConfig,
+    ) -> bool {
+        self.detect(files, root, cache)
+    }
+    fn outline_relevant_with_config(
+        &self, paths: &[String], cache: &mut FileCache, _config: &ProjectConfig,
+    ) -> bool {
+        self.outline_relevant(paths, cache)
+    }
     fn extract_facts(
         &self,
         files: &DiscoveredFiles,
@@ -41,7 +51,13 @@ impl FrameworkAdapter for fastapi::FastAPIAdapter {
         Self::detect(self, files, cache)
     }
     fn outline_relevant(&self, paths: &[String], cache: &mut FileCache) -> bool {
-        paths.iter().any(|p| p.ends_with(".py") && cache.read_text(p).contains("APIRouter"))
+        paths.iter().any(|p| {
+            if !p.ends_with(".py") {
+                return false;
+            }
+            let txt = cache.text_ref(p);
+            txt.contains("APIRouter") || txt.contains("FastAPI")
+        })
     }
     fn extract_facts(
         &self,
@@ -66,9 +82,11 @@ impl FrameworkAdapter for flask::FlaskAdapter {
             if !p.ends_with(".py") {
                 return false;
             }
-            let txt = cache.read_text(p);
+            let txt = cache.text_ref(p);
             txt.contains('@')
-                && (!txt.contains("APIRouter") || txt.contains("Blueprint") || txt.contains("Flask"))
+                && ((!txt.contains("APIRouter") && !txt.contains("FastAPI"))
+                    || txt.contains("Blueprint")
+                    || txt.contains("Flask"))
                 && [".route", ".get", ".post", ".put", ".delete", ".patch"]
                     .iter()
                     .any(|verb| txt.contains(verb))
@@ -388,6 +406,16 @@ impl FrameworkAdapter for custom_rules::CustomRulesAdapter {
     }
     fn outline_relevant(&self, paths: &[String], cache: &mut FileCache) -> bool {
         Self::outline_relevant(self, paths, cache)
+    }
+    fn detect_with_config(
+        &self, files: &DiscoveredFiles, _root: &Path, cache: &mut FileCache, config: &ProjectConfig,
+    ) -> bool {
+        self.detect_with_rules(files, cache, &config.route_rules)
+    }
+    fn outline_relevant_with_config(
+        &self, paths: &[String], cache: &mut FileCache, config: &ProjectConfig,
+    ) -> bool {
+        self.outline_relevant_with_rules(paths, cache, &config.route_rules)
     }
     fn extract_facts(
         &self,

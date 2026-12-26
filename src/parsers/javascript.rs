@@ -421,9 +421,8 @@ impl ApiRequestPatterns {
 }
 
 fn find_prefix_idx(raw: &str, prefixes: &[String]) -> isize {
-    let prefs = prefixes_or_default(prefixes);
     let mut best: isize = -1;
-    for pref in &prefs {
+    let check_pref = |pref: &str, best: &mut isize| {
         let mut start = 0usize;
         while let Some(rel) = raw[start..].find(pref) {
             let idx = start + rel;
@@ -433,13 +432,26 @@ fn find_prefix_idx(raw: &str, prefixes: &[String]) -> isize {
             } else {
                 before
             };
-            if before.is_empty() || valid_prefix_before().is_match(candidate) && valid_prefix_before().find(candidate).is_some_and(|m| m.start() == 0 && m.end() == candidate.len()) {
-                if best < 0 || (idx as isize) < best {
-                    best = idx as isize;
+            if before.is_empty()
+                || valid_prefix_before()
+                    .find(candidate)
+                    .is_some_and(|m| m.start() == 0 && m.end() == candidate.len())
+            {
+                if *best < 0 || (idx as isize) < *best {
+                    *best = idx as isize;
                 }
                 break;
             }
-            start = idx + 1;
+            start = idx + raw[idx..].chars().next().map_or(1, char::len_utf8);
+        }
+    };
+    if prefixes.is_empty() {
+        for &pref in DEFAULT_API_PREFIXES {
+            check_pref(pref, &mut best);
+        }
+    } else {
+        for pref in prefixes {
+            check_pref(pref, &mut best);
         }
     }
     best
@@ -482,122 +494,151 @@ fn url_path(url: &str) -> String {
 }
 
 fn concat_url(line: &str, start: usize) -> Option<String> {
-    let chars: Vec<char> = line.get(start..)?.chars().collect();
-    let q = *chars.first()?;
-    if q != '\'' && q != '"' {
+    let s = line.get(start..)?;
+    let bytes = s.as_bytes();
+    let q = *bytes.first()?;
+    if q != b'\'' && q != b'"' {
         return None;
     }
     let mut end = 1;
-    while end < chars.len() {
-        if chars[end] == '\\' && end + 1 < chars.len() {
+    while end < bytes.len() {
+        if bytes[end] == b'\\' && end + 1 < bytes.len() {
             end += 2;
             continue;
         }
-        if chars[end] == q {
+        if bytes[end] == q {
             break;
         }
         end += 1;
     }
-    if end >= chars.len() || chars[end] != q {
+    if end >= bytes.len() || bytes[end] != q {
         return None;
     }
-    let mut url: String = chars[1..end].iter().collect();
     let mut pos = end + 1;
-    let rest: String = chars[pos..].iter().collect();
-    static PLUS_RE: OnceLock<Regex> = OnceLock::new();
-    if !PLUS_RE.get_or_init(|| Regex::new(r"\s*\+").unwrap()).is_match(&rest) {
+    let skip_space = |start: usize| {
+        s.len() - s[start..].trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}').len()
+    };
+    if bytes.get(skip_space(pos)) != Some(&b'+') {
         return None;
     }
+    let mut url = s[1..end].to_string();
     while !url.contains('?') {
-        let mut p = pos;
-        while p < chars.len() && chars[p].is_whitespace() {
-            p += 1;
-        }
-        if p >= chars.len() || chars[p] != '+' {
+        let plus = skip_space(pos);
+        if bytes.get(plus) != Some(&b'+') {
             break;
         }
-        p += 1;
-        while p < chars.len() && chars[p].is_whitespace() {
-            p += 1;
-        }
-        if p >= chars.len() {
+        let p = skip_space(plus + 1);
+        if p >= bytes.len() {
             break;
         }
-        if chars[p] == '\'' || chars[p] == '"' {
-            let q2 = chars[p];
+        if bytes[p] == b'\'' || bytes[p] == b'"' {
+            let q2 = bytes[p];
             let mut e = p + 1;
-            let mut lit = String::new();
             let mut closed = false;
-            while e < chars.len() {
-                if chars[e] == '\\' && e + 1 < chars.len() {
-                    lit.push(chars[e]);
-                    lit.push(chars[e + 1]);
+            while e < bytes.len() {
+                if bytes[e] == b'\\' && e + 1 < bytes.len() {
                     e += 2;
                     continue;
                 }
-                if chars[e] == q2 {
+                if bytes[e] == q2 {
                     closed = true;
                     break;
                 }
-                lit.push(chars[e]);
                 e += 1;
             }
             if !closed {
                 break;
             }
-            url.push_str(&lit);
+            url.push_str(&s[p + 1..e]);
             pos = e + 1;
         } else {
-            let rest: String = chars[p..].iter().collect();
-            let Some(m) = concat_expr().find(&rest) else { break };
+            let rest = &s[p..];
+            let Some(m) = concat_expr().find(rest) else { break };
             if url.ends_with('/') || url.ends_with('=') {
                 url.push_str("{}");
             } else {
                 break;
             }
-            pos = p + m.as_str().chars().count();
+            pos = p + m.as_str().len();
         }
     }
     Some(url)
 }
 
 fn infer_fetch_method(lines: &[String], idx: usize, col: usize) -> Option<String> {
-    let mut chunk = lines.get(idx)?.get(col..)?.to_owned();
-    if idx + 1 < lines.len() {
-        chunk.push('\n');
-        chunk.push_str(&lines[idx + 1..lines.len().min(idx + 8)].join("\n"));
-    }
-    let paren = chunk.find('(')?;
-    let bytes: Vec<char> = chunk.chars().collect();
+    let first = lines.get(idx)?.get(col..)?;
+    let paren = first.find('(')?;
+    let max_idx = lines.len().min(idx + 8);
+    let mut end_line_idx = max_idx.saturating_sub(1);
+    let mut end_byte = first.len();
     let mut depth = 0i32;
-    let mut end = bytes.len();
-    let mut in_str: Option<char> = None;
-    let mut i = chunk[..paren].chars().count();
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if let Some(q) = in_str {
-            if ch == '\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
+    let mut in_str: Option<u8> = None;
+    let mut found_end = false;
+    'outer: for (offset, line_slice) in lines[idx..max_idx].iter().enumerate() {
+        let slice = if offset == 0 { &first[paren..] } else { line_slice.as_str() };
+        let bytes = slice.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = in_str {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_str = None;
+                }
+            } else if b == b'\'' || b == b'"' || b == b'`' {
+                in_str = Some(b);
+            } else if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    end_line_idx = idx + offset;
+                    end_byte = if offset == 0 { paren + i + 1 } else { i + 1 };
+                    found_end = true;
+                    break 'outer;
+                }
             }
-            if ch == q {
-                in_str = None;
-            }
-        } else if ch == '\'' || ch == '"' || ch == '`' {
-            in_str = Some(ch);
-        } else if ch == '(' {
-            depth += 1;
-        } else if ch == ')' {
-            depth -= 1;
-            if depth == 0 {
-                end = i + 1;
-                break;
-            }
+            i += 1;
         }
-        i += 1;
     }
-    let call_src: String = bytes[..end].iter().collect();
-    if call_src.contains("method") {
+    let has_method = if end_line_idx == idx {
+        let slice = if found_end { &first[..end_byte] } else { first };
+        slice.contains("method")
+    } else {
+        (idx..=end_line_idx).any(|li| {
+            let s = if li == idx {
+                first
+            } else if li == end_line_idx && found_end {
+                &lines[li][..end_byte]
+            } else {
+                lines[li].as_str()
+            };
+            s.contains("method")
+        })
+    };
+    if has_method {
+        let call_src = if end_line_idx == idx {
+            std::borrow::Cow::Borrowed(if found_end { &first[..end_byte] } else { first })
+        } else {
+            let mut buf = String::with_capacity(128);
+            for (li, line_val) in lines.iter().enumerate().take(end_line_idx + 1).skip(idx) {
+                let s = if li == idx {
+                    first
+                } else if li == end_line_idx && found_end {
+                    &line_val[..end_byte]
+                } else {
+                    line_val.as_str()
+                };
+                if li > idx {
+                    buf.push('\n');
+                }
+                buf.push_str(s);
+            }
+            std::borrow::Cow::Owned(buf)
+        };
         if let Some(m) = fetch_method_val().captures(&call_src) {
             return Some(m[1].to_ascii_uppercase());
         }
@@ -605,7 +646,7 @@ fn infer_fetch_method(lines: &[String], idx: usize, col: usize) -> Option<String
             return None;
         }
     }
-    let callee = chunk[..paren].trim_end();
+    let callee = first[..paren].trim_end();
     let name = callee.rsplit(['.', ' ', '\t']).next().unwrap_or("");
     let verb = name.to_ascii_lowercase();
     if name == "fetch" || name == "EventSource" || matches!(verb.as_str(), "get" | "head" | "options") {
@@ -1261,13 +1302,14 @@ pub(crate) fn extract_api_calls_pure(
     let mut in_block = false;
     for (idx, raw_line) in lines.iter().enumerate() {
         let lineno = idx + 1;
-        let line = if !in_block && !raw_line.contains("//") && !raw_line.contains("/*") {
-            raw_line.clone()
-        } else {
-            let (stripped, next) = strip_js_comments(raw_line, in_block);
-            in_block = next;
-            stripped
-        };
+        let line: std::borrow::Cow<'_, str> =
+            if !in_block && !raw_line.contains("//") && !raw_line.contains("/*") {
+                std::borrow::Cow::Borrowed(raw_line.as_str())
+            } else {
+                let (stripped, next) = strip_js_comments(raw_line, in_block);
+                in_block = next;
+                std::borrow::Cow::Owned(stripped)
+            };
         if !api_prefixes.iter().any(|p| line.contains(p)) {
             continue;
         }
@@ -1423,17 +1465,21 @@ fn extract_api_calls(
     let mut module_literals_map = LiteralPositions::new();
     if is_js_file {
         let is_vue = rel.ends_with(".vue");
-        let src = if is_vue { lines.join("\n") } else { cache.read_text(fp) };
-        let has_prefix = api_prefixes.iter().any(|p| src.contains(p));
-        let has_axios = imported.is_some_and(|m| !m.is_empty()) || src.contains("axios");
-        let has_wrappers = src.contains("class ") && src.contains("fetch") && src.contains("${this.");
-        let has_modules = has_prefix && src.contains("./") && ["import", "export", "require"].iter().any(|w| src.contains(w));
-        let has_http = http_wrappers.is_some_and(|w| !w.is_empty());
+        let vue_src = if is_vue { lines.join("\n") } else { String::new() };
+        let (has_prefix, has_axios, has_wrappers, has_modules, has_http) = {
+            let src: &str = if is_vue { &vue_src } else { cache.text_ref(fp) };
+            let has_prefix = api_prefixes.iter().any(|p| src.contains(p));
+            let has_axios = imported.is_some_and(|m| !m.is_empty()) || src.contains("axios");
+            let has_wrappers = src.contains("class ") && src.contains("fetch") && src.contains("${this.");
+            let has_modules = has_prefix && src.contains("./") && ["import", "export", "require"].iter().any(|w| src.contains(w));
+            let has_http = http_wrappers.is_some_and(|w| !w.is_empty());
+            (has_prefix, has_axios, has_wrappers, has_modules, has_http)
+        };
         if !(has_prefix || has_axios || has_wrappers || has_http) {
             return out;
         }
         if has_axios || has_modules || has_wrappers || has_http {
-            let js = if is_vue { JsSource::new(&src).into() } else { cache.shared_js(fp) };
+            let js = if is_vue { JsSource::new(&vue_src).into() } else { cache.shared_js(fp) };
             if has_modules {
                 module_literals_map = module_literals(&js);
             }
@@ -1486,13 +1532,14 @@ fn extract_api_calls(
     let mut in_block = false;
     for (idx, raw_line) in lines.iter().enumerate() {
         let lineno = idx + 1;
-        let line = if !in_block && !raw_line.contains("//") && !raw_line.contains("/*") {
-            raw_line.clone()
-        } else {
-            let (stripped, next) = strip_js_comments(raw_line, in_block);
-            in_block = next;
-            stripped
-        };
+        let line: std::borrow::Cow<'_, str> =
+            if !in_block && !raw_line.contains("//") && !raw_line.contains("/*") {
+                std::borrow::Cow::Borrowed(raw_line.as_str())
+            } else {
+                let (stripped, next) = strip_js_comments(raw_line, in_block);
+                in_block = next;
+                std::borrow::Cow::Owned(stripped)
+            };
         if !api_prefixes.iter().any(|p| line.contains(p)) {
             continue;
         }
@@ -1840,11 +1887,36 @@ pub(crate) fn outline_js_hooks(
             if !matches!(callback_head, "(" | "async" | "function") && js.text(start + 1) != "=>" {
                 continue;
             }
+            if *end <= *start || *start >= js.tokens.len() || *end > js.tokens.len() {
+                continue;
+            }
             let first = &js.tokens[*start];
             let last = &js.tokens[end - 1];
-            let mut callback = lines[first.line - 1..last.line].to_vec();
-            callback.last_mut().unwrap().truncate(last.column + last.text.len());
-            callback[0].drain(..first.column);
+            let last_extra_lines = last.text.bytes().filter(|&b| b == b'\n').count();
+            let last_end_line = last.line.saturating_add(last_extra_lines);
+            let start_idx = first.line.saturating_sub(1);
+            let end_idx = last_end_line.min(lines.len());
+            if start_idx >= end_idx || start_idx >= lines.len() {
+                continue;
+            }
+            let mut callback = lines[start_idx..end_idx].to_vec();
+            let trunc_at = match last.text.rfind('\n') {
+                Some(after_nl) => last.text.len() - after_nl - 1,
+                None => last.column.saturating_add(last.text.len()),
+            };
+            if last_end_line <= lines.len()
+                && let Some(last_line) = callback.last_mut()
+                && trunc_at < last_line.len()
+                && last_line.is_char_boundary(trunc_at)
+            {
+                last_line.truncate(trunc_at);
+            }
+            if first.column > 0
+                && first.column <= callback[0].len()
+                && callback[0].is_char_boundary(first.column)
+            {
+                callback[0].drain(..first.column);
+            }
             let mut found_request = false;
             for call in extract_api_calls(
                 &callback, rel, fp, cache, patterns, ApiScanOptions::default(),
@@ -2075,3 +2147,35 @@ pub fn find_js_symbols(
 
 #[allow(dead_code)]
 fn _js_ts(name: &str) -> bool { has_ext(name, JS_TS_EXTS) }
+
+#[cfg(test)]
+mod tests {
+    use super::find_prefix_idx;
+
+    #[test]
+    fn find_prefix_idx_handles_multibyte_utf8() {
+        let prefixes = vec!["é/".to_string()];
+        assert_eq!(find_prefix_idx("fooé/bar", &prefixes), -1);
+        assert_eq!(find_prefix_idx("é/bar", &prefixes), 0);
+    }
+
+    #[test]
+    fn infer_fetch_method_scans_past_line_one_when_unclosed() {
+        let lines: Vec<String> = vec![
+            "fetch('/api/orders', {",
+            "  headers: {",
+            "    'X-A': '1',",
+            "    'X-B': '2',",
+            "  },",
+            "  method: 'POST',",
+            "  body: JSON.stringify({",
+            "    a: 1,",
+            "  }),",
+            "});",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(super::infer_fetch_method(&lines, 0, 0).as_deref(), Some("POST"));
+    }
+}

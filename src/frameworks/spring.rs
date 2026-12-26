@@ -1,5 +1,6 @@
 use regex::Regex;
 use serde_json::json;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -8,8 +9,9 @@ use crate::discovery::rel_path;
 use crate::frameworks::common::{normalize_api_path, route_service_for};
 use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef};
 use crate::parsers::java_spring::{
-    extract_spring_mapping_specs, index_kotlin_string_constants, iter_java_members, join_spring_paths,
-    jvm_source_lines, kotlin_mapping_imports, SpringPath,
+    JavaMember, SpringPath,
+    extract_spring_mapping_specs, index_kotlin_string_constants, iter_java_members_lang, join_spring_paths,
+    jvm_source_lines_lang, kotlin_mapping_imports,
 };
 
 const WEBFLUX_ROUTER_HINT_TOKENS: &[&str] = &[
@@ -45,6 +47,112 @@ fn mapping_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"@(?:(?:Get|Post|Put|Delete|Patch|Request)Mapping|(?:Get|Post|Put|Delete|Patch|Http)Exchange)\b").unwrap())
 }
+
+fn exchange_mapping_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"@(?:Get|Post|Put|Delete|Patch|Http)Exchange\b").unwrap())
+}
+
+fn is_controller(member: &JavaMember) -> bool {
+    member.ann_entries.iter().any(|(_, annotation)| {
+        let name = annotation.split('(').next().unwrap_or_default().trim();
+        matches!(
+            name.rsplit(['.', '@']).next(),
+            Some("RestController" | "Controller")
+        )
+    })
+}
+
+struct JvmPackage<'a> {
+    name: &'a str,
+    imports: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> JvmPackage<'a> {
+    fn from_lines(lines: &'a [String]) -> Self {
+        let mut package = Self {
+            name: "",
+            imports: HashMap::new(),
+        };
+        for line in lines {
+            let mut words = line.split_whitespace().map(|word| word.trim_end_matches(';'));
+            match (words.next(), words.next()) {
+                (Some("package"), Some(name)) => package.name = name,
+                (Some("import"), Some(path)) if path.contains('.') => {
+                    let name = if words.next() == Some("as") {
+                        words.next().unwrap_or_default()
+                    } else {
+                        path.rsplit('.').next().unwrap_or_default()
+                    };
+                    package.imports.insert(name, path);
+                }
+                _ => {}
+            }
+        }
+        package
+    }
+
+    fn resolve(&self, ty: String) -> String {
+        if ty.contains('.') {
+            ty
+        } else if let Some(imported) = self.imports.get(ty.as_str()) {
+            (*imported).to_owned()
+        } else {
+            local_type(self.name, &ty)
+        }
+    }
+}
+
+fn local_type(package: &str, name: &str) -> String {
+    if package.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{package}.{name}")
+    }
+}
+
+fn implemented_contracts(lines: &[String], member: &JavaMember, is_kotlin: bool) -> Vec<String> {
+    static TYPE_RE: OnceLock<Regex> = OnceLock::new();
+    static IMPLEMENTS_RE: OnceLock<Regex> = OnceLock::new();
+    let type_re = TYPE_RE.get_or_init(|| Regex::new(r"^\s*([A-Za-z_][\w.]*)").unwrap());
+    let mut declaration = String::new();
+    let mut depth = 0usize;
+    let mut inherits = false;
+    // Commas inside generic arguments and Kotlin constructor parameters do not separate types.
+    'declaration: for line in lines.iter().skip(member.lineno - 1) {
+        for ch in line.chars() {
+            match ch {
+                '<' | '(' | '[' => depth += 1,
+                '>' | ')' | ']' => depth = depth.saturating_sub(1),
+                '{' | ';' if depth == 0 => break 'declaration,
+                ':' if is_kotlin && depth == 0 => {
+                    inherits = true;
+                    declaration.clear();
+                }
+                _ if depth == 0 => declaration.push(ch),
+                _ => {}
+            }
+        }
+        declaration.push(' ');
+    }
+    let types = if is_kotlin {
+        if !inherits {
+            return Vec::new();
+        }
+        declaration.as_str()
+    } else {
+        let implements_re = IMPLEMENTS_RE.get_or_init(|| Regex::new(r"\bimplements\s+").unwrap());
+        let Some(keyword) = implements_re.find(&declaration) else {
+            return Vec::new();
+        };
+        &declaration[keyword.end()..]
+    };
+    types
+        .split(',')
+        .filter_map(|ty| type_re.captures(ty).map(|m| m[1].to_string()))
+        .collect()
+}
+
 fn dsl_nest_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#"(?:"([^"\n]+)"|\bpath\(\s*"([^"]+)"\s*\))\s*\.nest\s*\{"#).unwrap())
@@ -115,11 +223,17 @@ struct Event {
 }
 
 pub fn extract_webflux_functional_routes(lines: &[String]) -> Vec<(usize, String, String, String, String)> {
+    extract_webflux_functional_routes_lang(lines, false)
+}
+
+fn extract_webflux_functional_routes_lang(
+    lines: &[String], is_kotlin: bool,
+) -> Vec<(usize, String, String, String, String)> {
     let mut routes = Vec::new();
     let mut prefix_stack: Vec<(String, i32, String)> = Vec::new();
     let mut brace_depth = 0i32;
     let mut paren_depth = 0i32;
-    let (code_lines, bracket_lines) = jvm_source_lines(lines);
+    let (code_lines, bracket_lines) = jvm_source_lines_lang(lines, is_kotlin);
     let code = code_lines.join("\n");
     let brackets = bracket_lines.join("\n");
     let newlines: Vec<usize> = code.match_indices('\n').map(|(i, _)| i).collect();
@@ -285,6 +399,14 @@ pub fn extract_webflux_functional_routes(lines: &[String]) -> Vec<(usize, String
 
 pub struct SpringBootAdapter;
 
+struct SpringFile {
+    rel: String,
+    service: String,
+    package: String,
+    members: Vec<JavaMember>,
+    functional_routes: Vec<RouteDef>,
+}
+
 impl SpringBootAdapter {
     pub fn name(&self) -> &'static str {
         "spring"
@@ -297,73 +419,179 @@ impl SpringBootAdapter {
         })
     }
 
-    pub fn extract_facts(&self, files: &DiscoveredFiles, root: &Path, cache: &mut FileCache, config: &ProjectConfig) -> LayerFacts {
+    pub fn extract_facts(
+        &self,
+        files: &DiscoveredFiles,
+        root: &Path,
+        cache: &mut FileCache,
+        config: &ProjectConfig,
+    ) -> LayerFacts {
         let mut facts = LayerFacts::default();
         let constants = index_kotlin_string_constants(&files.java_files, cache);
+        let mut spring_files = Vec::new();
+        let mut published_contracts: HashMap<String, BTreeSet<String>> = HashMap::new();
         for fp in &files.java_files {
             let txt = cache.read_text(fp);
             let has_mapping = mapping_re().is_match(&txt);
-            let has_functional = WEBFLUX_ROUTER_HINT_TOKENS.iter().any(|tok| txt.contains(tok));
-            if !has_mapping && !has_functional {
+            let has_functional = WEBFLUX_ROUTER_HINT_TOKENS
+                .iter()
+                .any(|tok| txt.contains(tok));
+            let has_controller = txt.contains("@Controller")
+                || txt.contains("RestController")
+                || txt.contains(".Controller");
+            if !has_mapping && !has_functional && !has_controller {
                 continue;
             }
             let rel = rel_path(fp, root);
             let svc = route_service_for(&rel, config);
-            let lines = cache.read_lines(fp);
-            if has_mapping {
-                let imports = if !constants.is_empty() && fp.ends_with(".kt") {
+            let lines = cache.shared_lines(fp);
+            let is_kotlin = fp.ends_with(".kt");
+            let mut file = SpringFile {
+                rel,
+                service: svc,
+                package: String::new(),
+                members: Vec::new(),
+                functional_routes: Vec::new(),
+            };
+            if has_mapping || has_controller {
+                let imports = if !constants.is_empty() && is_kotlin {
                     Some(kotlin_mapping_imports(&lines, &constants))
                 } else {
                     None
                 };
-                for member in iter_java_members(&lines, false, imports.as_ref()) {
-                    if member.kind != "method" || member.ann_entries.is_empty() {
+                file.members = iter_java_members_lang(&lines, false, imports.as_ref(), is_kotlin);
+                let (_, masked) = jvm_source_lines_lang(&lines, is_kotlin);
+                let package = JvmPackage::from_lines(&masked);
+                file.package = package.name.to_owned();
+                for member in file
+                    .members
+                    .iter()
+                    .filter(|m| m.kind != "method" && m.kind != "fn" && is_controller(m))
+                {
+                    for ty in implemented_contracts(&masked, member, is_kotlin) {
+                        published_contracts
+                            .entry(package.resolve(ty))
+                            .or_default()
+                            .insert(file.service.clone());
+                    }
+                }
+                if !has_mapping {
+                    file.members.clear();
+                }
+            }
+            if has_functional {
+                for (order, (rlineno, verb, full_path, handler, accept)) in
+                    extract_webflux_functional_routes_lang(&lines, is_kotlin)
+                        .into_iter()
+                        .enumerate()
+                {
+                    let mut route = RouteDef::new(
+                        &verb,
+                        &full_path,
+                        normalize_api_path(&full_path),
+                        &file.rel,
+                        rlineno,
+                    );
+                    route.handler = handler;
+                    route.accept = accept;
+                    route.order = (order + 1) as i64;
+                    route.service = file.service.clone();
+                    file.functional_routes.push(route);
+                }
+            }
+            spring_files.push(file);
+        }
+        for SpringFile {
+            rel,
+            service,
+            package,
+            members,
+            functional_routes,
+        } in spring_files
+        {
+            let controllers: HashSet<_> = members
+                .iter()
+                .filter(|m| is_controller(m))
+                .map(|m| m.name.as_str())
+                .collect();
+            let interfaces: HashSet<_> = members
+                .iter()
+                .filter(|m| m.kind == "interface")
+                .map(|m| m.name.as_str())
+                .collect();
+            let local_services = [service.as_str()];
+            for member in members.iter().filter(|m| m.kind == "method") {
+                let owner = member.name.rsplit_once('.').map_or("", |(owner, _)| owner);
+                let inherited_services: Vec<_> = if interfaces.contains(owner) {
+                    published_contracts
+                        .get(&local_type(&package, owner))
+                        .into_iter()
+                        .flatten()
+                        .map(String::as_str)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                for (ann_lineno, ann_text) in &member.ann_entries {
+                    let services = if exchange_mapping_re().is_match(ann_text)
+                        && !controllers.contains(owner)
+                    {
+                        inherited_services.as_slice()
+                    } else {
+                        &local_services
+                    };
+                    if services.is_empty() {
                         continue;
                     }
-                    for (ann_lineno, ann_text) in &member.ann_entries {
-                        let specs = extract_spring_mapping_specs(ann_text, None);
-                        if specs.is_empty() {
-                            continue;
+                    let specs = extract_spring_mapping_specs(ann_text, None);
+                    if specs.is_empty() {
+                        continue;
+                    }
+                    let mut unresolved = Vec::new();
+                    let mut seen = HashSet::new();
+                    for path in member
+                        .class_prefixes
+                        .iter()
+                        .chain(specs.iter().map(|(_, p)| p))
+                    {
+                        if let SpringPath::Unresolved(expr) = path
+                            && seen.insert(expr.clone())
+                        {
+                            unresolved.push(expr.clone());
                         }
-                        let mut unresolved = Vec::new();
-                        let mut seen = std::collections::HashSet::new();
-                        for path in member.class_prefixes.iter().chain(specs.iter().map(|(_, p)| p)) {
-                            if let SpringPath::Unresolved(expr) = path
-                                && seen.insert(expr.clone()) {
-                                    unresolved.push(expr.clone());
-                                }
-                        }
-                        if !unresolved.is_empty() {
-                            facts.unresolved_routes.push(json!({
-                                "file": rel,
-                                "line": ann_lineno,
-                                "fn": member.name,
-                                "expressions": unresolved,
-                            }));
-                        }
-                        for (verb, subpath) in &specs {
-                            for prefix in &member.class_prefixes {
-                                let (Some(p), Some(s)) = (prefix.as_literal(), subpath.as_literal()) else { continue };
-                                let full_path = join_spring_paths(p, s);
-                                let mut route = RouteDef::new(verb, &full_path, normalize_api_path(&full_path), &rel, *ann_lineno);
+                    }
+                    if !unresolved.is_empty() {
+                        facts.unresolved_routes.push(json!({
+                            "file": rel,
+                            "line": ann_lineno,
+                            "fn": member.name,
+                            "expressions": unresolved,
+                        }));
+                    }
+                    for (verb, subpath) in &specs {
+                        for prefix in &member.class_prefixes {
+                            let (Some(p), Some(s)) = (prefix.as_literal(), subpath.as_literal())
+                            else {
+                                continue;
+                            };
+                            let full_path = join_spring_paths(p, s);
+                            for &service in services {
+                                let mut route = RouteDef::new(
+                                    verb,
+                                    &full_path,
+                                    normalize_api_path(&full_path),
+                                    &rel,
+                                    *ann_lineno,
+                                );
                                 route.handler = member.name.clone();
-                                route.service = svc.clone();
+                                route.service = service.to_owned();
                                 facts.routes.push(route);
                             }
                         }
                     }
                 }
             }
-            if has_functional {
-                for (order, (rlineno, verb, full_path, handler, accept)) in extract_webflux_functional_routes(&lines).into_iter().enumerate() {
-                    let mut route = RouteDef::new(&verb, &full_path, normalize_api_path(&full_path), &rel, rlineno);
-                    route.handler = handler;
-                    route.accept = accept;
-                    route.order = (order + 1) as i64;
-                    route.service = svc.clone();
-                    facts.routes.push(route);
-                }
-            }
+            facts.routes.extend(functional_routes);
         }
         facts
     }

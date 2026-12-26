@@ -4,22 +4,27 @@ use std::collections::BTreeMap;
 
 use crate::constants::{has_ext, HTML_EXTS, INFO_KEYS, JS_TS_EXTS, JSP_EXTS, JVM_EXTS, ROBOT_EXTS};
 
-pub fn prune_empty(obj: &Value) -> Value {
+pub fn prune_empty_in_place(obj: &mut Value) {
     match obj {
         Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (k, v) in map {
-                let pv = prune_empty(v);
-                if pv == Value::Array(vec![]) || pv == Value::Object(Default::default()) {
-                    continue;
-                }
-                out.insert(k.clone(), pv);
-            }
-            Value::Object(out)
+            map.retain(|_, v| {
+                prune_empty_in_place(v);
+                !matches!(v, Value::Array(a) if a.is_empty()) && !matches!(v, Value::Object(m) if m.is_empty())
+            });
         }
-        Value::Array(items) => Value::Array(items.iter().map(prune_empty).collect()),
-        other => other.clone(),
+        Value::Array(items) => {
+            for item in items {
+                prune_empty_in_place(item);
+            }
+        }
+        _ => {}
     }
+}
+
+pub fn prune_empty(obj: &Value) -> Value {
+    let mut cloned = obj.clone();
+    prune_empty_in_place(&mut cloned);
+    cloned
 }
 
 pub fn format_json(data: &Value) -> String {

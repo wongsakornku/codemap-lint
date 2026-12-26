@@ -11,7 +11,7 @@ fn write_cache_file_atomic(dir: &Path, entry: &Path, stem: &str, payload: &[u8])
     let _ = fs::create_dir_all(dir);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!("{stem}.tmp.{}.{seq}", std::process::id()));
-    if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, entry).is_err() {
+    if fs::write(&tmp, payload).is_err() || fs::rename(&tmp, entry).is_err() {
         let _ = fs::remove_file(&tmp);
     }
 }
@@ -46,6 +46,97 @@ fn decode_utf8(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
+fn cached_js_with_key(dir: &Path, path_key: &str, source: &str) -> JsSource {
+    let entry = dir.join(format!("js-{path_key}.json"));
+    static PARSER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        hash_hex(include_bytes!("parsers/js_source.rs"))
+    });
+    let key = ("js-rs-3", VERSION, PARSER.as_str(), hash_hex(source.as_bytes()));
+    type Entry<'a> = ((&'a str, &'a str, &'a str, String), Vec<(String, usize, usize)>, Vec<(usize, usize)>);
+    let hit = {
+        let _p = crate::profile::scope("parse.js_cache_read");
+        if let Ok(bytes) = fs::read(&entry)
+            && let Ok((stored, records, pairs)) = serde_json::from_slice::<Entry<'_>>(&bytes)
+            && stored == key
+            && pairs.iter().all(|&(a, b)| a < b && b < records.len())
+        {
+            let lines: Vec<&str> = source.split('\n').collect();
+            let valid = records.iter().all(|(text, line, column)| {
+                !text.is_empty()
+                    && *line > 0
+                    && *line <= lines.len()
+                    && *column <= lines[*line - 1].len()
+                    && lines[*line - 1].is_char_boundary(*column)
+            });
+            if valid {
+                let tokens = records.into_iter().map(|(text, line, column)| Token { text, line, column }).collect();
+                Some(JsSource::from_parts(tokens, pairs.into_iter().collect()))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(js) = hit {
+        crate::profile::record("parse.js_cache_hit", 0, 0);
+        return js;
+    }
+    let js = {
+        let _p = crate::profile::scope("parse.js_parse");
+        JsSource::new(source)
+    };
+    let _p = crate::profile::scope("parse.js_cache_write");
+    let records: Vec<_> = js.tokens.iter().map(|t| (&t.text, t.line, t.column)).collect();
+    let pairs: Vec<_> = js.closes.iter().collect();
+    let Ok(payload) = serde_json::to_vec(&(key, records, pairs)) else { return js };
+    write_cache_file_atomic(dir, &entry, &format!("js-{path_key}.json"), &payload);
+    js
+}
+
+fn cached_rust_with_key(dir: &Path, path_key: &str, source: &str) -> RustSource {
+    let entry = dir.join(format!("rust-{path_key}.json"));
+    static PARSER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        hash_hex(include_bytes!("parsers/rust_lang.rs"))
+    });
+    let key = ("rust-rs-2", VERSION, PARSER.as_str(), hash_hex(source.as_bytes()));
+    type Entry<'a> = (
+        (&'a str, &'a str, &'a str, String),
+        Vec<(String, usize)>,
+        Vec<(usize, usize)>,
+    );
+    let hit = {
+        let _p = crate::profile::scope("parse.rust_cache_read");
+        let total_lines = source.split('\n').count();
+        if let Ok(bytes) = fs::read(&entry)
+            && let Ok((stored, records, pairs)) = serde_json::from_slice::<Entry<'_>>(&bytes)
+            && stored == key
+            && records
+                .iter()
+                .all(|(text, line)| !text.is_empty() && *line > 0 && *line <= total_lines)
+            && pairs.iter().all(|&(a, b)| a < b && b < records.len())
+        {
+            let tokens = records.into_iter().map(|(text, line)| RustToken { text, line }).collect();
+            Some(RustSource::from_parts(tokens, pairs.into_iter().collect()))
+        } else {
+            None
+        }
+    };
+    if let Some(rs) = hit {
+        return rs;
+    }
+    let rs = {
+        let _p = crate::profile::scope("parse.rust_parse");
+        RustSource::new(source)
+    };
+    let _p = crate::profile::scope("parse.rust_cache_write");
+    let records: Vec<_> = rs.tokens.iter().map(|t| (&t.text, t.line)).collect();
+    let pairs: Vec<_> = rs.closes.iter().collect();
+    let Ok(payload) = serde_json::to_vec(&(key, records, pairs)) else { return rs };
+    write_cache_file_atomic(dir, &entry, &format!("rust-{path_key}.json"), &payload);
+    rs
+}
+
 pub struct FileCache {
     parse_cache: Option<PathBuf>,
     source_root: Option<PathBuf>,
@@ -57,6 +148,7 @@ pub struct FileCache {
     ast: HashMap<String, Option<Arc<PyModule>>>,
     go: HashMap<String, Arc<GoSource>>,
     rust: HashMap<String, Arc<RustSource>>,
+    canonical_keys: HashMap<String, String>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -73,8 +165,24 @@ impl FileCache {
             ast: HashMap::new(),
             go: HashMap::new(),
             rust: HashMap::new(),
+            canonical_keys: HashMap::new(),
             diagnostics: Vec::new(),
         }
+    }
+
+    fn canonical_path_key(&mut self, fp: &str) -> String {
+        if let Some(k) = self.canonical_keys.get(fp) {
+            return k.clone();
+        }
+        let k = hash_hex(
+            Path::new(fp)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(fp))
+                .to_string_lossy()
+                .as_bytes(),
+        );
+        self.canonical_keys.insert(fp.to_string(), k.clone());
+        k
     }
 
     pub fn parse_cache_path(&self) -> Option<&Path> {
@@ -151,6 +259,7 @@ impl FileCache {
             ast,
             go,
             rust,
+            canonical_keys: HashMap::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -294,9 +403,10 @@ impl FileCache {
         if let Some(cached) = self.js.get(fp) {
             return cached.clone();
         }
-        let js = if self.parse_cache.is_some() {
+        let js = if let Some(dir) = self.parse_cache.clone() {
             self.text_ref(fp);
-            self.cached_js(fp, &self.text[fp])
+            let pk = self.canonical_path_key(fp);
+            cached_js_with_key(&dir, &pk, &self.text[fp])
         } else {
             let text = self.text_ref(fp);
             let _p = crate::profile::scope("parse.js");
@@ -308,9 +418,6 @@ impl FileCache {
     }
 
     pub(crate) fn prepare_js(&mut self, files: &[String]) {
-        if self.parse_cache.is_some() {
-            return;
-        }
         let mut seen = HashSet::new();
         let pending: Vec<String> = files
             .iter()
@@ -329,51 +436,24 @@ impl FileCache {
             return;
         }
         let _p = crate::profile::scope("parse.js_prepare");
-        let parsed: Vec<(String, Arc<JsSource>)> = pending
-            .par_iter()
-            .map(|fp| (fp.clone(), Arc::new(JsSource::new(&text[fp]))))
-            .collect();
-        self.js.extend(parsed);
-    }
-
-    fn cached_js(&self, fp: &str, source: &str) -> JsSource {
-        let Some(dir) = &self.parse_cache else { return JsSource::new(source) };
-        let path_key = hash_hex(Path::new(fp).canonicalize().unwrap_or_else(|_| PathBuf::from(fp)).to_string_lossy().as_bytes());
-        let entry = dir.join(format!("js-{path_key}.json"));
-        static PARSER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            hash_hex(include_bytes!("parsers/js_source.rs"))
-        });
-        let key = ("js-rs-3", VERSION, PARSER.as_str(), hash_hex(source.as_bytes()));
-        // Decode directly into tuples to avoid a second tree of JSON values.
-        type Entry<'a> = ((&'a str, &'a str, &'a str, String), Vec<(String, usize, usize)>, Vec<(usize, usize)>);
-        let hit = {
-            let _p = crate::profile::scope("parse.js_cache_read");
-            if let Ok(bytes) = fs::read(&entry)
-                && let Ok((stored, records, pairs)) = serde_json::from_slice::<Entry<'_>>(&bytes)
-                && stored == key
-                && records.iter().all(|(text, line, _)| !text.is_empty() && *line > 0)
-                && pairs.iter().all(|&(a, b)| a < b && b < records.len())
-            {
-                let tokens = records.into_iter().map(|(text, line, column)| Token { text, line, column }).collect();
-                Some(JsSource::from_parts(tokens, pairs.into_iter().collect()))
-            } else {
-                None
-            }
-        };
-        if let Some(js) = hit {
-            crate::profile::record("parse.js_cache_hit", 0, 0);
-            return js;
+        if let Some(dir) = self.parse_cache.clone() {
+            let path_keys: Vec<(String, String)> = pending
+                .iter()
+                .map(|fp| (fp.clone(), self.canonical_path_key(fp)))
+                .collect();
+            let text = &self.text;
+            let parsed: Vec<(String, Arc<JsSource>)> = path_keys
+                .par_iter()
+                .map(|(fp, pk)| (fp.clone(), Arc::new(cached_js_with_key(&dir, pk, &text[fp]))))
+                .collect();
+            self.js.extend(parsed);
+        } else {
+            let parsed: Vec<(String, Arc<JsSource>)> = pending
+                .par_iter()
+                .map(|fp| (fp.clone(), Arc::new(JsSource::new(&text[fp]))))
+                .collect();
+            self.js.extend(parsed);
         }
-        let js = {
-            let _p = crate::profile::scope("parse.js_parse");
-            JsSource::new(source)
-        };
-        let _p = crate::profile::scope("parse.js_cache_write");
-        let records: Vec<_> = js.tokens.iter().map(|t| (&t.text, t.line, t.column)).collect();
-        let pairs: Vec<_> = js.closes.iter().collect();
-        let Ok(payload) = serde_json::to_vec(&(key, records, pairs)) else { return js };
-        write_cache_file_atomic(dir, &entry, &format!("js-{path_key}.json"), &payload);
-        js
     }
 
     pub(crate) fn cached_py_facts(
@@ -394,10 +474,16 @@ impl FileCache {
             hasher.update(include_bytes!("parsers/py_ast.rs"));
             hasher.update(b"\0");
             hasher.update(include_bytes!("frameworks/fastapi.rs"));
+            hasher.update(b"\0");
+            hasher.update(include_bytes!("frameworks/common.rs"));
+            hasher.update(b"\0");
+            hasher.update(include_bytes!("frameworks/flask.rs"));
+            hasher.update(b"\0");
+            hasher.update(include_bytes!("frameworks/django.rs"));
             hasher.finalize().to_hex().to_string()
         });
 
-        #[derive(serde::Serialize, serde::Deserialize)]
+        #[derive(serde::Deserialize)]
         struct CachedFacts {
             routes: Vec<RouteDef>,
             unresolved_routes: Vec<serde_json::Value>,
@@ -427,6 +513,36 @@ impl FileCache {
             cache_diagnostics: Vec<Diagnostic>,
         }
 
+        #[derive(serde::Serialize)]
+        struct CachedFactsRef<'a> {
+            routes: &'a [RouteDef],
+            unresolved_routes: &'a [serde_json::Value],
+            proxy_prefixes: &'a HashSet<String>,
+            api_calls: &'a [ApiCall],
+            go_calls: &'a [GoCall],
+            dom_defs: &'a HashMap<String, Vec<Location>>,
+            dom_refs: &'a HashMap<String, Vec<Location>>,
+            event_refs: &'a HashMap<String, Vec<Location>>,
+            handler_defs: &'a HashMap<String, Vec<Location>>,
+            window_defs: &'a HashMap<String, Vec<Location>>,
+            window_used: &'a HashSet<String>,
+            env_reads: &'a HashMap<String, Vec<Location>>,
+            env_decls: &'a HashMap<String, Vec<Location>>,
+            env_sh: &'a HashMap<String, Vec<Location>>,
+            config_defs: &'a HashSet<String>,
+            config_reads: &'a HashMap<String, Vec<serde_json::Value>>,
+            config_strict_reads: &'a HashSet<String>,
+            config_ui: &'a HashMap<String, Vec<Location>>,
+            config_used_keys: &'a HashSet<String>,
+            config_typo_candidates: &'a HashMap<String, Vec<Location>>,
+            template_includes: &'a [serde_json::Value],
+            py_top_defs: &'a HashMap<String, Vec<Location>>,
+            js_defs: &'a HashMap<String, Vec<Location>>,
+            py_path_refs: &'a [Location],
+            diagnostics: &'a [Diagnostic],
+            cache_diagnostics: &'a [Diagnostic],
+        }
+
         let mut file_hashes: Vec<(String, String)> = Vec::new();
         let mut sorted_files: Vec<String> = py_files.to_vec();
         for src in &config.settings.sources {
@@ -437,6 +553,7 @@ impl FileCache {
         }
         sorted_files.sort();
         sorted_files.dedup();
+        self.prepare_texts(&sorted_files);
         {
             let _p = crate::profile::scope("cache.py_facts_hash");
             for fp in &sorted_files {
@@ -481,7 +598,7 @@ impl FileCache {
         let root_key = hash_hex(format!("{}|{parser_mode}", root_canon.to_string_lossy()).as_bytes());
         let entry = dir.join(format!("py-facts-{root_key}.json"));
         let key = (
-            "py-facts-rs-3",
+            "py-facts-rs-4",
             VERSION,
             PY_PARSER.as_str(),
             parser_mode,
@@ -541,33 +658,33 @@ impl FileCache {
 
         let diag_start = self.diagnostics.len();
         let facts = extract(self);
-        let cache_diagnostics = self.diagnostics[diag_start..].to_vec();
-        let cached = CachedFacts {
-            routes: facts.routes.clone(),
-            unresolved_routes: facts.unresolved_routes.clone(),
-            proxy_prefixes: facts.proxy_prefixes.iter().cloned().collect(),
-            api_calls: facts.api_calls.clone(),
-            go_calls: facts.go_calls.clone(),
-            dom_defs: facts.dom_defs.clone(),
-            dom_refs: facts.dom_refs.clone(),
-            event_refs: facts.event_refs.clone(),
-            handler_defs: facts.handler_defs.clone(),
-            window_defs: facts.window_defs.clone(),
-            window_used: facts.window_used.iter().cloned().collect(),
-            env_reads: facts.env_reads.clone(),
-            env_decls: facts.env_decls.clone(),
-            env_sh: facts.env_sh.clone(),
-            config_defs: facts.config_defs.iter().cloned().collect(),
-            config_reads: facts.config_reads.clone(),
-            config_strict_reads: facts.config_strict_reads.iter().cloned().collect(),
-            config_ui: facts.config_ui.clone(),
-            config_used_keys: facts.config_used_keys.iter().cloned().collect(),
-            config_typo_candidates: facts.config_typo_candidates.clone(),
-            template_includes: facts.template_includes.clone(),
-            py_top_defs: facts.py_top_defs.clone(),
-            js_defs: facts.js_defs.clone(),
-            py_path_refs: facts.py_path_refs.clone(),
-            diagnostics: facts.diagnostics.clone(),
+        let cache_diagnostics = &self.diagnostics[diag_start..];
+        let cached = CachedFactsRef {
+            routes: &facts.routes,
+            unresolved_routes: &facts.unresolved_routes,
+            proxy_prefixes: &facts.proxy_prefixes,
+            api_calls: &facts.api_calls,
+            go_calls: &facts.go_calls,
+            dom_defs: &facts.dom_defs,
+            dom_refs: &facts.dom_refs,
+            event_refs: &facts.event_refs,
+            handler_defs: &facts.handler_defs,
+            window_defs: &facts.window_defs,
+            window_used: &facts.window_used,
+            env_reads: &facts.env_reads,
+            env_decls: &facts.env_decls,
+            env_sh: &facts.env_sh,
+            config_defs: &facts.config_defs,
+            config_reads: &facts.config_reads,
+            config_strict_reads: &facts.config_strict_reads,
+            config_ui: &facts.config_ui,
+            config_used_keys: &facts.config_used_keys,
+            config_typo_candidates: &facts.config_typo_candidates,
+            template_includes: &facts.template_includes,
+            py_top_defs: &facts.py_top_defs,
+            js_defs: &facts.js_defs,
+            py_path_refs: &facts.py_path_refs,
+            diagnostics: &facts.diagnostics,
             cache_diagnostics,
         };
         {
@@ -583,9 +700,10 @@ impl FileCache {
         if let Some(cached) = self.rust.get(fp) {
             return Arc::clone(cached);
         }
-        let rs = if self.parse_cache.is_some() {
+        let rs = if let Some(dir) = self.parse_cache.clone() {
             self.text_ref(fp);
-            self.cached_rust(fp, &self.text[fp])
+            let pk = self.canonical_path_key(fp);
+            cached_rust_with_key(&dir, &pk, &self.text[fp])
         } else {
             let text = self.text_ref(fp);
             let _p = crate::profile::scope("parse.rust");
@@ -596,56 +714,8 @@ impl FileCache {
         rs
     }
 
-    fn cached_rust(&self, fp: &str, source: &str) -> RustSource {
-        let Some(dir) = &self.parse_cache else { return RustSource::new(source) };
-        let path_key = hash_hex(
-            Path::new(fp)
-                .canonicalize()
-                .unwrap_or_else(|_| PathBuf::from(fp))
-                .to_string_lossy()
-                .as_bytes(),
-        );
-        let entry = dir.join(format!("rust-{path_key}.json"));
-        static PARSER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            hash_hex(include_bytes!("parsers/rust_lang.rs"))
-        });
-        let key = ("rust-rs-2", VERSION, PARSER.as_str(), hash_hex(source.as_bytes()));
-        type Entry<'a> = (
-            (&'a str, &'a str, &'a str, String),
-            Vec<(String, usize)>,
-            Vec<(usize, usize)>,
-        );
-        let hit = {
-            let _p = crate::profile::scope("parse.rust_cache_read");
-            if let Ok(bytes) = fs::read(&entry)
-                && let Ok((stored, records, pairs)) = serde_json::from_slice::<Entry<'_>>(&bytes)
-                && stored == key
-                && records.iter().all(|(text, line)| !text.is_empty() && *line > 0)
-                && pairs.iter().all(|&(a, b)| a < b && b < records.len())
-            {
-                let tokens = records.into_iter().map(|(text, line)| RustToken { text, line }).collect();
-                Some(RustSource::from_parts(tokens, pairs.into_iter().collect()))
-            } else {
-                None
-            }
-        };
-        if let Some(rs) = hit {
-            return rs;
-        }
-        let rs = {
-            let _p = crate::profile::scope("parse.rust_parse");
-            RustSource::new(source)
-        };
-        let _p = crate::profile::scope("parse.rust_cache_write");
-        let records: Vec<_> = rs.tokens.iter().map(|t| (&t.text, t.line)).collect();
-        let pairs: Vec<_> = rs.closes.iter().collect();
-        let Ok(payload) = serde_json::to_vec(&(key, records, pairs)) else { return rs };
-        write_cache_file_atomic(dir, &entry, &format!("rust-{path_key}.json"), &payload);
-        rs
-    }
-
     pub(crate) fn prepare_rust(&mut self, files: &[String]) {
-        if self.parse_cache.is_some() || files.len() < 4 {
+        if files.len() < 4 {
             return;
         }
         let mut seen = HashSet::new();
@@ -666,11 +736,24 @@ impl FileCache {
             return;
         }
         let _p = crate::profile::scope("parse.rust_prepare");
-        let parsed: Vec<(String, Arc<RustSource>)> = pending
-            .par_iter()
-            .map(|fp| (fp.clone(), Arc::new(RustSource::new(&text[fp]))))
-            .collect();
-        self.rust.extend(parsed);
+        if let Some(dir) = self.parse_cache.clone() {
+            let path_keys: Vec<(String, String)> = pending
+                .iter()
+                .map(|fp| (fp.clone(), self.canonical_path_key(fp)))
+                .collect();
+            let text = &self.text;
+            let parsed: Vec<(String, Arc<RustSource>)> = path_keys
+                .par_iter()
+                .map(|(fp, pk)| (fp.clone(), Arc::new(cached_rust_with_key(&dir, pk, &text[fp]))))
+                .collect();
+            self.rust.extend(parsed);
+        } else {
+            let parsed: Vec<(String, Arc<RustSource>)> = pending
+                .par_iter()
+                .map(|fp| (fp.clone(), Arc::new(RustSource::new(&text[fp]))))
+                .collect();
+            self.rust.extend(parsed);
+        }
     }
 
     pub(crate) fn prepare_go(&mut self, files: &[String]) {

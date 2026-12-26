@@ -225,15 +225,32 @@ fn scan_add_api_routes(fp: &str, rel: &str, service: &str, cache: &mut FileCache
         let Some(lm) = add_route_loop().captures(line) else { continue };
         let var = lm[1].to_string();
         let paths: Vec<String> = paths_re.captures_iter(&lm[2]).map(|c| c[1].to_string()).collect();
+        let mut matched_loop = false;
         for j in (i + 1)..lines.len().min(i + 4) {
-            let pat = Regex::new(&format!(r"add_api_route\(\s*{}\b(.*)", regex::escape(&var))).unwrap();
-            if let Some(cm) = pat.captures(&lines[j]) {
-                let ms = methods_from_rest(&cm[1]);
-                for pth in &paths {
-                    let mut route = RouteDef::new(ms.clone(), pth.clone(), normalize_api_path(pth), rel, j + 1);
-                    route.service = service.to_string();
-                    out.push(route);
+            let line_j = &lines[j];
+            let mut search_from = 0usize;
+            while let Some(rel_pos) = line_j[search_from..].find("add_api_route(") {
+                let pos = search_from + rel_pos;
+                search_from = pos + "add_api_route(".len();
+                let prev_ch = line_j[..pos].chars().next_back();
+                if prev_ch.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
                 }
+                let after_paren = line_j[search_from..].trim_start();
+                if let Some(rest) = after_paren.strip_prefix(var.as_str())
+                    && !rest.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_')
+                {
+                    let ms = methods_from_rest(rest);
+                    for pth in &paths {
+                        let mut route = RouteDef::new(ms.clone(), pth.clone(), normalize_api_path(pth), rel, j + 1);
+                        route.service = service.to_string();
+                        out.push(route);
+                    }
+                    matched_loop = true;
+                    break;
+                }
+            }
+            if matched_loop {
                 break;
             }
         }
@@ -247,8 +264,9 @@ impl FastAPIAdapter {
     pub fn name(&self) -> &'static str { "fastapi" }
 
     pub fn detect(&self, files: &DiscoveredFiles, cache: &mut FileCache) -> bool {
+        cache.prepare_texts(&files.py_files);
         files.py_files.iter().any(|fp| {
-            let txt = cache.read_text(fp);
+            let txt = cache.text_ref(fp);
             txt.contains("FastAPI") || txt.contains("APIRouter") || txt.contains("add_api_route")
         })
     }

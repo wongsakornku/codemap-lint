@@ -20,7 +20,7 @@ use crate::cli::{
 };
 use crate::discovery::canonical_within_root;
 use crate::engine::CodeMapEngine;
-use crate::formatters::prune_empty;
+use crate::formatters::prune_empty_in_place;
 use crate::models::ProjectConfig;
 
 #[derive(Clone)]
@@ -116,8 +116,8 @@ struct CheckDocsArgs {
     files: Option<Vec<String>>,
 }
 
-fn tool_result(value: Value) -> CallToolResult {
-    let value = prune_empty(&value);
+fn tool_result(mut value: Value) -> CallToolResult {
+    prune_empty_in_place(&mut value);
     if value.get("error").is_some() {
         CallToolResult::structured_error(value)
     } else {

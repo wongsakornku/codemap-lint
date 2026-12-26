@@ -1,7 +1,7 @@
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, ClassBody, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression,
-    PropertyKey, Statement, VariableDeclarationKind,
+    ObjectPropertyKind, PropertyKey, Statement, VariableDeclarationKind,
 };
 use oxc_parser::Parser;
 use oxc_span::{SourceType, Span};
@@ -230,6 +230,19 @@ fn push_decl(
                     let kind = if is_using { "using" } else { "const" };
                     items.push(OutlineItem::new(kind, name, start, end));
                 }
+                if let Some(init) = &d.init
+                    && let Expression::ObjectExpression(object) = unwrap_ts_expr(init)
+                {
+                    for property in &object.properties {
+                        if let ObjectPropertyKind::ObjectProperty(property) = property
+                            && is_callable_expr(&property.value)
+                            && let Some(name) = property_key_name(&property.key)
+                        {
+                            let (start, end) = span_lines(newlines, property.span);
+                            items.push(OutlineItem::new("method", name, start, end));
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -237,14 +250,23 @@ fn push_decl(
 }
 
 /// Extract top-level TypeScript/JavaScript/JSX/TSX outline items using `oxc_parser`.
-/// Returns `None` if `oxc_parser` reports fatal parse errors so callers can fall back.
+/// Returns `None` if `oxc_parser` reports parse diagnostics so callers can fall back.
 pub fn outline_ts_with_oxc(lines: &[String], route_path: &str) -> Option<Vec<OutlineItem>> {
+    outline_ts_with_oxc_path(lines, route_path, "file.tsx")
+}
+
+/// Extract top-level TS/JS/JSX/TSX outline items using a source type inferred from `path`.
+pub fn outline_ts_with_oxc_path(
+    lines: &[String],
+    route_path: &str,
+    path: &str,
+) -> Option<Vec<OutlineItem>> {
     let source = lines.join("\n");
     let newlines: Vec<usize> = source.match_indices('\n').map(|(i, _)| i).collect();
     let allocator = Allocator::default();
-    let source_type = SourceType::tsx();
+    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
     let ret = Parser::new(&allocator, &source, source_type).parse();
-    if ret.program.body.is_empty() && !ret.diagnostics.is_empty() {
+    if !ret.diagnostics.is_empty() {
         return None;
     }
 
@@ -290,9 +312,23 @@ pub fn outline_ts_with_oxc(lines: &[String], route_path: &str) -> Option<Vec<Out
         }
     }
 
-    if ret.diagnostics.is_empty() || !items.is_empty() {
-        Some(items)
-    } else {
-        None
+    Some(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ts_source_type_handles_generic_arrow_and_falls_back_on_error() {
+        let lines = vec!["export const id = <T>(x: T): T => x;".to_string()];
+        let items = outline_ts_with_oxc_path(&lines, "", "util.ts").expect("valid non-tsx .ts");
+        assert!(items.iter().any(|i| i.name == "id"), "{items:?}");
+
+        let broken = vec![
+            "export function ok() { return 1; }".to_string(),
+            "export function bad( { return".to_string(),
+        ];
+        assert!(outline_ts_with_oxc_path(&broken, "", "broken.ts").is_none());
     }
 }

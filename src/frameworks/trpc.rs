@@ -149,10 +149,15 @@ fn collect_router_entries(
     for (start, end) in js.parts(open_brace) {
         let raw_key = js.text(start);
         let key = raw_key.trim_matches(['"', '\'']);
+        let full_key = if prefix.is_empty() {
+            key.to_string()
+        } else {
+            format!("{prefix}.{key}")
+        };
         // Shorthand sub-router reference (e.g. `createTRPCRouter({ postRouter })`)
         if start + 1 == end && is_ident_like(raw_key) {
             entries.push(RouterEntry::Ref {
-                key: raw_key.to_string(),
+                key: full_key,
                 ident: raw_key.to_string(),
             });
             continue;
@@ -164,11 +169,6 @@ fn collect_router_entries(
         if val_start >= end {
             continue;
         }
-        let full_key = if prefix.is_empty() {
-            key.to_string()
-        } else {
-            format!("{prefix}.{key}")
-        };
         if js.text(val_start) == "{" {
             collect_router_entries(js, val_start, &full_key, entries);
             continue;

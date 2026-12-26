@@ -7,13 +7,13 @@
 name = "koa-router"
 extensions = [".js", ".ts", ".mjs", ".cjs", ".mts", ".cts"]
 hint = "@koa/router"
-pattern = '''(?m)^\s*[\w$.]+\.(?P<method>get|post|put|patch|delete|all)\s*\(\s*['"`](?P<path>/[^'"`]*)['"`]'''
+pattern = '''(?m)^\s*(?P<receiver>[\w$]+)\.(?P<method>get|post|put|patch|delete|head|options|all)\s*\(\s*['"`](?P<path>/[^'"`]*)['"`]'''
 
 [[route_rules]]
 name = "koa-router-legacy"
 extensions = [".js", ".ts", ".mjs", ".cjs", ".mts", ".cts"]
 hint = "koa-router"
-pattern = '''(?m)^\s*[\w$.]+\.(?P<method>get|post|put|patch|delete|all)\s*\(\s*['"`](?P<path>/[^'"`]*)['"`]'''
+pattern = '''(?m)^\s*(?P<receiver>[\w$]+)\.(?P<method>get|post|put|patch|delete|head|options|all)\s*\(\s*['"`](?P<path>/[^'"`]*)['"`]'''
 
 [[route_rules]]
 name = "huma"
@@ -25,10 +25,10 @@ pattern = '''(?m)\bhuma\.(?P<method>Get|Post|Put|Patch|Delete)\s*\(\s*[\w.]+\s*,
 name = "gorilla-mux"
 extensions = [".go"]
 hint = "gorilla/mux"
-pattern = '''(?m)\.HandleFunc\s*\(\s*["`](?P<path>/[^"`]*)["`][^)\n]*\)(?:\s*\.Methods\s*\(\s*["`](?P<method>[A-Z]+)["`])?'''
+pattern = '''(?m)\.HandleFunc\s*\(\s*["`](?P<path>/[^"`]*)["`][^)\n]*\)(?:\s*\.Methods\s*\((?P<methods>[^)]*)\))?'''
 
 [[route_rules]]
 name = "elysia"
-extensions = [".ts", ".js", ".mts", ".mjs"]
-hint = "elysia"
-pattern = '''(?m)\.(?P<method>get|post|put|patch|delete|all)\s*\(\s*['"`](?P<path>/[^'"`]*)['"`]'''
+extensions = [".ts", ".js", ".mts", ".mjs", ".cts", ".cjs"]
+hint = "Elysia"
+pattern = '''(?m)\.(?P<method>get|post|put|patch|delete|head|options|all)\s*\(\s*['"`](?P<path>/[^'"`]*)['"`]'''

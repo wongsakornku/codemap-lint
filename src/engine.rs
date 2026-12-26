@@ -36,7 +36,7 @@ use crate::parsers::css::{extract_css_id_selectors, outline_css_views};
 use crate::parsers::env_shell::extract_env_shell_facts;
 use crate::parsers::go_lang::{extract_go_facts, find_go_symbols, outline_go_source};
 use crate::parsers::html_templates::{extract_html_facts, extract_html_style_lines, outline_html_views};
-use crate::parsers::java_spring::{extract_java_facts, find_java_symbols, index_kotlin_string_constants, jvm_dotted_call_pattern, kotlin_mapping_imports, maven_entries, outline_java, spring_yaml_key_lines};
+use crate::parsers::java_spring::{extract_java_facts, find_java_symbols, index_kotlin_string_constants, jvm_dotted_call_pattern, kotlin_mapping_imports, maven_entries, outline_java_lang, spring_yaml_key_lines};
 use crate::parsers::javascript::{extract_js_facts, find_js_symbols, imported_axios_clients, imported_http_wrappers, outline_js, outline_js_hooks, ApiRequestPatterns, JsExtractContext};
 use crate::parsers::python::{extract_python_facts, extract_static_setting_keys, find_python_symbols, outline_python_items};
 use crate::parsers::robot::{extract_robot_facts, find_robot_symbols, is_local_robot_request, outline_robot, robot_name};
@@ -45,7 +45,7 @@ use crate::parsers::sql::{
     extract_sql_from_go, extract_sql_from_js, extract_sql_from_jvm, extract_sql_from_python,
     extract_sql_from_rust, extract_sql_from_sql_file, has_sql_signal, outline_sql, SqlSnippet,
 };
-use crate::parsers::typescript::{extract_ts_facts, outline_ts_react};
+use crate::parsers::typescript::{extract_ts_facts, outline_ts_react, outline_ts_react_for_path};
 use crate::parsers::vue_sfc::vue_script_lines;
 
 pub struct CodeMapEngine {
@@ -87,9 +87,20 @@ impl CodeMapEngine {
         let adapters_js = !discovered.js_non_vendor_files.is_empty() || !discovered.ts_files.is_empty();
         if adapters_py {
             let _p = crate::profile::scope("facts.adapters_py");
-            facts.merge(FastAPIAdapter.extract_facts(discovered, &self.root, &mut self.cache, &self.config));
-            facts.merge(FlaskAdapter.extract_facts(discovered, &self.root, &mut self.cache, &self.config));
-            facts.merge(DjangoAdapter.extract_facts(discovered, &self.root, &mut self.cache, &self.config));
+            let py_adapters = self.cache.cached_py_facts(
+                &discovered.py_files,
+                &self.root,
+                &self.config,
+                "adapters_py",
+                |cache| {
+                    let mut out = LayerFacts::default();
+                    out.merge(FastAPIAdapter.extract_facts(discovered, &self.root, cache, &self.config));
+                    out.merge(FlaskAdapter.extract_facts(discovered, &self.root, cache, &self.config));
+                    out.merge(DjangoAdapter.extract_facts(discovered, &self.root, cache, &self.config));
+                    out
+                },
+            );
+            facts.merge(py_adapters);
         }
         if adapters_js {
             let _p = crate::profile::scope("facts.adapters_js");
@@ -365,7 +376,7 @@ impl CodeMapEngine {
             let extensions = [JS_TS_EXTS, HTML_EXTS, JSP_EXTS, JVM_EXTS, ROBOT_EXTS,
                               &[".py", ".go", ".rs", ".sql", ".css", ".vue"]];
             let entries = if !path.is_symlink() && path.is_file() && crate::discovery::canonical_within_root(&path, &self.root).is_some()
-                && extensions.into_iter().any(|exts| has_ext(file, exts))
+                && (extensions.into_iter().any(|exts| has_ext(file, exts)) || project_routes.contains_key(file))
                 && !is_robot_artifact(&path)
                 && (self.config.max_file_bytes == 0
                     || path.metadata().is_ok_and(|meta| meta.len() <= self.config.max_file_bytes))
@@ -413,7 +424,7 @@ impl CodeMapEngine {
             }
             let paths = [abs.to_string_lossy().into_owned()];
             let web_hooks = if hook_patterns.is_some() {
-                self.outline_web_hooks(&paths, None)
+                self.outline_web_hooks(&paths)
             } else {
                 HashMap::new()
             };
@@ -439,7 +450,10 @@ impl CodeMapEngine {
                 .chain(discovered.jsp_files.iter())
                 .chain(discovered.robot_files.iter())
                 .chain(discovered.other_files.iter().filter(|fp| fp.ends_with(".sql")));
-            for fp in app_iter {
+            let configured_files = crate::frameworks::custom_rules::candidate_files(&discovered).filter(|fp| {
+                self.config.route_rules.iter().any(|rule| rule.extensions.iter().any(|ext| fp.ends_with(ext)))
+            });
+            for fp in app_iter.chain(configured_files) {
                 if seen.insert(fp.clone()) {
                     let p = Path::new(fp);
                     let resolved = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
@@ -468,7 +482,7 @@ impl CodeMapEngine {
             }
             candidates.sort_by_key(|fp| rel_path(fp, &self.root));
             let web_hooks = if hook_patterns.is_some() {
-                self.outline_web_hooks(&candidates, Some(&discovered))
+                self.outline_web_hooks(&candidates)
             } else {
                 HashMap::new()
             };
@@ -509,21 +523,8 @@ impl CodeMapEngine {
         vec![json!({"file": filepath, "error": "not found", "items": []}); views.len()]
     }
 
-    fn outline_web_hooks(
-        &mut self, paths: &[String], discovered: Option<&DiscoveredFiles>,
-    ) -> HashMap<String, BTreeSet<String>> {
+    fn outline_web_hooks(&mut self, paths: &[String]) -> HashMap<String, BTreeSet<String>> {
         let mut facts = LayerFacts::default();
-        if paths.iter().any(|path| path.ends_with(".go")) {
-            let owned;
-            let files = match discovered {
-                Some(files) => files,
-                None => {
-                    owned = self.discover();
-                    &owned
-                }
-            };
-            facts = GoWebAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config);
-        }
         let templates: Vec<_> = paths.iter().filter(|path| path.ends_with(".templ")).cloned().collect();
         if !templates.is_empty() {
             facts.merge(extract_html_facts(&templates, &self.root, &mut self.cache, &self.config, "find"));
@@ -537,7 +538,7 @@ impl CodeMapEngine {
         let relevant: Vec<&dyn crate::frameworks::FrameworkAdapter> = crate::frameworks::ALL_ADAPTERS
             .iter()
             .copied()
-            .filter(|adapter| adapter.outline_relevant(paths, &mut self.cache))
+            .filter(|adapter| adapter.outline_relevant_with_config(paths, &mut self.cache, &self.config))
             .collect();
         if relevant.is_empty() {
             return HashMap::new();
@@ -588,7 +589,7 @@ impl CodeMapEngine {
                 outline_ts_react(lines, "")
             } else if has_ext(&rel, TS_EXTS) {
                 let rpath = nextjs_route_path(&rel, &self.config.api_prefixes).unwrap_or_default();
-                let mut items = outline_ts_react(&lines, &rpath);
+                let mut items = outline_ts_react_for_path(&lines, &rpath, &rel);
                 if rpath.is_empty() {
                     let src = self.cache.read_text(&abs_s);
                     if !routes.is_empty() || maybe_imports_framework(&src) || maybe_raw_http_server(&src) {
@@ -599,7 +600,7 @@ impl CodeMapEngine {
                 }
                 items
             } else if has_ext(&rel, JVM_EXTS) {
-                let imports = if rel.ends_with(".kt") && lines.iter().any(|l| l.contains("Mapping")) && lines.iter().any(|l| l.trim_start().starts_with("import ")) {
+                let imports = if rel.ends_with(".kt") && lines.iter().any(|l| l.contains("Mapping") || l.contains("Exchange")) && lines.iter().any(|l| l.trim_start().starts_with("import ")) {
                     let owned_disc;
                     let disc = match discovered {
                         Some(d) => d,
@@ -613,7 +614,7 @@ impl CodeMapEngine {
                 } else {
                     None
                 };
-                outline_java(&lines, imports.as_ref())
+                outline_java_lang(&lines, imports.as_ref(), rel.ends_with(".kt"))
             } else if rel.ends_with(".go") {
                 let go = self.cache.shared_go(&abs_s);
                 outline_go_source(&go)
@@ -627,7 +628,7 @@ impl CodeMapEngine {
             } else {
                 let rpath = nextjs_route_path(&rel, &self.config.api_prefixes).unwrap_or_default();
                 if !rpath.is_empty() {
-                    outline_ts_react(&lines, &rpath)
+                    outline_ts_react_for_path(&lines, &rpath, &rel)
                 } else {
                     let mut items = outline_js(&lines);
                     let src = self.cache.read_text(&abs_s);
@@ -643,6 +644,24 @@ impl CodeMapEngine {
             std::iter::repeat_n(items, views.len()).collect()
         };
         views.iter().zip(items_by_view).map(|(&(detail, compact), mut items)| {
+            let is_go = rel.ends_with(".go");
+            let is_js = has_ext(&rel, JS_TS_EXTS);
+            if !(is_js || compact && is_go) {
+                for route in routes {
+                    let label = format!("{} {}", route.method, route.path);
+                    if (is_python && route.handler_line > 0)
+                        || (has_ext(&rel, JVM_EXTS)
+                            && items.iter().any(|item| item.extra.split(", ").any(|badge| badge == label)))
+                    {
+                        continue;
+                    }
+                    items.push(OutlineItem::new(
+                        "route", label, route.line,
+                        route.handler_end_line.max(route.line),
+                    ));
+                }
+                items.sort_by_key(|item| item.start_line);
+            }
             if !is_css && !is_robot {
                 items = apply_outline_detail(items, &lines, detail, is_python, compact);
                 if is_python && detail == "structure" && hook_patterns.is_some() {
@@ -668,6 +687,13 @@ impl CodeMapEngine {
                 ));
             }
             if compact && let Some(rows) = web_hooks.get(&rel) {
+                out["hooks"] = json!(rows);
+            }
+            if compact && is_go {
+                let rows: BTreeSet<_> = routes.iter().map(|route| {
+                    let suffix = if route.mount_unresolved { " [unresolved mount]" } else { "" };
+                    format!("{} {}{suffix}", route.method, route.path)
+                }).collect();
                 out["hooks"] = json!(rows);
             }
             out
@@ -1439,7 +1465,7 @@ impl CodeMapEngine {
         let discovered = self.discover();
         let mut detected = Vec::new();
         for adapter in crate::frameworks::ALL_ADAPTERS {
-            if adapter.detect(&discovered, &self.root, &mut self.cache) {
+            if adapter.detect_with_config(&discovered, &self.root, &mut self.cache, &self.config) {
                 detected.push(adapter.id());
             }
         }
@@ -2419,9 +2445,7 @@ impl CodeMapEngine {
 fn outline_routes_by_file(routes: &[RouteDef]) -> HashMap<String, Vec<RouteDef>> {
     let mut by_file: HashMap<String, Vec<RouteDef>> = HashMap::new();
     for route in routes {
-        if route.file.ends_with(".py") || has_ext(&route.file, JS_TS_EXTS) {
-            by_file.entry(route.file.clone()).or_default().push(route.clone());
-        }
+        by_file.entry(route.file.clone()).or_default().push(route.clone());
     }
     for entries in by_file.values_mut() {
         entries.sort_by(|a, b| (a.line, &a.method, &a.path).cmp(&(b.line, &b.method, &b.path)));
@@ -2432,13 +2456,6 @@ fn outline_routes_by_file(routes: &[RouteDef]) -> HashMap<String, Vec<RouteDef>>
 
 fn outline_web_hook_rows(facts: &LayerFacts) -> HashMap<String, BTreeSet<String>> {
     let mut hooks: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for route in &facts.routes {
-        if route.file.ends_with(".go") {
-            let suffix = if route.mount_unresolved { " [unresolved mount]" } else { "" };
-            hooks.entry(route.file.clone()).or_default()
-                .insert(format!("{} {}{suffix}", route.method, route.path));
-        }
-    }
     for call in &facts.api_calls {
         if call.file.ends_with(".templ") && call.via.starts_with("hx-") && let Some(method) = &call.method {
             hooks.entry(call.file.clone()).or_default()

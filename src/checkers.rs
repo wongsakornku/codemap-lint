@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use crate::cache::FileCache;
 use crate::discovery::{fnmatch_path, rel_path};
-use crate::frameworks::common::{route_match_key, RouteMatcher};
+use crate::frameworks::common::{route_match_key, MethodRouteMatcher, MethodSet, RouteMatcher};
 use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig};
 
 fn web_service(file_rel: &str, config: &ProjectConfig) -> String {
@@ -29,7 +29,18 @@ fn is_public_host(host: &str) -> bool {
     if let Ok(ip) = IpAddr::from_str(host) {
         return match ip {
             IpAddr::V4(v) => !v.is_private() && !v.is_loopback() && !v.is_link_local() && !v.is_unspecified(),
-            IpAddr::V6(v) => !v.is_loopback() && !v.is_unspecified(),
+            IpAddr::V6(v) => {
+                if let Some(v4) = v.to_ipv4_mapped() {
+                    return !v4.is_private()
+                        && !v4.is_loopback()
+                        && !v4.is_link_local()
+                        && !v4.is_unspecified();
+                }
+                let seg0 = v.segments()[0];
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                !v.is_loopback() && !v.is_unspecified() && !is_ula && !is_link_local
+            }
         };
     }
     let name = host.trim_end_matches('.').to_lowercase();
@@ -42,7 +53,7 @@ fn matches_prefix(path: &str, prefix: &str) -> bool {
 
 fn python_request_in_scope(
     path: &str,
-    route_methods: &HashMap<String, HashSet<String>>,
+    route_methods: &HashMap<String, MethodSet>,
     route_heads: &HashSet<String>,
     prefixes: &[String],
 ) -> bool {
@@ -66,48 +77,63 @@ fn conf_rank(level: &str) -> i32 {
 
 pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: &str) -> Value {
     let conf_threshold = conf_rank(min_confidence);
-    let mut route_methods: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut route_methods: HashMap<String, MethodSet> = HashMap::with_capacity(facts.routes.len());
     let mut route_services: HashMap<String, HashSet<String>> = HashMap::new();
-    type RouteGroupEntry = ((String, usize), Value);
-    let mut grouped: HashMap<(String, String, String, String), Vec<RouteGroupEntry>> = HashMap::new();
-    for r in &facts.routes {
+    let has_services = !config.services.is_empty();
+    let mut grouped: HashMap<(String, String, String, String), Vec<usize>> = HashMap::with_capacity(facts.routes.len());
+    for (idx, r) in facts.routes.iter().enumerate() {
         if r.mount_unresolved {
             continue;
         }
         let key = route_match_key(&r.path, &r.norm);
-        let methods: Vec<String> = r.method.split(',').map(|m| m.trim().to_ascii_uppercase()).filter(|m| !m.is_empty()).collect();
-        route_methods.entry(key.clone()).or_default().extend(methods.iter().cloned());
-        if !r.service.is_empty() {
+        if has_services && !r.service.is_empty() {
             route_services.entry(key.clone()).or_default().insert(r.service.clone());
         }
-        for method in methods {
-            let mut loc = json!({"file": r.file, "line": r.line, "path": r.path});
-            if !r.handler.is_empty() {
-                loc["handler"] = json!(r.handler);
+        let ms = route_methods.entry(key.clone()).or_default();
+        for raw_m in r.method.split(',') {
+            let trimmed = raw_m.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            let bucket = grouped.entry((r.service.clone(), method, key.clone(), r.accept.clone())).or_default();
-            let loc_key = (r.file.clone(), r.line);
-            if let Some(pos) = bucket.iter().position(|(k, _)| *k == loc_key) {
-                bucket[pos].1 = loc;
+            let method = trimmed.to_ascii_uppercase();
+            ms.insert(&method);
+            let bucket = grouped
+                .entry((r.service.clone(), method, key.clone(), r.accept.clone()))
+                .or_default();
+            if let Some(pos) = bucket
+                .iter()
+                .position(|&i| facts.routes[i].file == r.file && facts.routes[i].line == r.line)
+            {
+                bucket[pos] = idx;
             } else {
-                bucket.push((loc_key, loc));
+                bucket.push(idx);
             }
         }
     }
-    let base_dup = config.baseline.get("duplicate_routes").cloned().unwrap_or_default();
-    let mut duplicate_routes = Vec::new();
-    let mut grouped_keys: Vec<_> = grouped.keys().cloned().collect();
-    grouped_keys.sort();
-    for (service, method, key, _accept) in grouped_keys {
-        let locs_list = &grouped[&(service.clone(), method.clone(), key.clone(), _accept.clone())];
-        if locs_list.len() <= 1 {
+    let base_dup = config.baseline.get("duplicate_routes");
+    type DupEntry<'a> = ((&'a str, &'a str, &'a str, &'a str), &'a Vec<usize>);
+    let mut dup_entries: Vec<DupEntry<'_>> = grouped
+        .iter()
+        .filter(|(_, locs)| locs.len() > 1)
+        .map(|(k, v)| ((k.0.as_str(), k.1.as_str(), k.2.as_str(), k.3.as_str()), v))
+        .collect();
+    dup_entries.sort_by_key(|(k, _)| *k);
+    let mut duplicate_routes = Vec::with_capacity(dup_entries.len());
+    for ((service, method, key, _accept), locs_list) in dup_entries {
+        if base_dup.is_some_and(|b| b.contains(&format!("{method} {key}")) || b.contains(key)) {
             continue;
         }
-        let sig = format!("{method} {key}");
-        if base_dup.contains(&sig) || base_dup.contains(&key) {
-            continue;
-        }
-        let locations: Vec<Value> = locs_list.iter().map(|(_, v)| v.clone()).collect();
+        let locations: Vec<Value> = locs_list
+            .iter()
+            .map(|&i| {
+                let r = &facts.routes[i];
+                let mut loc = json!({"file": r.file, "line": r.line, "path": r.path});
+                if !r.handler.is_empty() {
+                    loc["handler"] = json!(r.handler);
+                }
+                loc
+            })
+            .collect();
         let mut entry = json!({"method": method, "path": key, "locations": locations});
         if !service.is_empty() {
             entry["service"] = json!(service);
@@ -153,12 +179,12 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
     let mut unresolved_api_wrappers = Vec::new();
     let mut proxied_fetches = Vec::new();
     let mut external_api_requests = Vec::new();
-    let base_unmapped = config.baseline.get("unmapped_fetches").cloned().unwrap_or_default();
-    let base_method = config.baseline.get("method_mismatches").cloned().unwrap_or_default();
-    let base_cross = config.baseline.get("cross_port_fetches").cloned().unwrap_or_default();
-    let base_proxied = config.baseline.get("proxied_fetches").cloned().unwrap_or_default();
-    let route_matcher = RouteMatcher::new(route_methods.clone());
-    let service_matcher = if config.services.is_empty() { None } else { Some(RouteMatcher::new(route_services)) };
+    let base_unmapped = config.baseline.get("unmapped_fetches");
+    let base_method = config.baseline.get("method_mismatches");
+    let base_cross = config.baseline.get("cross_port_fetches");
+    let base_proxied = config.baseline.get("proxied_fetches");
+    let route_matcher = MethodRouteMatcher::from_ref(&route_methods);
+    let service_matcher = if has_services { Some(RouteMatcher::new(route_services)) } else { None };
     let mut checked = 0usize;
     let mut matched = 0usize;
     for f in &facts.api_calls {
@@ -208,12 +234,12 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
                     continue;
                 }
             if f.is_relative && external_proxy_prefixes.iter().any(|pref| matches_prefix(&f.norm, pref)) {
-                if !base_proxied.contains(&f.norm) && !base_proxied.contains(&f.raw) {
+                if !base_proxied.is_some_and(|b| b.contains(&f.norm) || b.contains(&f.raw)) {
                     proxied_fetches.push(f.to_value());
                 }
                 continue;
             }
-            if call_conf >= conf_threshold && !base_unmapped.contains(&f.norm) && !base_unmapped.contains(&f.raw) {
+            if call_conf >= conf_threshold && !base_unmapped.is_some_and(|b| b.contains(&f.norm) || b.contains(&f.raw)) {
                 unmapped_fetches.push(f.to_value());
             }
             continue;
@@ -221,23 +247,21 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
         matched += 1;
         let allowed = allowed.unwrap();
         if let Some(method) = &f.method
-            && !allowed.contains("ANY") && !allowed.contains(method) {
+            && !allowed.contains_any() && !allowed.contains(method) {
                 let sig = format!("{method} {}", f.norm);
-                if call_conf >= conf_threshold && !base_method.contains(&sig) && !base_method.contains(&f.norm) {
+                if call_conf >= conf_threshold && !base_method.is_some_and(|b| b.contains(&sig) || b.contains(&f.norm)) {
                     let mut v = f.to_value();
-                    let mut allowed_sorted: Vec<_> = allowed.iter().cloned().collect();
-                    allowed_sorted.sort();
-                    v["allowed"] = json!(allowed_sorted);
+                    v["allowed"] = json!(allowed.to_sorted_vec());
                     method_mismatches.push(v);
                 }
             }
         if let Some(matcher) = &service_matcher
             && f.is_relative
-                && let Some(svcs) = matcher.match_path(&f.norm)
+                && let Some(svcs) = matcher.match_wiring_path(&f.norm)
                     && svcs.len() == 1 {
                         let target_svc = svcs.iter().next().unwrap().clone();
                         let caller_svc = web_service(&f.file, config);
-                        if caller_svc != target_svc && !base_cross.contains(&f.norm) && !base_cross.contains(&f.raw) {
+                        if caller_svc != target_svc && !base_cross.is_some_and(|b| b.contains(&f.norm) || b.contains(&f.raw)) {
                             let mut v = f.to_value();
                             v["target_server"] = json!(target_svc);
                             cross_port_fetches.push(v);
@@ -931,8 +955,16 @@ pub fn check_docs(root: &std::path::Path, cache: &mut FileCache, discovered: &Di
             ("AGENTS.md", &agents_path, &agents_meta),
             ("CLAUDE.md", &claude_path, &claude_meta),
         ] {
-            if meta.is_some()
-                && let Ok(real_meta) = std::fs::metadata(path)
+            let real_meta = if meta.is_some() {
+                match cache.source_root() {
+                    Some(sr) => crate::discovery::canonical_within_root(path, sr)
+                        .and_then(|p| std::fs::metadata(p).ok()),
+                    None => std::fs::metadata(path).ok(),
+                }
+            } else {
+                None
+            };
+            if let Some(real_meta) = real_meta
                 && real_meta.is_file()
                 && real_meta.len() > AGENT_DOC_MAX_BYTES
             {
@@ -969,4 +1001,21 @@ pub fn check_docs(root: &std::path::Path, cache: &mut FileCache, discovered: &Di
         out["agent_doc_issues"] = json!(agent_doc_issues);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_public_host;
+
+    #[test]
+    fn is_public_host_excludes_ipv6_private_and_link_local() {
+        assert!(!is_public_host("fd00::1"));
+        assert!(!is_public_host("fc00::1"));
+        assert!(!is_public_host("fe80::1"));
+        assert!(!is_public_host("::1"));
+        assert!(!is_public_host("::ffff:127.0.0.1"));
+        assert!(!is_public_host("::ffff:10.0.0.1"));
+        assert!(is_public_host("::ffff:8.8.8.8"));
+        assert!(is_public_host("2606:4700:4700::1111"));
+    }
 }

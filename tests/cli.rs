@@ -4633,3 +4633,470 @@ fn test_phase3_declarative_route_rules() {
 
     fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn spring_unicode_and_kotlin_outlines_preserve_real_routes() {
+    let root = tempfile_dir("spring-unicode-kotlin");
+    fs::write(
+        root.join("GreetingController.java"),
+        r#"@RestController
+class GreetingController {
+    @GetMapping("/api/สวัสดี🙂")
+    public String greeting() { return "hi"; }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("WindowsController.kt"),
+        r####"@RestController
+class WindowsController {
+    val path = """C:\tmp\"""
+    @GetMapping("/api/windows")
+    fun windows(): String = "ok"
+}
+"####,
+    )
+    .unwrap();
+    for (file, route) in [
+        ("GreetingController.java", "/api/สวัสดี🙂"),
+        ("WindowsController.kt", "/api/windows"),
+    ] {
+        let out = Command::new(bin())
+            .current_dir(&root)
+            .args(["--outline", file, "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            body["items"].as_array().unwrap().iter().any(|item| {
+                item["kind"] == "method" && item["route"] == format!("GET {route}")
+            }),
+            "{body}"
+        );
+
+        let out = Command::new(bin())
+            .current_dir(&root)
+            .args(["--find", route, "--kind", "route", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["routes"][0]["path"], route, "{body}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn spring_exchange_requires_a_server_binding_for_wiring() {
+    let root = tempfile_dir("spring-exchange-binding");
+    fs::write(
+        root.join("Remote.java"),
+        r#"package clients;
+@HttpExchange("/api")
+interface Remote {
+    @GetExchange("/remote")
+    String call();
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Published.java"),
+        r#"package contracts;
+@HttpExchange("/api")
+public interface Published {
+    @GetExchange("/published")
+    String call();
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Publisher.java"),
+        r#"package server;
+import contracts.Published; // The implementation is in another package.
+@RestController
+class Publisher implements Published {
+    public String call() { return "ok"; }
+    @GetExchange("/api/direct")
+    public String direct() { return "ok"; }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("client.js"),
+        "fetch('/api/remote');\nfetch('/api/published');\nfetch('/api/direct');\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .args(["--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let unmapped = body["unmapped_fetches"].as_array().unwrap();
+    assert_eq!(unmapped.len(), 1, "{body}");
+    assert_eq!(unmapped[0]["raw"], "/api/remote", "{body}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn configured_routes_appear_in_outline_and_doctor_on_their_own() {
+    let root = tempfile_dir("configured-route-tools");
+    fs::write(
+        root.join(".codemap.toml"),
+        r#"[[route_rules]]
+name = "internal"
+extensions = [".ts", ".py"]
+method = "GET"
+pattern = '''mount\("(?P<path>[^"]+)"\)'''
+"#,
+    )
+    .unwrap();
+    for (file, path) in [("routes.ts", "/api/ts"), ("routes.py", "/api/py")] {
+        fs::write(root.join(file), format!("mount(\"{path}\")\n")).unwrap();
+        let out = Command::new(bin())
+            .current_dir(&root)
+            .args(["--outline", file, "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["items"][0]["name"], format!("GET {path}"), "{body}");
+    }
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .args(["--doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        body["detected_frameworks"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("custom_rules")),
+        "{body}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn koa_rules_distinguish_registrations_from_http_clients_and_comments() {
+    let root = tempfile_dir("koa-receivers");
+    fs::write(
+        root.join("koa.ts"),
+        r#"import CustomRouter from '@koa/router';
+import axios from 'axios';
+const api = new CustomRouter();
+api.get('/api/real', handle);
+axios.get('/api/missing');
+/*
+api.get('/api/comment', handle);
+*/
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("legacy.cjs"),
+        r#"const Router = require('koa-router');
+const legacy = new Router();
+legacy.get('/api/legacy', handle);
+"#,
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .args(["--find", "/api/", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let paths: std::collections::BTreeSet<_> = body["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|route| route["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        std::collections::BTreeSet::from(["/api/legacy", "/api/real"]),
+        "{body}"
+    );
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .args(["--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        body["unmapped_fetches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["raw"] == "/api/missing"),
+        "{body}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn wiring_checks_keep_exact_template_methods_and_all_optional_segments() {
+    let root = tempfile_dir("optional-and-exact-methods");
+    fs::write(root.join("api.py"), "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/api/items/{id}')\ndef get(id): return {}\n@app.post('/api/items/new')\ndef create(): return {}\n").unwrap();
+    fs::write(root.join("server.js"), "const express = require('express');\nconst app = express();\napp.get('/api/files/:a?/:b?/:c?/:d?/:e?/:f?/info', handler);\n").unwrap();
+    fs::write(root.join("client.js"), "function save(id) { return fetch(`/api/items/${id}`, { method: 'POST' }); }\nfetch('/api/files/info');\nfetch('/api/files/x/y/z/w/v/u/info');\n").unwrap();
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .args(["--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(body.get("unmapped_fetches").is_none(), "{body}");
+    let methods = body["method_mismatches"].as_array().unwrap();
+    assert_eq!(methods.len(), 1, "{body}");
+    assert_eq!(methods[0]["allowed"], serde_json::json!(["GET"]), "{body}");
+    assert_eq!(methods[0]["norm"], "/api/items/{}", "{body}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rust_routes_keep_full_module_paths_and_multiple_mounts() {
+    let root = tempfile_dir("rust-nested-module-mounts");
+    for module in ["admin", "public"] {
+        let dir = root.join("src").join(module);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mod.rs"), "pub mod handlers;\n").unwrap();
+        fs::write(
+            dir.join("handlers.rs"),
+            "use rocket::get;\n#[get(\"/health\")]\npub fn health() {}\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("src/main.rs"),
+        r#"
+use rocket::{build, routes};
+mod admin;
+mod public;
+fn rocket() {
+    build().mount("/api/admin", routes![admin::handlers::health])
+        .mount("/api/admin-legacy", routes![crate::admin::handlers::health])
+        .mount("/api/public", routes![public::handlers::health]);
+}
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("client.js"), "fetch('/api/admin/health');\nfetch('/api/admin-legacy/health');\nfetch('/api/public/health');\n").unwrap();
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .args(["--check", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["coverage"]["matched_paths"], 3, "{body}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ts_outline_preserves_object_methods_and_js_urls_accept_unicode_spaces() {
+    let root = tempfile_dir("ts-object-methods");
+    fs::write(root.join("client.ts"), "export const client = {\n  fetchUsers() { return [] },\n  saveUser: (id: string) => id,\n};\nfetch('/api/'\u{00a0}+\u{feff}'users');\n").unwrap();
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .args(["--outline", "client.ts", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    for (name, line) in [("fetchUsers", "2"), ("saveUser", "3")] {
+        assert!(
+            body["items"].as_array().unwrap().iter().any(|item| {
+                item["kind"] == "method" && item["name"] == name && item["lines"] == line
+            }),
+            "{body}"
+        );
+    }
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .args(["--find", "/api/", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["fetches"][0]["raw"], "/api/users", "{body}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_bug_fixes_trpc_rust_django_sarif_and_unborn_head() {
+    // Bug #4: tRPC nested shorthand sub-router preserves parent prefix
+    let tmp_trpc = tempfile_dir("bug4-trpc");
+    fs::write(
+        tmp_trpc.join("server.ts"),
+        "import { initTRPC } from '@trpc/server';\n\
+         const t = initTRPC.create();\n\
+         const postRouter = t.router({ list: t.procedure.query(() => []) });\n\
+         export const appRouter = t.router({ admin: { postRouter } });\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp_trpc.join("client.ts"),
+        "export function load(trpc: any) { return trpc.admin.postRouter.list.useQuery(); }\n",
+    )
+    .unwrap();
+    let out_trpc = Command::new(bin())
+        .args(["--root", tmp_trpc.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out_trpc.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&out_trpc.stdout));
+    let body_trpc: serde_json::Value = serde_json::from_slice(&out_trpc.stdout).unwrap();
+    assert_eq!(body_trpc["unmapped_fetches"].as_array().map(|a| a.len()).unwrap_or(0), 0, "{body_trpc}");
+    fs::remove_dir_all(tmp_trpc).unwrap();
+
+    // Bug #6: Rust web multi-module handlers with identical names keep distinct prefixes
+    let tmp_rs = tempfile_dir("bug6-rust-web");
+    fs::create_dir_all(tmp_rs.join("src")).unwrap();
+    fs::write(tmp_rs.join("src/v1.rs"), "use rocket::get;\n#[get(\"/health\")]\npub fn health() {}\n").unwrap();
+    fs::write(tmp_rs.join("src/v2.rs"), "use rocket::get;\n#[get(\"/health\")]\npub fn health() {}\n").unwrap();
+    fs::write(
+        tmp_rs.join("src/main.rs"),
+        "use rocket::{routes, build};\n\
+         fn rocket() { build().mount(\"/api/v1\", routes![v1::health]).mount(\"/api/v2\", routes![v2::health]); }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp_rs.join("client.js"),
+        "fetch('/api/v1/health');\nfetch('/api/v2/health');\n",
+    )
+    .unwrap();
+    let out_rs = Command::new(bin())
+        .args(["--root", tmp_rs.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out_rs.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&out_rs.stdout));
+    fs::remove_dir_all(tmp_rs).unwrap();
+
+    // Bug #7: Django comment containing "ninja" doesn't enable Ninja decorator extraction
+    let tmp_dj = tempfile_dir("bug7-django");
+    fs::write(
+        tmp_dj.join("views.py"),
+        "from django.http import JsonResponse\n\
+         # ninja comment only\n\
+         @client.get(\"/not-a-route\")\n\
+         def helper():\n    return JsonResponse({})\n",
+    )
+    .unwrap();
+    let out_dj = Command::new(bin())
+        .args(["--root", tmp_dj.to_str().unwrap(), "--find", "/not-a-route", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out_dj.status.code(), Some(0));
+    let body_dj: serde_json::Value = serde_json::from_slice(&out_dj.stdout).unwrap();
+    assert_eq!(body_dj["routes"].as_array().map(|a| a.len()).unwrap_or(0), 0, "{body_dj}");
+    fs::remove_dir_all(tmp_dj).unwrap();
+
+    // Bug #8: SARIF output for --check --diff --format sarif includes doc_issues message text
+    let tmp_sarif = tempfile_dir("bug8-sarif");
+    git_cmd(&tmp_sarif, &["init"]);
+    fs::write(tmp_sarif.join("api.py"), "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/api/ok')\ndef ok(): return {}\n").unwrap();
+    fs::write(tmp_sarif.join("README.md"), "See `/api/ok`.\n").unwrap();
+    git_cmd(&tmp_sarif, &["add", "."]);
+    git_cmd(&tmp_sarif, &["commit", "-m", "init"]);
+    fs::write(tmp_sarif.join("README.md"), "See `/api/missing_route`.\n").unwrap();
+    let out_sarif = Command::new(bin())
+        .args(["--root", tmp_sarif.to_str().unwrap(), "--check", "--diff", "--format", "sarif"])
+        .output()
+        .unwrap();
+    let sarif: serde_json::Value = serde_json::from_slice(&out_sarif.stdout).unwrap();
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    let doc_res: Vec<_> = results.iter().filter(|r| r["ruleId"] == "doc_issues").collect();
+    assert!(!doc_res.is_empty(), "expected doc_issues in SARIF: {sarif}");
+    for r in doc_res {
+        let text = r["message"]["text"].as_str().unwrap_or("");
+        assert!(text.contains("Missing ") && !text.ends_with(": "), "bad SARIF message: {text}");
+    }
+    fs::remove_dir_all(tmp_sarif).unwrap();
+
+    // Bug #10: unborn HEAD with --diff <ref> reports explicit error instead of deleting all files
+    let tmp_git = tempfile_dir("bug10-unborn");
+    git_cmd(&tmp_git, &["init"]);
+    fs::write(tmp_git.join("a.py"), "def foo():\n    return 1\n").unwrap();
+    git_cmd(&tmp_git, &["add", "a.py"]);
+    git_cmd(&tmp_git, &["commit", "-m", "init"]);
+    git_cmd(&tmp_git, &["branch", "other"]);
+    git_cmd(&tmp_git, &["checkout", "--orphan", "unborn"]);
+    let out_git = Command::new(bin())
+        .args(["--root", tmp_git.to_str().unwrap(), "--diff", "other", "--json"])
+        .output()
+        .unwrap();
+    let body_git: serde_json::Value = serde_json::from_slice(&out_git.stdout).unwrap();
+    assert_eq!(body_git["scan_coverage"]["reason"], "unborn_head", "{body_git}");
+    fs::remove_dir_all(tmp_git).unwrap();
+}
+
+#[test]
+fn test_bug_fixes_js_corrupt_cache_and_multiline_callback() {
+    // Bug #2 & #11: corrupt js-*.json cache entry falls back safely; multiline template literal doesn't panic
+    let tmp = tempfile_dir("bug2-11-js-cache");
+    let cache_dir = tmp.join("cache");
+    fs::write(
+        tmp.join("app.js"),
+        "document.getElementById('btn').addEventListener('click', () => {\n\
+           fetch('/api/ping');\n\
+           const s = `line1\n\
+         line2\n\
+         line3`;\n\
+           return s;\n\
+         });\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("api.py"),
+        "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/api/ping')\ndef ping(): return {'ok': True}\n",
+    )
+    .unwrap();
+
+    // Warm cache
+    let warm = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--parse-cache", cache_dir.to_str().unwrap(), "--outline", "app.js"])
+        .output()
+        .unwrap();
+    assert_eq!(warm.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&warm.stderr));
+
+    // Corrupt every js-*.json entry with valid key/hash but out-of-bounds line/column
+    for entry in fs::read_dir(&cache_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("js-")) {
+            let mut val: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+            if let Some(tokens) = val.get_mut(1).and_then(|v| v.as_array_mut())
+                && let Some(first) = tokens.first_mut().and_then(|v| v.as_array_mut())
+            {
+                first[1] = serde_json::json!(9999);
+                first[2] = serde_json::json!(9999);
+            }
+            fs::write(&p, serde_json::to_vec(&val).unwrap()).unwrap();
+        }
+    }
+
+    let after_corrupt = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--parse-cache", cache_dir.to_str().unwrap(), "--outline", "app.js"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        after_corrupt.status.code(),
+        Some(0),
+        "expected graceful fallback on corrupt js cache, stderr: {}",
+        String::from_utf8_lossy(&after_corrupt.stderr)
+    );
+
+    fs::remove_dir_all(tmp).unwrap();
+}

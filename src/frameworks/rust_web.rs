@@ -59,8 +59,8 @@ fn norm_rust_route(path: &str) -> String {
     normalize_api_path(&converted)
 }
 
-fn extract_handler_name(rs: &RustSource, start: usize, stop: usize) -> String {
-    let mut ident = String::new();
+fn extract_handler_path(rs: &RustSource, start: usize, stop: usize) -> Vec<String> {
+    let mut segs = Vec::new();
     let mut i = start;
     while i < stop {
         let t = rs.text(i);
@@ -69,13 +69,32 @@ fn extract_handler_name(rs: &RustSource, start: usize, stop: usize) -> String {
             continue;
         }
         if is_rust_identifier(t) {
-            ident = t.to_string();
+            segs.push(t.to_string());
             i += 1;
             continue;
         }
         break;
     }
-    ident
+    segs
+}
+
+fn extract_handler_name(rs: &RustSource, start: usize, stop: usize) -> String {
+    extract_handler_path(rs, start, stop).pop().unwrap_or_default()
+}
+
+fn rust_module_path(rel: &str) -> Vec<&str> {
+    let mut module: Vec<_> = rel.trim_end_matches(".rs").split('/').collect();
+    if matches!(module.last(), Some(&("mod" | "lib" | "main"))) {
+        module.pop();
+    }
+    module
+}
+
+fn crate_source_path<'a, 'b>(module: &'a [&'b str]) -> &'a [&'b str] {
+    module
+        .iter()
+        .rposition(|&part| part == "src")
+        .map_or(&[], |index| &module[..=index])
 }
 
 fn extract_axum_method_router(rs: &RustSource, start: usize, stop: usize) -> Vec<(String, String)> {
@@ -287,9 +306,10 @@ fn collect_local_routers(rs: &RustSource) -> HashMap<String, Vec<(String, String
 }
 
 type RouteTuple = (String, String, String, usize);
+type HandlerPrefix = (Vec<String>, String);
 
-fn collect_scope_prefixes(rs: &RustSource) -> (HashMap<String, String>, Vec<RouteTuple>) {
-    let mut service_prefixes = HashMap::new();
+fn collect_scope_prefixes(rs: &RustSource) -> (Vec<HandlerPrefix>, Vec<RouteTuple>) {
+    let mut service_prefixes = Vec::new();
     let mut inline_routes = Vec::new();
     let n = rs.tokens.len();
     let mut i = 0usize;
@@ -317,9 +337,9 @@ fn collect_scope_prefixes(rs: &RustSource) -> (HashMap<String, String>, Vec<Rout
                     if method_tok == "service"
                         && let Some(&(a, b)) = call_args.first()
                     {
-                        let h = extract_handler_name(rs, a, b);
-                        if !h.is_empty() {
-                            service_prefixes.insert(h, pref.clone());
+                        let path = extract_handler_path(rs, a, b);
+                        if !path.is_empty() {
+                            service_prefixes.push((path, pref.clone()));
                         }
                     } else if method_tok == "route"
                         && call_args.len() >= 2
@@ -342,8 +362,8 @@ fn collect_scope_prefixes(rs: &RustSource) -> (HashMap<String, String>, Vec<Rout
     (service_prefixes, inline_routes)
 }
 
-fn collect_rocket_mounts(rs: &RustSource) -> HashMap<String, String> {
-    let mut prefixes = HashMap::new();
+fn collect_rocket_mounts(rs: &RustSource) -> Vec<HandlerPrefix> {
+    let mut prefixes = Vec::new();
     let n = rs.tokens.len();
     let mut i = 0usize;
     while i < n {
@@ -362,9 +382,9 @@ fn collect_rocket_mounts(rs: &RustSource) -> HashMap<String, String> {
                         && rs.closes.contains_key(&(j + 2))
                     {
                         for (h_start, h_end) in rs.parts(j + 2) {
-                            let h = extract_handler_name(rs, h_start, h_end);
-                            if !h.is_empty() {
-                                prefixes.insert(h, prefix.clone());
+                            let path = extract_handler_path(rs, h_start, h_end);
+                            if !path.is_empty() {
+                                prefixes.push((path, prefix.clone()));
                             }
                         }
                         break;
@@ -383,6 +403,7 @@ pub struct RustWebAdapter;
 
 impl RustWebAdapter {
     pub fn detect(&self, files: &DiscoveredFiles, cache: &mut FileCache) -> bool {
+        cache.prepare_texts(&files.rust_files);
         for fp in &files.rust_files {
             let src = cache.text_ref(fp);
             if PREFILTER_TOKENS.iter().any(|tok| src.contains(tok)) {
@@ -403,6 +424,7 @@ impl RustWebAdapter {
         if files.rust_files.is_empty() {
             return facts;
         }
+        cache.prepare_texts(&files.rust_files);
 
         let mut candidate_fps = Vec::new();
         for fp in &files.rust_files {
@@ -420,12 +442,66 @@ impl RustWebAdapter {
             .map(|fp| (rel_path(&fp, root), cache.shared_rust(&fp)))
             .collect();
 
-        let mut handler_prefixes: HashMap<String, String> = HashMap::new();
+        let modules: Vec<_> = candidates.iter().map(|(rel, _)| rust_module_path(rel)).collect();
+        let attr_routes: Vec<_> = candidates.iter().map(|(_, rs)| extract_attr_routes(rs)).collect();
+        let mut definitions: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (file, routes) in attr_routes.iter().enumerate() {
+            for (_, _, handler, _) in routes {
+                let files = definitions.entry(handler).or_default();
+                if files.last() != Some(&file) {
+                    files.push(file);
+                }
+            }
+        }
+        let mut prefixes: HashMap<(usize, &str), Vec<String>> = HashMap::new();
         let mut scope_inlines: Vec<Vec<RouteTuple>> = Vec::with_capacity(candidates.len());
-        for (_, rs) in &candidates {
-            handler_prefixes.extend(collect_rocket_mounts(rs));
+        for (origin, (_, rs)) in candidates.iter().enumerate() {
             let (svc_prefixes, inline_routes) = collect_scope_prefixes(rs);
-            handler_prefixes.extend(svc_prefixes);
+            let origin_module = &modules[origin];
+            let crate_root = crate_source_path(origin_module);
+            for (path, prefix) in collect_rocket_mounts(rs).into_iter().chain(svc_prefixes) {
+                let Some((handler, qualifier)) = path.split_last() else { continue };
+                let Some((&handler, files)) = definitions.get_key_value(handler.as_str()) else { continue };
+                let mut target = origin_module.clone();
+                let mut components = qualifier.iter().map(String::as_str).peekable();
+                let explicit = matches!(components.peek(), Some(&("crate" | "self" | "super")));
+                match components.peek() {
+                    Some(&"crate") => {
+                        target.truncate(crate_root.len());
+                        components.next();
+                    }
+                    Some(&"self") => {
+                        components.next();
+                    }
+                    _ => {
+                        while components.next_if_eq(&"super").is_some() {
+                            target.pop();
+                        }
+                    }
+                }
+                target.extend(components);
+                let resolved = if target == *origin_module && files.contains(&origin) {
+                    Some(origin)
+                } else {
+                    files.iter().copied().find(|&file| modules[file] == target)
+                };
+                let resolved = resolved.or_else(|| {
+                    if explicit {
+                        return None;
+                    }
+                    let mut matches = files.iter().copied().filter(|&file| {
+                        let module = &modules[file];
+                        crate_source_path(module) == crate_root
+                            && module.len() >= qualifier.len()
+                            && module[module.len() - qualifier.len()..] == *qualifier
+                    });
+                    let file = matches.next()?;
+                    matches.next().is_none().then_some(file)
+                });
+                if let Some(file) = resolved {
+                    prefixes.entry((file, handler)).or_default().push(prefix);
+                }
+            }
             scope_inlines.push(inline_routes);
         }
 
@@ -442,13 +518,15 @@ impl RustWebAdapter {
             facts.routes.push(route);
         };
 
-        for ((rel, rs), scope_inline) in candidates.iter().zip(scope_inlines) {
-            for (method, raw_path, handler, line) in extract_attr_routes(rs) {
-                let full_path = match handler_prefixes.get(&handler) {
-                    Some(pref) if !pref.is_empty() => join_route_paths(pref, &raw_path),
-                    _ => raw_path,
-                };
-                emit(method, full_path, rel, line, handler);
+        for (file, ((rel, rs), scope_inline)) in candidates.iter().zip(scope_inlines).enumerate() {
+            for (method, raw_path, handler, line) in &attr_routes[file] {
+                if let Some(mounts) = prefixes.get(&(file, handler.as_str())) {
+                    for prefix in mounts {
+                        emit(method.clone(), join_route_paths(prefix, raw_path), rel, *line, handler.clone());
+                    }
+                } else {
+                    emit(method.clone(), raw_path.clone(), rel, *line, handler.clone());
+                }
             }
 
             let scope_lines: HashSet<usize> = scope_inline.iter().map(|&(_, _, _, l)| l).collect();

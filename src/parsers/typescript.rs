@@ -216,7 +216,11 @@ fn ts_type_or_block_end(lines: &[String], start_idx: usize) -> usize {
 }
 
 pub fn outline_ts_react(lines: &[String], route_path: &str) -> Vec<OutlineItem> {
-    if let Some(items) = crate::parsers::oxc_ts::outline_ts_with_oxc(lines, route_path) {
+    outline_ts_react_for_path(lines, route_path, "file.tsx")
+}
+
+pub fn outline_ts_react_for_path(lines: &[String], route_path: &str, path: &str) -> Vec<OutlineItem> {
+    if let Some(items) = crate::parsers::oxc_ts::outline_ts_with_oxc_path(lines, route_path, path) {
         return items;
     }
     let mut items = Vec::new();

@@ -46,6 +46,7 @@ impl FlaskAdapter {
     pub fn name(&self) -> &'static str { "flask" }
 
     pub fn detect(&self, files: &DiscoveredFiles, cache: &mut FileCache) -> bool {
+        cache.prepare_texts(&files.py_files);
         files.py_files.iter().any(|fp| {
             let txt = cache.text_ref(fp);
             txt.contains("Flask(") || txt.contains("Blueprint(") || txt.contains("from flask") || txt.contains("import flask")

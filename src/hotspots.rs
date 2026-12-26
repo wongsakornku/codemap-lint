@@ -262,8 +262,14 @@ pub fn git_diff_files(root: &Path, git_ref: &str) -> GitDiffOutcome {
                 reason: "invalid_git_ref".to_string(),
             };
         };
-        let head_tree = repo.head_tree().ok();
-        if let Ok(changes) = repo.diff_tree_to_tree(Some(&ref_tree), head_tree.as_ref(), None) {
+        let Ok(head_tree) = repo.head_tree() else {
+            return GitDiffOutcome::Err {
+                git_ref: git_ref.to_string(),
+                error: "repository has no commits yet (unborn HEAD)".to_string(),
+                reason: "unborn_head".to_string(),
+            };
+        };
+        if let Ok(changes) = repo.diff_tree_to_tree(Some(&ref_tree), Some(&head_tree), None) {
             for change in changes {
                 push_tree_change(change, &prefix, &mut raw_entries);
             }

@@ -131,6 +131,11 @@ fn collect_check_results(res: &Value, key: &str, level: &str, out: &mut Vec<Valu
                         format_request_label(item),
                         item.get("target_service").and_then(Value::as_str).unwrap_or("")
                     ),
+                    "doc_issues" => {
+                        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("reference");
+                        let missing = item.get("missing").and_then(Value::as_str).unwrap_or("");
+                        format!("Missing {kind} referenced in docs: {missing}")
+                    }
                     _ => format!("{key}: {}", format_request_label(item)),
                 };
                 out.push(make_result(key, level, msg, file, line));

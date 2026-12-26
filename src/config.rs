@@ -274,7 +274,18 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| format!("route_rules[{idx}] requires a non-empty name"))?
                 .to_string();
-            let extensions = str_tuple(rt.get("extensions"), Vec::new());
+            let ext_arr = rt
+                .get("extensions")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| format!("route_rules[{idx}] requires extensions as an array of strings"))?;
+            let mut extensions = Vec::with_capacity(ext_arr.len());
+            for ext_val in ext_arr {
+                let ext = ext_val
+                    .as_str()
+                    .filter(|s| s.starts_with('.'))
+                    .ok_or_else(|| format!("route_rules[{idx}].extensions entries must be strings starting with '.'"))?;
+                extensions.push(ext.to_string());
+            }
             if extensions.is_empty() {
                 return Err(format!("route_rules[{idx}] requires non-empty extensions"));
             }
@@ -284,24 +295,23 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| format!("route_rules[{idx}] requires a non-empty pattern"))?
                 .to_string();
-            if let Err(err) = Regex::new(&pattern) {
-                return Err(format!("route_rules[{idx}] has invalid regex: {err}"));
+            let compiled = Regex::new(&pattern)
+                .map_err(|err| format!("route_rules[{idx}] has invalid regex: {err}"))?;
+            if !compiled.capture_names().any(|n| n == Some("path")) {
+                return Err(format!("route_rules[{idx}].pattern must define a (?P<path>...) capture group"));
             }
-            let method = rt
-                .get("method")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let prefix = rt
-                .get("prefix")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let hint = rt
-                .get("hint")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let opt_str = |key: &str| -> Result<String, String> {
+                match rt.get(key) {
+                    None => Ok(String::new()),
+                    Some(v) => v
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .ok_or_else(|| format!("route_rules[{idx}].{key} must be a string")),
+                }
+            };
+            let method = opt_str("method")?;
+            let prefix = opt_str("prefix")?;
+            let hint = opt_str("hint")?;
             route_rules.push(RouteRule {
                 name,
                 extensions,
