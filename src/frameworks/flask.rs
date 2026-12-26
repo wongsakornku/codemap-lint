@@ -10,7 +10,8 @@ use crate::discovery::rel_path;
 use crate::frameworks::common::{build_module_map, join_route_path, normalize_api_path, route_service_for};
 use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef};
 use crate::parsers::py_ast::{
-    call_name, call_owner, collect_py_imports, const_str, constructor_receivers, ident, iter_func_defs, kw_str, methods_kw, walk_calls,
+    call_name, call_owner, collect_py_imports, const_str, constructor_receivers, ident, iter_func_defs, kw_str, methods_kw,
+    stmt_range, visit_nested_func_defs, walk_calls,
 };
 
 const FLASK_VERBS: &[&str] = &["get", "post", "put", "delete", "patch"];
@@ -100,6 +101,18 @@ impl FlaskAdapter {
             let rel = rel_path(fp, root);
             let Some(module) = cache.parse_ast(fp) else { continue };
             let (imports, mod_aliases) = collect_py_imports(&module.suite, &rel, &module_to_rel);
+            let mut scopes = Vec::new();
+            visit_nested_func_defs(&module.suite, &mut |stmt, _| {
+                let body = match stmt {
+                    Stmt::FunctionDef(f) => f.body.as_slice(),
+                    Stmt::AsyncFunctionDef(f) => f.body.as_slice(),
+                    _ => return,
+                };
+                let (local_imports, local_aliases) = collect_py_imports(body, &rel, &module_to_rel);
+                if !local_imports.is_empty() || !local_aliases.is_empty() {
+                    scopes.push((stmt_range(stmt), local_imports, local_aliases));
+                }
+            });
             let mut calls = Vec::new();
             walk_calls(&module.suite, &mut calls);
             for call in calls {
@@ -110,17 +123,32 @@ impl FlaskAdapter {
                 let reg_pref = reg_pref.trim_end_matches('/').to_string();
                 match &call.args[0] {
                     Expr::Name(n) => {
-                        if let Some((trel, rsym)) = imports.get(ident(&n.id)) {
+                        let name = ident(&n.id);
+                        let resolved = scopes
+                            .iter()
+                            .rev()
+                            .filter(|(range, _, _)| range.contains(call.range.start()))
+                            .find_map(|(_, li, _)| li.get(name))
+                            .or_else(|| imports.get(name));
+                        if let Some((trel, rsym)) = resolved {
                             reg_prefixes.entry((trel.clone(), rsym.clone())).or_default().push(reg_pref);
-                        } else if file_bps.get(&rel).is_some_and(|b| b.contains_key(ident(&n.id))) {
-                            reg_prefixes.entry((rel.clone(), ident(&n.id).to_string())).or_default().push(reg_pref);
+                        } else if file_bps.get(&rel).is_some_and(|b| b.contains_key(name)) {
+                            reg_prefixes.entry((rel.clone(), name.to_string())).or_default().push(reg_pref);
                         }
                     }
                     Expr::Attribute(a) => {
-                        if let Expr::Name(n) = a.value.as_ref()
-                            && let Some(trel) = mod_aliases.get(ident(&n.id)) {
+                        if let Expr::Name(n) = a.value.as_ref() {
+                            let name = ident(&n.id);
+                            let resolved = scopes
+                                .iter()
+                                .rev()
+                                .filter(|(range, _, _)| range.contains(call.range.start()))
+                                .find_map(|(_, _, lm)| lm.get(name))
+                                .or_else(|| mod_aliases.get(name));
+                            if let Some(trel) = resolved {
                                 reg_prefixes.entry((trel.clone(), ident(&a.attr).to_string())).or_default().push(reg_pref);
                             }
+                        }
                     }
                     _ => {}
                 }
@@ -146,6 +174,7 @@ impl FlaskAdapter {
             let svc = route_service_for(&rel, config);
             let Some(module) = cache.parse_ast(fp) else { continue };
             let bps = file_bps.get(&rel).cloned().unwrap_or_default();
+            let (imports, _) = collect_py_imports(&module.suite, &rel, &module_to_rel);
             let fastapi_owners = constructor_receivers(&module.suite, &["FastAPI", "APIRouter"]);
             for stmt in iter_func_defs(&module.suite) {
                 let (name, lineno, decorators) = match stmt {
@@ -169,8 +198,20 @@ impl FlaskAdapter {
                     if fastapi_owners.contains(&owner) {
                         continue;
                     }
-                    let prefixes = if bps.contains_key(&owner) {
-                        reg_prefixes.get(&(rel.clone(), owner.clone())).cloned().unwrap_or_else(|| vec![bps[&owner].clone()])
+                    let (bp_rel, bp_sym) = if bps.contains_key(&owner) {
+                        (rel.as_str(), owner.as_str())
+                    } else if let Some((trel, rsym)) = imports.get(&owner) {
+                        (trel.as_str(), rsym.as_str())
+                    } else {
+                        ("", "")
+                    };
+                    let prefixes = if !bp_rel.is_empty()
+                        && let Some(bp_pref) = file_bps.get(bp_rel).and_then(|b| b.get(bp_sym))
+                    {
+                        reg_prefixes
+                            .get(&(bp_rel.to_string(), bp_sym.to_string()))
+                            .cloned()
+                            .unwrap_or_else(|| vec![bp_pref.clone()])
                     } else {
                         vec![String::new()]
                     };

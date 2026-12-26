@@ -492,54 +492,106 @@ pub fn collect_py_imports(
     cur_rel: &str,
     module_to_rel: &HashMap<String, String>,
 ) -> (HashMap<String, (String, String)>, HashMap<String, String>) {
+    fn walk(
+        stmts: &[Stmt],
+        pkg_parts: &[&str],
+        module_to_rel: &HashMap<String, String>,
+        imports: &mut HashMap<String, (String, String)>,
+        mod_aliases: &mut HashMap<String, String>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::ImportFrom(node) => {
+                    let mut mod_name = node.module.as_ref().map(ident).unwrap_or("").to_string();
+                    let level = node.level.as_ref().map(|n| n.to_usize()).unwrap_or(0);
+                    if level > 0 {
+                        let up = level - 1;
+                        if up > pkg_parts.len() {
+                            continue;
+                        }
+                        let base = if up > 0 { &pkg_parts[..pkg_parts.len() - up] } else { pkg_parts };
+                        let mut parts: Vec<&str> = base.to_vec();
+                        if !mod_name.is_empty() {
+                            parts.extend(mod_name.split('.'));
+                        }
+                        mod_name = parts.join(".");
+                    }
+                    let target_rel = if mod_name.is_empty() { None } else { module_to_rel.get(&mod_name).cloned() };
+                    for alias in &node.names {
+                        let local = alias.asname.as_ref().map(ident).unwrap_or_else(|| ident(&alias.name)).to_string();
+                        let cand = if mod_name.is_empty() { ident(&alias.name).to_string() } else { format!("{mod_name}.{}", ident(&alias.name)) };
+                        if let Some(sub_rel) = module_to_rel.get(&cand)
+                            && target_rel.as_ref() != Some(sub_rel) {
+                                mod_aliases.insert(local, sub_rel.clone());
+                                continue;
+                            }
+                        if let Some(trel) = &target_rel {
+                            imports.insert(local, (trel.clone(), ident(&alias.name).to_string()));
+                        } else if let Some(fallback) = module_to_rel.get(ident(&alias.name)) {
+                            mod_aliases.insert(local, fallback.clone());
+                        }
+                    }
+                }
+                Stmt::Import(node) => {
+                    for alias in &node.names {
+                        if let Some(trel) = module_to_rel.get(ident(&alias.name)) {
+                            let local = alias.asname.as_ref().map(|a| ident(a).to_string()).unwrap_or_else(|| ident(&alias.name).rsplit('.').next().unwrap_or("").to_string());
+                            mod_aliases.insert(local, trel.clone());
+                        }
+                    }
+                }
+                // Recurse into compound blocks in the same scope, never into nested defs/classes.
+                Stmt::If(s) => {
+                    walk(&s.body, pkg_parts, module_to_rel, imports, mod_aliases);
+                    walk(&s.orelse, pkg_parts, module_to_rel, imports, mod_aliases);
+                }
+                Stmt::For(s) => {
+                    walk(&s.body, pkg_parts, module_to_rel, imports, mod_aliases);
+                    walk(&s.orelse, pkg_parts, module_to_rel, imports, mod_aliases);
+                }
+                Stmt::AsyncFor(s) => {
+                    walk(&s.body, pkg_parts, module_to_rel, imports, mod_aliases);
+                    walk(&s.orelse, pkg_parts, module_to_rel, imports, mod_aliases);
+                }
+                Stmt::While(s) => {
+                    walk(&s.body, pkg_parts, module_to_rel, imports, mod_aliases);
+                    walk(&s.orelse, pkg_parts, module_to_rel, imports, mod_aliases);
+                }
+                Stmt::With(s) => walk(&s.body, pkg_parts, module_to_rel, imports, mod_aliases),
+                Stmt::AsyncWith(s) => walk(&s.body, pkg_parts, module_to_rel, imports, mod_aliases),
+                Stmt::Match(s) => {
+                    for case in &s.cases {
+                        walk(&case.body, pkg_parts, module_to_rel, imports, mod_aliases);
+                    }
+                }
+                Stmt::Try(s) => {
+                    walk(&s.body, pkg_parts, module_to_rel, imports, mod_aliases);
+                    for h in &s.handlers {
+                        let ast::ExceptHandler::ExceptHandler(h) = h;
+                        walk(&h.body, pkg_parts, module_to_rel, imports, mod_aliases);
+                    }
+                    walk(&s.orelse, pkg_parts, module_to_rel, imports, mod_aliases);
+                    walk(&s.finalbody, pkg_parts, module_to_rel, imports, mod_aliases);
+                }
+                Stmt::TryStar(s) => {
+                    walk(&s.body, pkg_parts, module_to_rel, imports, mod_aliases);
+                    for h in &s.handlers {
+                        let ast::ExceptHandler::ExceptHandler(h) = h;
+                        walk(&h.body, pkg_parts, module_to_rel, imports, mod_aliases);
+                    }
+                    walk(&s.orelse, pkg_parts, module_to_rel, imports, mod_aliases);
+                    walk(&s.finalbody, pkg_parts, module_to_rel, imports, mod_aliases);
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut imports = HashMap::new();
     let mut mod_aliases = HashMap::new();
     let pkg_parts: Vec<&str> = cur_rel.trim_end_matches(".py").split('/').collect();
     let pkg_parts = if pkg_parts.is_empty() { pkg_parts } else { pkg_parts[..pkg_parts.len() - 1].to_vec() };
-    for stmt in suite {
-        match stmt {
-            Stmt::ImportFrom(node) => {
-                let mut mod_name = node.module.as_ref().map(ident).unwrap_or("").to_string();
-                let level = node.level.as_ref().map(|n| n.to_usize()).unwrap_or(0);
-                if level > 0 {
-                    let up = level - 1;
-                    if up > pkg_parts.len() {
-                        continue;
-                    }
-                    let base = if up > 0 { &pkg_parts[..pkg_parts.len() - up] } else { &pkg_parts[..] };
-                    let mut parts: Vec<&str> = base.to_vec();
-                    if !mod_name.is_empty() {
-                        parts.extend(mod_name.split('.'));
-                    }
-                    mod_name = parts.join(".");
-                }
-                let target_rel = if mod_name.is_empty() { None } else { module_to_rel.get(&mod_name).cloned() };
-                for alias in &node.names {
-                    let local = alias.asname.as_ref().map(ident).unwrap_or_else(|| ident(&alias.name)).to_string();
-                    let cand = if mod_name.is_empty() { ident(&alias.name).to_string() } else { format!("{mod_name}.{}", ident(&alias.name)) };
-                    if let Some(sub_rel) = module_to_rel.get(&cand)
-                        && target_rel.as_ref() != Some(sub_rel) {
-                            mod_aliases.insert(local, sub_rel.clone());
-                            continue;
-                        }
-                    if let Some(trel) = &target_rel {
-                        imports.insert(local, (trel.clone(), ident(&alias.name).to_string()));
-                    } else if let Some(fallback) = module_to_rel.get(ident(&alias.name)) {
-                        mod_aliases.insert(local, fallback.clone());
-                    }
-                }
-            }
-            Stmt::Import(node) => {
-                for alias in &node.names {
-                    if let Some(trel) = module_to_rel.get(ident(&alias.name)) {
-                        let local = alias.asname.as_ref().map(|a| ident(a).to_string()).unwrap_or_else(|| ident(&alias.name).rsplit('.').next().unwrap_or("").to_string());
-                        mod_aliases.insert(local, trel.clone());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    walk(suite, &pkg_parts, module_to_rel, &mut imports, &mut mod_aliases);
     (imports, mod_aliases)
 }
 

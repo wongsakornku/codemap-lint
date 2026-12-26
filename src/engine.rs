@@ -7,6 +7,9 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::cache::FileCache;
 use crate::checkers::{check_config_and_env, check_docs as run_check_docs, check_wiring};
+use crate::compatibility::{
+    check_manifest_versions, enrich_py001_diagnostics, silent_miss_route_diagnostics,
+};
 use crate::config::load_config;
 use crate::diff_scope::{DiffScope, outline_counterparts, scope_check};
 use crate::constants::{has_ext, DEFAULT_OUTPUT_LIMIT, HTML_EXTS, JS_EXTS, JS_TS_EXTS, JSP_EXTS, JVM_EXTS, MIN_QUERY_LEN, ROBOT_EXTS, TS_EXTS, VERSION};
@@ -274,6 +277,17 @@ impl CodeMapEngine {
                 facts.diagnostics.push(rel_diag);
             }
         }
+        enrich_py001_diagnostics(discovered, &self.root, &mut self.cache, &mut facts.diagnostics);
+        if matches!(mode, "check" | "diff" | "routes" | "trace") {
+            let py_fw = adapters_py
+                && (FastAPIAdapter.detect(discovered, &mut self.cache)
+                    || FlaskAdapter.detect(discovered, &mut self.cache));
+            for diag in silent_miss_route_diagnostics(discovered, &self.root, &mut self.cache, &facts, py_fw) {
+                if !facts.diagnostics.contains(&diag) {
+                    facts.diagnostics.push(diag);
+                }
+            }
+        }
         facts
     }
 
@@ -511,9 +525,51 @@ impl CodeMapEngine {
     fn outline_project_routes(
         &mut self, paths: &[String], discovered: Option<&DiscoveredFiles>,
     ) -> HashMap<String, Vec<RouteDef>> {
-        let python = paths.iter().any(|path| path.ends_with(".py") && self.cache.read_text(path).contains("APIRouter"));
+        let fastapi = paths.iter().any(|path| path.ends_with(".py") && self.cache.read_text(path).contains("APIRouter"));
+        let flask = paths.iter().any(|path| {
+            if !path.ends_with(".py") {
+                return false;
+            }
+            let txt = self.cache.read_text(path);
+            txt.contains('@')
+                && (!txt.contains("APIRouter") || txt.contains("Blueprint") || txt.contains("Flask"))
+                && [".route", ".get", ".post", ".put", ".delete", ".patch"]
+                    .iter()
+                    .any(|verb| txt.contains(verb))
+        });
         let node = paths.iter().any(|path| has_ext(path, JS_TS_EXTS));
-        if !python && !node {
+        let trpc = paths.iter().any(|path| {
+            if !has_ext(path, JS_TS_EXTS) {
+                return false;
+            }
+            let txt = self.cache.read_text(path);
+            txt.contains("router(")
+                || txt.contains("router<")
+                || txt.contains("createTRPCRouter(")
+                || txt.contains("createTRPCRouter<")
+                || txt.contains("TRPCRouterRecord")
+                || txt.contains("Procedure")
+        });
+        let mcp = paths.iter().any(|path| {
+            if !(path.ends_with(".py") || has_ext(path, JS_TS_EXTS)) {
+                return false;
+            }
+            let txt = self.cache.read_text(path);
+            (txt.contains("FastMCP")
+                || txt.contains("fastmcp")
+                || txt.contains("McpServer")
+                || txt.contains("from mcp")
+                || txt.contains("import mcp")
+                || txt.contains("@modelcontextprotocol/"))
+                && [".tool", ".registerTool", ".addTool", ".resource", ".registerResource", ".addResource"]
+                    .iter()
+                    .any(|kw| txt.contains(kw))
+        });
+        let sveltekit = paths.iter().any(|path| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            name.starts_with("+server.")
+        });
+        if !fastapi && !flask && !node && !trpc && !mcp && !sveltekit {
             return HashMap::new();
         }
         let owned;
@@ -525,11 +581,23 @@ impl CodeMapEngine {
             }
         };
         let mut routes = Vec::new();
-        if python {
+        if fastapi {
             routes.extend(FastAPIAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
+        }
+        if flask {
+            routes.extend(FlaskAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
         }
         if node {
             routes.extend(NodeWebAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
+        }
+        if trpc {
+            routes.extend(TrpcAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
+        }
+        if mcp {
+            routes.extend(McpAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
+        }
+        if sveltekit {
+            routes.extend(SvelteKitAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
         }
         outline_routes_by_file(&routes)
     }
@@ -1354,6 +1422,18 @@ impl CodeMapEngine {
         if SpringBootAdapter.detect(&discovered, &mut self.cache) { detected.push("spring"); }
         if GoWebAdapter.detect(&discovered, &mut self.cache) { detected.push("go_web"); }
         if RustWebAdapter.detect(&discovered, &mut self.cache) { detected.push("rust_web"); }
+        let (version_hints, version_diags) = check_manifest_versions(&discovered, &self.root, &mut self.cache);
+        let mut diagnostics: Vec<Value> = self.cache.diagnostics.iter().map(|d| {
+            let mut rel_diag = d.clone();
+            if !rel_diag.file.is_empty() && Path::new(&rel_diag.file).is_absolute() {
+                rel_diag.file = rel_path(&rel_diag.file, &self.root);
+            }
+            rel_diag.to_value()
+        }).collect();
+        for d in version_diags {
+            diagnostics.push(d.to_value());
+        }
+        let diagnostics_count = diagnostics.len();
         json!({
             "version": VERSION,
             "runtime": "rust",
@@ -1400,17 +1480,12 @@ impl CodeMapEngine {
                         .count()
                 }).unwrap_or(0)
             },
-            "diagnostics": self.cache.diagnostics.iter().map(|d| {
-                let mut rel_diag = d.clone();
-                if !rel_diag.file.is_empty() && Path::new(&rel_diag.file).is_absolute() {
-                    rel_diag.file = rel_path(&rel_diag.file, &self.root);
-                }
-                rel_diag.to_value()
-            }).collect::<Vec<_>>(),
+            "version_hints": version_hints,
+            "diagnostics": diagnostics,
             "scan_coverage": build_scan_coverage(
                 discovered.all_files.len(),
                 discovered.skipped_oversized.len(),
-                self.cache.diagnostics.len(),
+                diagnostics_count,
                 0,
                 0,
                 0,

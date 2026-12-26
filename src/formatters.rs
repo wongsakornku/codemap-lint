@@ -1198,6 +1198,18 @@ pub fn format_doctor(res: &Value) -> String {
         let names: Vec<&str> = oversized.iter().take(10).filter_map(|v| v.as_str()).collect();
         lines.push(format!("skipped_oversized ({}): {}", oversized.len(), names.join(", ")));
     }
+    let hints = arr(res, "version_hints");
+    if !hints.is_empty() {
+        lines.push("version_hints:".into());
+        for hint in hints {
+            lines.push(format!(
+                "  [{}] {}: {}",
+                hint["severity"].as_str().unwrap_or("warning"),
+                hint["manifest"].as_str().unwrap_or(""),
+                hint["message"].as_str().unwrap_or("")
+            ));
+        }
+    }
     let diags = arr(res, "diagnostics");
     if !diags.is_empty() {
         lines.push("diagnostics:".into());

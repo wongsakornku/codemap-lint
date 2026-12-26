@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod checkers;
 pub mod cli;
+pub mod compatibility;
 pub mod config;
 pub mod constants;
 pub mod discovery;

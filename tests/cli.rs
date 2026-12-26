@@ -3395,3 +3395,752 @@ fn external_api_rejects_leading_space_empty_method() {
     assert!(!out.status.success(), "expected failure for empty method: {out:?}");
     fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn flask_resolves_cross_file_blueprint_url_prefixes() {
+    let tmp = tempfile_dir("flask-cross-file-bp-prefix");
+    fs::create_dir_all(tmp.join("app/auth")).unwrap();
+    fs::create_dir_all(tmp.join("app/api")).unwrap();
+    fs::create_dir_all(tmp.join("app/admin")).unwrap();
+    fs::write(
+        tmp.join("app/__init__.py"),
+        "from flask import Flask\n\ndef create_app():\n    app = Flask(__name__)\n    from .auth import auth as auth_blueprint\n    app.register_blueprint(auth_blueprint, url_prefix='/auth')\n    from .api import api as api_blueprint\n    app.register_blueprint(api_blueprint, url_prefix='/api/v1')\n    from .admin import admin\n    app.register_blueprint(admin)\n    return app\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("app/auth/__init__.py"),
+        "from flask import Blueprint\n\nauth = Blueprint('auth', __name__)\nfrom . import views\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("app/auth/views.py"),
+        "from . import auth\n\n@auth.route('/login', methods=['GET', 'POST'])\ndef login():\n    return 'ok'\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("app/api/__init__.py"),
+        "from flask import Blueprint\n\napi = Blueprint('api', __name__)\nfrom . import posts\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("app/api/posts.py"),
+        "from app.api import api as api_bp\n\n@api_bp.route('/posts/')\ndef get_posts():\n    return []\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("app/admin/__init__.py"),
+        "from flask import Blueprint\n\nadmin = Blueprint('admin', __name__, url_prefix='/admin')\nfrom . import views\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("app/admin/views.py"),
+        "from . import admin\n\n@admin.route('/panel')\ndef panel():\n    return 'panel'\n",
+    )
+    .unwrap();
+
+    for (query, expected) in [
+        ("/auth/login", "/auth/login"),
+        ("/api/v1/posts", "/api/v1/posts/"),
+        ("/admin/panel", "/admin/panel"),
+    ] {
+        let out = Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--find", query, "--kind", "route", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{query}: {out:?}");
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            body["routes"].as_array().is_some_and(|a| a.iter().any(|r| r["path"] == expected)),
+            "expected {expected} for {query}, got {body}"
+        );
+    }
+
+    let outline = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--outline", "app/api/posts.py"])
+        .output()
+        .unwrap();
+    assert!(outline.status.success(), "{outline:?}");
+    let text = String::from_utf8_lossy(&outline.stdout);
+    assert!(text.contains("/api/v1/posts/"), "expected prefixed outline, got:\n{text}");
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn fiber_keeps_route_group_when_chaining_use() {
+    let tmp = tempfile_dir("fiber-group-use");
+    fs::create_dir_all(tmp.join("app/routes")).unwrap();
+    fs::write(tmp.join("go.mod"), "module demo\n\ngo 1.24\n").unwrap();
+    fs::write(
+        tmp.join("app/routes/todo.routes.go"),
+        "package routes\n\nimport \"github.com/gofiber/fiber/v3\"\n\nfunc TodoRoutes(app fiber.Router) {\n\tr := app.Group(\"/todo\").Use(authMW)\n\tr.Post(\"/create\", createTodo)\n\tr.Get(\"/list\", getTodos)\n\n\ti := app.Group(\"/items\").Use(mw1).Use(mw2)\n\ti.Get(\"/all\", getItems)\n}\n",
+    )
+    .unwrap();
+
+    for expected in ["/todo/list", "/todo/create", "/items/all"] {
+        let out = Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--find", expected, "--kind", "route", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{expected}: {out:?}");
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            body["routes"].as_array().is_some_and(|a| a.iter().any(|r| r["path"] == expected)),
+            "expected {expected}, got {body}"
+        );
+    }
+
+    let outline = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--outline", "app/routes/todo.routes.go"])
+        .output()
+        .unwrap();
+    assert!(outline.status.success(), "{outline:?}");
+    let text = String::from_utf8_lossy(&outline.stdout);
+    assert!(text.contains("/todo/list"), "expected /todo/list in outline, got:\n{text}");
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn check_emits_route001_for_silent_miss_and_no_false_positive_when_extracted() {
+    let tmp = tempfile_dir("silent-miss-route001");
+    fs::create_dir_all(tmp.join("app/routes")).unwrap();
+    fs::create_dir_all(tmp.join("web")).unwrap();
+    fs::write(tmp.join("go.mod"), "module demo\n\ngo 1.24\n").unwrap();
+    fs::write(
+        tmp.join("app/routes/custom.routes.go"),
+        "package routes\n\nimport \"github.com/gofiber/fiber/v3\"\n\nfunc CustomRoutes(app fiber.Router) {\n\tr := app.Group(\"/todo\").UnknownChain(mw)\n\tr.Get(\"/list\", getTodos)\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("app/routes/ok.routes.go"),
+        "package routes\n\nimport \"github.com/gofiber/fiber/v3\"\n\nfunc OkRoutes(app fiber.Router) {\n\tr := app.Group(\"/ok\").Use(mw)\n\tr.Get(\"/ping\", ping)\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("web/server.js"),
+        "const express = require('express');\nconst app = makeCustomApp();\napp.get('/hidden', (req, res) => res.send('ok'));\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ROUTE001 should warn without failing check: {out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["scan_coverage"]["status"], "partial", "{body}");
+    let diags = body["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| d["code"] == "ROUTE001" && d["file"] == "app/routes/custom.routes.go"),
+        "expected ROUTE001 for Go silent miss, got {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d["file"] == "app/routes/ok.routes.go"),
+        "did not expect ROUTE001 for extracted Fiber routes, got {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d["code"] == "ROUTE001" && d["file"] == "web/server.js"),
+        "expected ROUTE001 for JS silent miss, got {diags:?}"
+    );
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn doctor_reports_offline_version_hints_from_manifests() {
+    let tmp = tempfile_dir("doctor-version-hints");
+    fs::create_dir_all(tmp.join("py-ok")).unwrap();
+    fs::write(
+        tmp.join("pyproject.toml"),
+        "[project]\nname = \"future\"\nrequires-python = \">=3.15\"\ndependencies = [\"fastapi>=1.0.0\", \"flask==3.1.0\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("py-ok/pyproject.toml"),
+        "[project]\nname = \"ok\"\nrequires-python = \">=3.11,<3.15\"\ndependencies = [\"fastapi>=0.115.0\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("go.mod"),
+        "module future\n\ngo 1.28\n\nrequire (\n\tgithub.com/gofiber/fiber/v4 v4.0.0\n\tgithub.com/gin-gonic/gin v1.10.0\n)\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("package.json"),
+        "{\"dependencies\":{\"express\":\"^6.0.0\",\"hono\":\"^4.6.0\"}}\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["scan_coverage"]["status"], "partial", "{body}");
+    let hints = body["version_hints"].as_array().unwrap();
+    let pkgs: Vec<&str> = hints.iter().filter_map(|h| h["package"].as_str()).collect();
+    assert!(pkgs.contains(&"python"), "{hints:?}");
+    assert!(pkgs.contains(&"fastapi"), "{hints:?}");
+    assert!(!pkgs.contains(&"flask"), "{hints:?}");
+    assert!(pkgs.contains(&"go"), "{hints:?}");
+    assert!(pkgs.contains(&"github.com/gofiber/fiber"), "{hints:?}");
+    assert!(!pkgs.contains(&"github.com/gin-gonic/gin"), "{hints:?}");
+    assert!(pkgs.contains(&"express"), "{hints:?}");
+    assert!(!pkgs.contains(&"hono"), "{hints:?}");
+    assert!(
+        !hints.iter().any(|h| h["manifest"] == "py-ok/pyproject.toml"),
+        "range >=3.11,<3.15 should not warn: {hints:?}"
+    );
+    assert!(
+        body["diagnostics"].as_array().is_some_and(|d| d.iter().any(|x| x["code"] == "VER001")),
+        "{body}"
+    );
+
+    let txt = String::from_utf8(
+        Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--doctor"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(txt.contains("version_hints:"), "{txt}");
+    fs::remove_dir_all(tmp).unwrap();
+
+    // Clean repo should have empty hints and complete coverage
+    let ok = tempfile_dir("doctor-version-hints-clean");
+    fs::write(
+        ok.join("pyproject.toml"),
+        "[project]\nname = \"ok\"\nrequires-python = \">=3.11\"\ndependencies = [\"flask>=3.0\"]\n",
+    )
+    .unwrap();
+    fs::write(ok.join("go.mod"), "module ok\n\ngo 1.24\n").unwrap();
+    fs::write(ok.join("package.json"), "{\"dependencies\":{\"express\":\"^5.0.0\"}}\n").unwrap();
+    let clean_body: serde_json::Value = serde_json::from_slice(
+        &Command::new(bin())
+            .args(["--root", ok.to_str().unwrap(), "--doctor", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(clean_body.get("version_hints").is_none(), "{clean_body}");
+    assert_eq!(clean_body["scan_coverage"]["status"], "complete", "{clean_body}");
+    fs::remove_dir_all(ok).unwrap();
+}
+
+#[test]
+fn py001_includes_upgrade_hint_when_pyproject_requires_newer_python() {
+    let tmp = tempfile_dir("py001-upgrade-hint");
+    fs::write(
+        tmp.join("pyproject.toml"),
+        "[project]\nname = \"demo\"\nrequires-python = \">=3.14\"\n",
+    )
+    .unwrap();
+    fs::write(tmp.join("app.py"), "import os\nx = os.getenv('MY_KEY')\ndef broken(:\n    pass\n").unwrap();
+    let body: serde_json::Value = serde_json::from_slice(
+        &Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let py001 = body["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "PY001")
+        .unwrap_or_else(|| panic!("missing PY001: {body}"));
+    let msg = py001["message"].as_str().unwrap();
+    assert!(msg.contains("pyproject.toml") && msg.contains(">=3.14") && msg.contains("updating codemap-lint"), "{msg}");
+    fs::remove_dir_all(tmp).unwrap();
+
+    // Without newer requires-python, PY001 must not suggest updating codemap-lint
+    let old = tempfile_dir("py001-no-upgrade-hint");
+    fs::write(
+        old.join("pyproject.toml"),
+        "[project]\nname = \"demo\"\nrequires-python = \">=3.11\"\n",
+    )
+    .unwrap();
+    fs::write(old.join("app.py"), "import os\nx = os.getenv('MY_KEY')\ndef broken(:\n    pass\n").unwrap();
+    let old_body: serde_json::Value = serde_json::from_slice(
+        &Command::new(bin())
+            .args(["--root", old.to_str().unwrap(), "--check", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let old_msg = old_body["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "PY001")
+        .unwrap()["message"]
+        .as_str()
+        .unwrap();
+    assert!(!old_msg.contains("updating codemap-lint"), "{old_msg}");
+    fs::remove_dir_all(old).unwrap();
+}
+
+#[test]
+fn mcp_python_nested_tools_and_enum_names() {
+    let tmp = tempfile_dir("mcp-py-nested-enum");
+    fs::write(
+        tmp.join("server.py"),
+        "from enum import Enum\nfrom mcp.server.mcpserver import MCPServer\n\n\
+         class GitTools(str, Enum):\n    STATUS = \"git_status\"\n\n\
+         def create_server():\n    server = MCPServer(\"demo\")\n\n    \
+         @server.tool(name=\"fetch\")\n    def do_fetch(url: str) -> str:\n        return url\n\n    \
+         @server.tool(name=GitTools.STATUS.value)\n    def status() -> str:\n        return \"ok\"\n\n    \
+         return server\n",
+    )
+    .unwrap();
+
+    let body: serde_json::Value = serde_json::from_slice(
+        &Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--find", "/mcp/tools/", "--kind", "route", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let paths: Vec<&str> = body["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"/mcp/tools/fetch"), "{body}");
+    assert!(paths.contains(&"/mcp/tools/git_status"), "{body}");
+
+    let outline = String::from_utf8(
+        Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--outline", "server.py"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(outline.contains("/mcp/tools/fetch") && outline.contains("/mcp/tools/git_status"), "{outline}");
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn mcp_fastmcp_ts_add_tool_and_add_resource() {
+    let tmp = tempfile_dir("mcp-fastmcp-ts");
+    fs::write(
+        tmp.join("server.ts"),
+        "import { FastMCP } from \"fastmcp\";\nconst server = new FastMCP({ name: \"demo\", version: \"1.0.0\" });\n\n\
+         server.addTool({\n  description: \"Greet someone\",\n  execute: async ({ name }) => `hi ${name}`,\n  name: \"greet\",\n});\n\n\
+         server.addResource({\n  async load() { return { text: \"ok\" }; },\n  name: \"App Logs\",\n  uri: \"file:///logs/app.log\",\n});\n",
+    )
+    .unwrap();
+
+    let body: serde_json::Value = serde_json::from_slice(
+        &Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--find", "/mcp/", "--kind", "route", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let paths: Vec<&str> = body["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"/mcp/tools/greet"), "{body}");
+    assert!(paths.contains(&"/mcp/resources/file:///logs/app.log"), "{body}");
+
+    let outline = String::from_utf8(
+        Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--outline", "server.ts"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(outline.contains("TOOL /mcp/tools/greet"), "{outline}");
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn trpc_cross_file_composition_and_router_record() {
+    let tmp = tempfile_dir("trpc-cross-file");
+    fs::create_dir_all(tmp.join("src/server/routers")).unwrap();
+    fs::create_dir_all(tmp.join("src/pages")).unwrap();
+    fs::write(
+        tmp.join("src/server/routers/post.ts"),
+        "import type { TRPCRouterRecord } from '@trpc/server';\nimport { publicProcedure } from '../trpc';\n\n\
+         export const postRouter = {\n  all: publicProcedure.query(() => []),\n  create: publicProcedure.mutation(() => ({ ok: true })),\n} satisfies TRPCRouterRecord;\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/server/routers/tag.ts"),
+        "import { createTRPCRouter, publicProcedure } from '../trpc';\n\n\
+         export const tagRouter = createTRPCRouter({\n  all: publicProcedure.query(() => []),\n});\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/server/routers/_app.ts"),
+        "import { createTRPCRouter, publicProcedure } from '../trpc';\n\
+         import { postRouter } from './post';\n\
+         import { tagRouter } from '~/server/routers/tag';\n\n\
+         export const appRouter = createTRPCRouter({\n  healthcheck: publicProcedure.query(() => 'ok'),\n  posts: postRouter,\n  tags: tagRouter,\n});\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/pages/index.tsx"),
+        "export const page = () => {\n  const a = trpc.posts.all.queryOptions();\n  const b = trpc.posts.create.mutationOptions();\n  const c = trpc.tags.all.useQuery();\n  return [a, b, c];\n};\n",
+    )
+    .unwrap();
+
+    let body: serde_json::Value = serde_json::from_slice(
+        &Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--find", "/trpc/", "--kind", "route", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let paths: Vec<&str> = body["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"/trpc/healthcheck"), "{body}");
+    assert!(paths.contains(&"/trpc/posts.all"), "{body}");
+    assert!(paths.contains(&"/trpc/posts.create"), "{body}");
+    assert!(paths.contains(&"/trpc/tags.all"), "{body}");
+    assert!(!paths.contains(&"/trpc/all"), "unprefixed child route leaked: {body}");
+
+    let chk = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(chk.status.code(), Some(0), "{}", String::from_utf8_lossy(&chk.stdout));
+
+    let outline = String::from_utf8(
+        Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--outline", "src/server/routers/post.ts"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(outline.contains("GET /trpc/posts.all") && outline.contains("POST /trpc/posts.create"), "{outline}");
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn sveltekit_outline_includes_route_paths() {
+    let tmp = tempfile_dir("sveltekit-outline");
+    fs::create_dir_all(tmp.join("src/routes/api/feedbacks")).unwrap();
+    fs::write(
+        tmp.join("src/routes/api/feedbacks/+server.ts"),
+        "export async function GET({ url }) { return new Response('ok'); }\n\
+         export async function POST({ request }) { return new Response('ok'); }\n",
+    )
+    .unwrap();
+
+    let outline = String::from_utf8(
+        Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--outline", "src/routes/api/feedbacks/+server.ts"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(outline.contains("GET /api/feedbacks") && outline.contains("POST /api/feedbacks"), "{outline}");
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn compatibility_ignores_sibling_go_modules_urls_and_parens_and_handles_line_comments() {
+    let tmp = tempfile_dir("compat-recheck");
+    fs::write(
+        tmp.join("go.mod"),
+        "module demo\n\ngo 1.24\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n\tgithub.com/gin-gonic/gin-swagger v2.0.0\n)\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("pyproject.toml"),
+        "[project]\nname = \"demo\"\nrequires-python = \">=3.11\"\ndependencies = [\n  \"fastapi @ https://example.com/fastapi-1.0.tar.gz\",\n  \"flask (<4.0.0)\",\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("package.json"),
+        "{\"dependencies\": {\"express\": \"npm:foo20@^4.0.0\", \"next\": \"^17.0.0 || ^15.0.0\"}}\n",
+    )
+    .unwrap();
+    // Line comment containing `/*` and Go raw string ending in backslash must not break masking.
+    fs::write(
+        tmp.join("routes.go"),
+        "package main\n\nimport \"github.com/gofiber/fiber/v3\"\n\n// matches /*\nvar p = `C:\\path\\`\nfunc f(app fiber.Router) {\n\tr := app.Group(\"/x\").UnknownChain(mw)\n\tr.Get(\"/real\", h)\n}\n",
+    )
+    .unwrap();
+
+    let doctor: serde_json::Value = serde_json::from_slice(
+        &Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--doctor", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let hints = doctor.get("version_hints").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    assert!(hints.is_empty(), "expected no false-positive version hints, got: {hints:?}");
+
+    let check: serde_json::Value = serde_json::from_slice(
+        &Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let diags = check["diagnostics"].as_array().cloned().unwrap_or_default();
+    assert!(
+        diags.iter().any(|d| d["code"] == "ROUTE001" && d["file"] == "routes.go"),
+        "expected ROUTE001 on routes.go despite `// /*` and raw string backslash, got: {diags:?}"
+    );
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn trpc_handles_leading_dot_router_quoted_keys_mixed_imports_generics_and_cycles() {
+    // Regression: `t.router({` at token index 2 previously underflowed `call_name_idx - 3`.
+    let tmp_panic = tempfile_dir("trpc-leading-dot");
+    fs::write(
+        tmp_panic.join("router.ts"),
+        "t.router({ ping: publicProcedure.query(() => 'ok') });\n",
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .args(["--root", tmp_panic.to_str().unwrap(), "--find", "/trpc/ping", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    fs::remove_dir_all(tmp_panic).unwrap();
+
+    let tmp = tempfile_dir("trpc-edge-cases");
+    fs::create_dir_all(tmp.join("src")).unwrap();
+    fs::write(
+        tmp.join("src/sub.ts"),
+        "import type { TRPCRouterRecord } from '@trpc/server';\n\
+         export default {};\n\
+         export const subRouter: Record<string, TRPCRouterRecord> = {\n\
+           \"hello-world\": publicProcedure.query(() => 'hi'),\n\
+         };\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/root.ts"),
+        "import { initTRPC } from '@trpc/server';\n\
+         import unusedDefault, { subRouter } from './sub';\n\
+         const t = initTRPC.create();\n\
+         export const appRouter = t.router({ sub: subRouter });\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/cycle.ts"),
+        "import { initTRPC } from '@trpc/server';\n\
+         const t = initTRPC.create();\n\
+         export const aRouter = t.router({ ping: publicProcedure.query(() => 'a'), b: bRouter });\n\
+         export const bRouter = t.router({ pong: publicProcedure.query(() => 'b'), a: aRouter });\n",
+    )
+    .unwrap();
+
+    let body: serde_json::Value = serde_json::from_slice(
+        &Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--find", "/trpc/", "--kind", "route", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let paths: Vec<&str> = body["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"/trpc/sub.hello-world"), "missing unquoted mixed-import generic route: {paths:?}");
+    assert!(paths.contains(&"/trpc/ping") || paths.contains(&"/trpc/b.pong"), "cyclic routers dropped: {paths:?}");
+    assert!(paths.iter().any(|p| p.ends_with("ping")), "missing ping from cyclic router: {paths:?}");
+    assert!(paths.iter().any(|p| p.ends_with("pong")), "missing pong from cyclic router: {paths:?}");
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn trpc_barrel_reexport_generic_call_and_shorthand_refs() {
+    let tmp = tempfile_dir("trpc-barrel-generic-shorthand");
+    fs::create_dir_all(tmp.join("src/routers")).unwrap();
+    fs::write(
+        tmp.join("src/routers/post.ts"),
+        "import { initTRPC } from '@trpc/server';\n\
+         const t = initTRPC.create();\n\
+         export const postRouter = t.router<AppContext>({\n\
+           list: t.procedure.query(() => []),\n\
+         });\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/routers/auth.ts"),
+        "import { initTRPC } from '@trpc/server';\n\
+         const t = initTRPC.create();\n\
+         export const authRouter = t.router({\n\
+           me: t.procedure.query(() => ({})),\n\
+         });\n",
+    )
+    .unwrap();
+    // Barrel file with no router keyword: mixes `export *` and aliased named re-export.
+    fs::write(
+        tmp.join("src/routers/index.ts"),
+        "export * from './post';\n\
+         export { authRouter as sessionRouter } from './auth';\n",
+    )
+    .unwrap();
+    // Root mounts via barrel import, generic router call, and shorthand property.
+    fs::write(
+        tmp.join("src/root.ts"),
+        "import { initTRPC } from '@trpc/server';\n\
+         import { postRouter, sessionRouter } from './routers';\n\
+         const t = initTRPC.create();\n\
+         export const appRouter = t.router<AppContext>({\n\
+           postRouter,\n\
+           session: sessionRouter,\n\
+         });\n",
+    )
+    .unwrap();
+
+    let body: serde_json::Value = serde_json::from_slice(
+        &Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--find", "/trpc/", "--kind", "route", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let paths: Vec<&str> = body["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"/trpc/postRouter.list"), "missing barrel+generic+shorthand route: {paths:?}");
+    assert!(paths.contains(&"/trpc/session.me"), "missing aliased barrel route: {paths:?}");
+    assert!(!paths.contains(&"/trpc/list"), "mounted postRouter leaked at root: {paths:?}");
+    assert!(!paths.contains(&"/trpc/me"), "mounted authRouter leaked at root: {paths:?}");
+
+    let outline = String::from_utf8(
+        Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--outline", "src/routers/post.ts"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(outline.contains("/trpc/postRouter.list"), "outline missing generic router route: {outline}");
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn flask_resolves_blueprint_imports_inside_if_and_try_blocks() {
+    let tmp = tempfile_dir("flask-nested-block-imports");
+    fs::create_dir_all(tmp.join("app/admin")).unwrap();
+    fs::create_dir_all(tmp.join("app/beta")).unwrap();
+    fs::write(
+        tmp.join("app/__init__.py"),
+        "from flask import Flask\n\n"
+            .to_string()
+            + "def create_app(cfg):\n"
+            + "    app = Flask(__name__)\n"
+            + "    if cfg.get('ENABLE_ADMIN'):\n"
+            + "        from .admin import admin_bp\n"
+            + "        app.register_blueprint(admin_bp, url_prefix='/admin')\n"
+            + "    try:\n"
+            + "        from .beta import beta_bp\n"
+            + "        app.register_blueprint(beta_bp, url_prefix='/beta')\n"
+            + "    except ImportError:\n"
+            + "        pass\n"
+            + "    return app\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("app/admin/__init__.py"),
+        "from flask import Blueprint\n\n"
+            .to_string()
+            + "admin_bp = Blueprint('admin', __name__)\n\n"
+            + "@admin_bp.route('/users')\n"
+            + "def list_users():\n"
+            + "    return []\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("app/beta/__init__.py"),
+        "from flask import Blueprint\n\n"
+            .to_string()
+            + "beta_bp = Blueprint('beta', __name__)\n\n"
+            + "@beta_bp.get('/flags')\n"
+            + "def list_flags():\n"
+            + "    return []\n",
+    )
+    .unwrap();
+
+    let body: serde_json::Value = serde_json::from_slice(
+        &Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--find", "/admin/users", "--kind", "route", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        body["routes"].as_array().is_some_and(|a| a.iter().any(|r| r["path"] == "/admin/users")),
+        "expected /admin/users from if-block import: {body}"
+    );
+    let beta: serde_json::Value = serde_json::from_slice(
+        &Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--find", "/beta/flags", "--kind", "route", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        beta["routes"].as_array().is_some_and(|a| a.iter().any(|r| r["path"] == "/beta/flags")),
+        "expected /beta/flags from try-block import: {beta}"
+    );
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn mcp_python_outline_includes_nested_tool_routes() {
+    let tmp = tempfile_dir("mcp-py-nested-outline");
+    fs::write(
+        tmp.join("server.py"),
+        "from mcp.server.fastmcp import FastMCP\n\n"
+            .to_string()
+            + "def create_server():\n"
+            + "    mcp = FastMCP('demo')\n\n"
+            + "    @mcp.tool(name='nested_ping')\n"
+            + "    def ping() -> str:\n"
+            + "        return 'pong'\n\n"
+            + "    return mcp\n",
+    )
+    .unwrap();
+    let outline = String::from_utf8(
+        Command::new(bin())
+            .args(["--root", tmp.to_str().unwrap(), "--outline", "server.py"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(outline.contains("TOOL /mcp/tools/nested_ping"), "outline missing nested MCP tool: {outline}");
+    fs::remove_dir_all(tmp).unwrap();
+}

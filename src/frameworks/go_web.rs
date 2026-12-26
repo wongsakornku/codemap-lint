@@ -543,7 +543,10 @@ impl GoWebFile {
                         })
                     });
                 }
-                Some(Binding::Router(router)) if method == "With" && router.framework == "chi" => {
+                Some(Binding::Router(router))
+                    if (method == "With" && router.framework == "chi")
+                        || (method == "Use" && router.framework == "fiber") =>
+                {
                     value = Some(Binding::Router(router));
                 }
                 _ => value = None,

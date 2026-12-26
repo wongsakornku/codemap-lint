@@ -1,0 +1,641 @@
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use crate::cache::FileCache;
+use crate::discovery::rel_path;
+use crate::frameworks::common::{file_name, posix_dirname};
+use crate::models::{Diagnostic, DiscoveredFiles, LayerFacts};
+
+const MAX_TESTED_PYTHON: (u32, u32) = (3, 13);
+const MAX_TESTED_GO: (u32, u32) = (1, 27);
+
+fn py_route_dec_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?m)^[ \t]*@[\w.]+\.(?:route|get|post|put|patch|delete)\s*\(\s*["']/"#).unwrap()
+    })
+}
+
+fn go_route_call_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?m)^[ \t]*[\w.]+\.(?:Get|Post|Put|Patch|Delete|Head|Options|All|GET|POST|PUT|PATCH|DELETE|Any|Handle|HandleFunc)\s*\(\s*["`]/"#,
+        )
+        .unwrap()
+    })
+}
+
+fn js_route_call_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?m)^[ \t]*(?:app|router|server|fastify|api|r)\s*\.\s*(?:get|post|put|patch|delete|all)\s*\(\s*['"`]/"#,
+        )
+        .unwrap()
+    })
+}
+
+fn js_fw_import_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?:from|require\s*\()\s*['"](?:express|fastify|hono|koa|@koa/router)(?:/[^'"]*)?['"]"#)
+            .unwrap()
+    })
+}
+
+fn version_pair_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(\d+)(?:\.(\d+))?").unwrap())
+}
+
+fn mask_block_comments(text: &str, allow_backtick_escape: bool) -> std::borrow::Cow<'_, str> {
+    if !text.contains("/*") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_block = false;
+    let mut in_line = false;
+    let mut quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_block {
+            if i + 1 < bytes.len() && b == b'*' && bytes[i + 1] == b'/' {
+                in_block = false;
+                out.extend_from_slice(b"  ");
+                i += 2;
+            } else {
+                out.push(if b == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+        } else if in_line {
+            out.push(b);
+            if b == b'\n' {
+                in_line = false;
+            }
+            i += 1;
+        } else if quote != 0 {
+            out.push(b);
+            if b == b'\\' && (quote != b'`' || allow_backtick_escape) && i + 1 < bytes.len() {
+                out.push(bytes[i + 1]);
+                i += 2;
+            } else {
+                if b == quote || (b == b'\n' && quote != b'`') {
+                    quote = 0;
+                }
+                i += 1;
+            }
+        } else if matches!(b, b'"' | b'\'' | b'`') {
+            quote = b;
+            out.push(b);
+            i += 1;
+        } else if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+            in_line = true;
+            out.extend_from_slice(b"//");
+            i += 2;
+        } else if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+            in_block = true;
+            out.extend_from_slice(b"  ");
+            i += 2;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn first_match_line(text: &str, start_byte: usize) -> usize {
+    text[..start_byte].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+fn is_test_like_js(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.contains("/__tests__/")
+        || lower.starts_with("__tests__/")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".spec.js")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".test.mjs")
+        || lower.ends_with(".spec.mjs")
+        || lower.ends_with(".test.mts")
+        || lower.ends_with(".spec.mts")
+}
+
+fn has_go_framework_import(text: &str) -> bool {
+    text.contains("github.com/gin-gonic/gin")
+        || text.contains("github.com/labstack/echo")
+        || text.contains("github.com/go-chi/chi")
+        || text.contains("github.com/gofiber/fiber")
+}
+
+pub fn silent_miss_route_diagnostics(
+    discovered: &DiscoveredFiles,
+    root: &Path,
+    cache: &mut FileCache,
+    facts: &LayerFacts,
+    py_frameworks_detected: bool,
+) -> Vec<Diagnostic> {
+    let route_files: HashSet<&str> = facts.routes.iter().map(|r| r.file.as_str()).collect();
+    let py_syntax_failed: HashSet<&str> = facts
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "PY001")
+        .map(|d| d.file.as_str())
+        .collect();
+    let mut out = Vec::new();
+
+    if py_frameworks_detected {
+        for fp in &discovered.py_files {
+            let rel = rel_path(fp, root);
+            if route_files.contains(rel.as_str()) || py_syntax_failed.contains(rel.as_str()) {
+                continue;
+            }
+            let text = cache.text_ref(fp);
+            if !text.contains('@')
+                || ![".route", ".get", ".post", ".put", ".patch", ".delete"]
+                    .iter()
+                    .any(|kw| text.contains(kw))
+            {
+                continue;
+            }
+            if let Some(m) = py_route_dec_re().find(text) {
+                let mut d = Diagnostic::new(
+                    "ROUTE001",
+                    "warning",
+                    "route-like decorator found but 0 routes extracted; pattern may be unsupported — verify this file or check for a newer codemap-lint",
+                );
+                d.file = rel;
+                d.line = first_match_line(text, m.start());
+                d.producer = "compatibility".into();
+                out.push(d);
+            }
+        }
+    }
+
+    for fp in &discovered.go_files {
+        let rel = rel_path(fp, root);
+        if rel.ends_with("_test.go") || route_files.contains(rel.as_str()) {
+            continue;
+        }
+        let text = cache.text_ref(fp);
+        if !has_go_framework_import(text) {
+            continue;
+        }
+        let scan = mask_block_comments(text, false);
+        if let Some(m) = go_route_call_re().find(&scan) {
+            let mut d = Diagnostic::new(
+                "ROUTE001",
+                "warning",
+                "Go router call found but 0 routes extracted; routing pattern may be unsupported — verify this file or check for a newer codemap-lint",
+            );
+            d.file = rel;
+            d.line = first_match_line(&scan, m.start());
+            d.producer = "compatibility".into();
+            out.push(d);
+        }
+    }
+
+    for fp in discovered
+        .js_non_vendor_files
+        .iter()
+        .chain(discovered.ts_files.iter())
+    {
+        let rel = rel_path(fp, root);
+        if is_test_like_js(&rel) || route_files.contains(rel.as_str()) {
+            continue;
+        }
+        let text = cache.text_ref(fp);
+        if !js_fw_import_re().is_match(text) {
+            continue;
+        }
+        let scan = mask_block_comments(text, true);
+        if let Some(m) = js_route_call_re().find(&scan) {
+            let mut d = Diagnostic::new(
+                "ROUTE001",
+                "warning",
+                "JS/TS route call found but 0 routes extracted; routing pattern may be unsupported — verify this file or check for a newer codemap-lint",
+            );
+            d.file = rel;
+            d.line = first_match_line(&scan, m.start());
+            d.producer = "compatibility".into();
+            out.push(d);
+        }
+    }
+
+    out
+}
+
+fn parse_lower_bound_version(spec: &str) -> Option<(u32, u32)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed == "*"
+        || trimmed.eq_ignore_ascii_case("latest")
+        || trimmed.starts_with("workspace:")
+        || trimmed.starts_with("file:")
+        || trimmed.starts_with("link:")
+        || trimmed.starts_with("npm:")
+        || trimmed.starts_with("git+")
+        || trimmed.starts_with("git://")
+        || trimmed.starts_with("github:")
+        || trimmed.starts_with("gitlab:")
+        || trimmed.starts_with("bitbucket:")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with('@')
+    {
+        return None;
+    }
+    // For OR ranges (e.g. "^17.0.0 || ^15.0.0"), take the lowest alternative bound.
+    if trimmed.contains("||") {
+        return trimmed
+            .split("||")
+            .filter_map(parse_lower_bound_version)
+            .min();
+    }
+    // Evaluate comma/space-separated constraints (e.g. ">=3.11,<3.15" -> 3.11).
+    let mut best: Option<(u32, u32)> = None;
+    for part in trimmed.split([',', ';']) {
+        let p = part.trim().trim_matches(['(', ')']).trim();
+        if p.starts_with('<') || p.starts_with("!=") {
+            continue;
+        }
+        let rest = p
+            .trim_start_matches(">=")
+            .trim_start_matches("==")
+            .trim_start_matches("~=")
+            .trim_start_matches('>')
+            .trim_start_matches('^')
+            .trim_start_matches('~')
+            .trim_start_matches('=')
+            .trim_start_matches('v')
+            .trim();
+        if let Some(caps) = version_pair_re().captures(rest) {
+            let major: u32 = caps.get(1)?.as_str().parse().ok()?;
+            let minor: u32 = caps
+                .get(2)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
+            let pair = if p.starts_with('>') && !p.starts_with(">=") {
+                (major, minor.saturating_add(1))
+            } else {
+                (major, minor)
+            };
+            if best.is_none_or(|b| pair > b) {
+                best = Some(pair);
+            }
+        }
+    }
+    best
+}
+
+fn push_hint(
+    hints: &mut Vec<Value>,
+    diags: &mut Vec<Diagnostic>,
+    manifest: &str,
+    ecosystem: &str,
+    package: &str,
+    declared: &str,
+    tested_max: &str,
+) {
+    let message = format!(
+        "{package} ({declared}) is newer than tested max {tested_max}; syntax or APIs may not be fully supported — consider updating codemap-lint"
+    );
+    hints.push(json!({
+        "ecosystem": ecosystem,
+        "package": package,
+        "declared": declared,
+        "tested_max": tested_max,
+        "manifest": manifest,
+        "severity": "warning",
+        "message": message,
+    }));
+    let mut d = Diagnostic::new("VER001", "warning", message);
+    d.file = manifest.to_string();
+    d.producer = "compatibility".into();
+    diags.push(d);
+}
+
+fn parse_pep508_dep(dep: &str) -> Option<(String, String)> {
+    let main = dep.split(';').next()?.trim();
+    let idx = main
+        .find(['>', '<', '=', '~', '!', '[', ' '])
+        .unwrap_or(main.len());
+    let name = main[..idx].trim().to_ascii_lowercase().replace('_', "-");
+    let rest = main[idx..].trim();
+    let spec = if rest.starts_with('[') {
+        rest.find(']').map(|end| rest[end + 1..].trim()).unwrap_or("")
+    } else {
+        rest
+    };
+    if name.is_empty() || spec.is_empty() {
+        return None;
+    }
+    Some((name, spec.to_string()))
+}
+
+fn check_pyproject(
+    rel: &str,
+    text: &str,
+    hints: &mut Vec<Value>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let Ok(val) = toml::from_str::<toml::Value>(text) else {
+        return;
+    };
+    let mut reported_python = false;
+    if let Some(req_py) = val
+        .get("project")
+        .and_then(|p| p.get("requires-python"))
+        .and_then(|v| v.as_str())
+        && let Some(ver) = parse_lower_bound_version(req_py)
+        && ver > MAX_TESTED_PYTHON
+    {
+        reported_python = true;
+        push_hint(
+            hints,
+            diags,
+            rel,
+            "python",
+            "python",
+            req_py,
+            &format!("{}.{}", MAX_TESTED_PYTHON.0, MAX_TESTED_PYTHON.1),
+        );
+    }
+
+    let check_py_dep = |name: &str, spec: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>| {
+        let Some((major, _)) = parse_lower_bound_version(spec) else {
+            return;
+        };
+        let (max_major, tested_label) = match name {
+            "fastapi" => (0, "0.x"),
+            "flask" => (3, "3.x"),
+            "django" => (5, "5.x"),
+            _ => return,
+        };
+        if major > max_major {
+            push_hint(hints, diags, rel, "python", name, spec, tested_label);
+        }
+    };
+
+    if let Some(deps) = val
+        .get("project")
+        .and_then(|p| p.get("dependencies"))
+        .and_then(|v| v.as_array())
+    {
+        for dep in deps.iter().filter_map(|d| d.as_str()) {
+            if let Some((name, spec)) = parse_pep508_dep(dep) {
+                check_py_dep(&name, &spec, hints, diags);
+            }
+        }
+    }
+    if let Some(groups) = val
+        .get("project")
+        .and_then(|p| p.get("optional-dependencies"))
+        .and_then(|v| v.as_table())
+    {
+        for list in groups.values().filter_map(|v| v.as_array()) {
+            for dep in list.iter().filter_map(|d| d.as_str()) {
+                if let Some((name, spec)) = parse_pep508_dep(dep) {
+                    check_py_dep(&name, &spec, hints, diags);
+                }
+            }
+        }
+    }
+    if let Some(poetry_deps) = val
+        .get("tool")
+        .and_then(|t| t.get("poetry"))
+        .and_then(|p| p.get("dependencies"))
+        .and_then(|v| v.as_table())
+    {
+        for (name, spec_val) in poetry_deps {
+            let spec = spec_val
+                .as_str()
+                .or_else(|| spec_val.get("version").and_then(|v| v.as_str()));
+            let Some(spec) = spec else { continue };
+            let norm = name.to_ascii_lowercase().replace('_', "-");
+            if norm == "python" {
+                if !reported_python
+                    && let Some(ver) = parse_lower_bound_version(spec)
+                    && ver > MAX_TESTED_PYTHON
+                {
+                    reported_python = true;
+                    push_hint(
+                        hints,
+                        diags,
+                        rel,
+                        "python",
+                        "python",
+                        spec,
+                        &format!("{}.{}", MAX_TESTED_PYTHON.0, MAX_TESTED_PYTHON.1),
+                    );
+                }
+            } else {
+                check_py_dep(&norm, spec, hints, diags);
+            }
+        }
+    }
+}
+
+fn is_go_module(module: &str, base: &str) -> bool {
+    module == base
+        || module
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with("/v"))
+}
+
+fn check_go_mod(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>) {
+    let mut in_require = false;
+    for raw in text.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("go ")
+            && let Some(ver) = parse_lower_bound_version(rest)
+            && ver > MAX_TESTED_GO
+        {
+            push_hint(
+                hints,
+                diags,
+                rel,
+                "go",
+                "go",
+                rest.trim(),
+                &format!("{}.{}", MAX_TESTED_GO.0, MAX_TESTED_GO.1),
+            );
+            continue;
+        }
+        if line == "require (" {
+            in_require = true;
+            continue;
+        }
+        if in_require && line == ")" {
+            in_require = false;
+            continue;
+        }
+        let req_line = if in_require {
+            line
+        } else if let Some(rest) = line.strip_prefix("require ") {
+            rest.trim()
+        } else {
+            continue;
+        };
+        if raw.contains("// indirect") {
+            continue;
+        }
+        let mut parts = req_line.split_whitespace();
+        let (Some(module), Some(version)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some((major, _)) = parse_lower_bound_version(version) else {
+            continue;
+        };
+        let (pkg, max_major, tested_label) = if is_go_module(module, "github.com/gofiber/fiber") {
+            ("github.com/gofiber/fiber", 3, "v3.x")
+        } else if is_go_module(module, "github.com/gin-gonic/gin") {
+            ("github.com/gin-gonic/gin", 1, "v1.x")
+        } else if is_go_module(module, "github.com/labstack/echo") {
+            ("github.com/labstack/echo", 4, "v4.x")
+        } else if is_go_module(module, "github.com/go-chi/chi") {
+            ("github.com/go-chi/chi", 5, "v5.x")
+        } else {
+            continue;
+        };
+        if major > max_major {
+            push_hint(hints, diags, rel, "go", pkg, version, tested_label);
+        }
+    }
+}
+
+fn check_package_json(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>) {
+    let Ok(val) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    for section in ["dependencies", "devDependencies"] {
+        let Some(obj) = val.get(section).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (name, spec_val) in obj {
+            let Some(spec) = spec_val.as_str() else {
+                continue;
+            };
+            let Some((major, _)) = parse_lower_bound_version(spec) else {
+                continue;
+            };
+            let (max_major, tested_label) = match name.as_str() {
+                "express" => (5, "5.x"),
+                "fastify" => (5, "5.x"),
+                "hono" => (4, "4.x"),
+                "next" => (16, "16.x"),
+                "@sveltejs/kit" => (2, "2.x"),
+                "@trpc/server" => (11, "11.x"),
+                "@tanstack/react-start" => (1, "1.x"),
+                _ => continue,
+            };
+            if major > max_major {
+                push_hint(hints, diags, rel, "node", name, spec, tested_label);
+            }
+        }
+    }
+}
+
+fn pyproject_newer_python(text: &str) -> Option<String> {
+    let val = toml::from_str::<toml::Value>(text).ok()?;
+    if let Some(req_py) = val
+        .get("project")
+        .and_then(|p| p.get("requires-python"))
+        .and_then(|v| v.as_str())
+        && let Some(ver) = parse_lower_bound_version(req_py)
+        && ver > MAX_TESTED_PYTHON
+    {
+        return Some(req_py.to_string());
+    }
+    if let Some(spec) = val
+        .get("tool")
+        .and_then(|t| t.get("poetry"))
+        .and_then(|p| p.get("dependencies"))
+        .and_then(|d| d.get("python"))
+        .and_then(|v| v.as_str().or_else(|| v.get("version").and_then(|s| s.as_str())))
+        && let Some(ver) = parse_lower_bound_version(spec)
+        && ver > MAX_TESTED_PYTHON
+    {
+        return Some(spec.to_string());
+    }
+    None
+}
+
+pub fn enrich_py001_diagnostics(
+    discovered: &DiscoveredFiles,
+    root: &Path,
+    cache: &mut FileCache,
+    diagnostics: &mut [Diagnostic],
+) {
+    if !diagnostics
+        .iter()
+        .any(|d| d.code == "PY001" && !d.message.contains("requires Python "))
+    {
+        return;
+    }
+    let mut manifests: Vec<(String, String, String)> = Vec::new();
+    for fp in &discovered.all_files {
+        if file_name(fp) != "pyproject.toml" {
+            continue;
+        }
+        let text = cache.read_text(fp);
+        if let Some(declared) = pyproject_newer_python(&text) {
+            let rel = rel_path(fp, root);
+            let dir = posix_dirname(&rel).to_string();
+            manifests.push((dir, rel, declared));
+        }
+    }
+    if manifests.is_empty() {
+        return;
+    }
+    let tested = format!("{}.{}", MAX_TESTED_PYTHON.0, MAX_TESTED_PYTHON.1);
+    for diag in diagnostics.iter_mut() {
+        if diag.code != "PY001" || diag.message.contains("requires Python ") {
+            continue;
+        }
+        let best = manifests
+            .iter()
+            .filter(|(dir, _, _)| dir.is_empty() || diag.file.starts_with(&format!("{dir}/")))
+            .max_by_key(|(dir, _, _)| dir.len());
+        if let Some((_, manifest_rel, declared)) = best {
+            diag.message = format!(
+                "{} — {manifest_rel} requires Python {declared} (tested max {tested}); consider updating codemap-lint or inspecting this file directly",
+                diag.message
+            );
+        }
+    }
+}
+
+pub fn check_manifest_versions(
+    discovered: &DiscoveredFiles,
+    root: &Path,
+    cache: &mut FileCache,
+) -> (Vec<Value>, Vec<Diagnostic>) {
+    let mut hints = Vec::new();
+    let mut diags = Vec::new();
+    for fp in &discovered.all_files {
+        let name = file_name(fp);
+        if !matches!(name, "pyproject.toml" | "go.mod" | "package.json") {
+            continue;
+        }
+        let rel = rel_path(fp, root);
+        let text = cache.read_text(fp);
+        match name {
+            "pyproject.toml" => check_pyproject(&rel, &text, &mut hints, &mut diags),
+            "go.mod" => check_go_mod(&rel, &text, &mut hints, &mut diags),
+            "package.json" => check_package_json(&rel, &text, &mut hints, &mut diags),
+            _ => {}
+        }
+    }
+    (hints, diags)
+}
