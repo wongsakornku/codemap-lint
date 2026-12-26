@@ -1166,6 +1166,111 @@ pub fn format_diff(res: &Value) -> String {
     lines.join("\n")
 }
 
+pub fn format_pr_summary(res: &Value) -> String {
+    if let Some(err) = res.get("error").and_then(Value::as_str) {
+        return format!("## codemap-lint PR Summary\n\nError: {err}");
+    }
+    let changed = arr(res, "changed_files");
+    let routes = arr(res, "routes_in_changed");
+    let err_count = res.get("wiring_error_count").and_then(Value::as_u64).unwrap_or(0);
+    let mut lines = vec![
+        "## codemap-lint PR Summary".to_string(),
+        String::new(),
+        format!(
+            "- **Changed files:** {} | **Impacted routes:** {} | **Wiring errors:** {}",
+            changed.len(),
+            routes.len(),
+            err_count
+        ),
+        String::new(),
+        "### Impacted Routes".to_string(),
+    ];
+    if routes.is_empty() {
+        lines.push("None detected.".to_string());
+    } else {
+        lines.push("| Method | Path | Location | Handler |".to_string());
+        lines.push("| --- | --- | --- | --- |".to_string());
+        for r in routes {
+            let method = r["method"].as_str().unwrap_or("");
+            let path = r["path"].as_str().unwrap_or("");
+            let loc = format!("{}:{}", r["file"].as_str().unwrap_or(""), r["line"].as_u64().unwrap_or(0));
+            let handler = r["handler"].as_str().unwrap_or("-");
+            lines.push(format!("| `{method}` | `{path}` | `{loc}` | `{handler}` |"));
+        }
+    }
+    lines.push(String::new());
+    lines.push("### Wiring Errors".to_string());
+    let mut err_lines = Vec::new();
+    if let Some(errs) = res.get("wiring_errors").and_then(Value::as_object) {
+        for f in arr(&Value::Object(errs.clone()), "unmapped_fetches") {
+            err_lines.push(format!(
+                "- **Unmapped request:** `{}` at `{}:{}`",
+                f["raw"].as_str().unwrap_or(""),
+                f["file"].as_str().unwrap_or(""),
+                f["line"].as_u64().unwrap_or(0)
+            ));
+        }
+        for f in arr(&Value::Object(errs.clone()), "method_mismatches") {
+            let allowed = arr(f, "allowed").iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+            err_lines.push(format!(
+                "- **Method mismatch:** `{} {}` (allowed: `{allowed}`) at `{}:{}`",
+                f["method"].as_str().unwrap_or(""),
+                f["raw"].as_str().unwrap_or(""),
+                f["file"].as_str().unwrap_or(""),
+                f["line"].as_u64().unwrap_or(0)
+            ));
+        }
+        for f in arr(&Value::Object(errs.clone()), "cross_port_fetches") {
+            err_lines.push(format!(
+                "- **Cross-service request:** `{}` (served on `{}`) at `{}:{}`",
+                f["raw"].as_str().unwrap_or(""),
+                f["target_server"].as_str().unwrap_or(""),
+                f["file"].as_str().unwrap_or(""),
+                f["line"].as_u64().unwrap_or(0)
+            ));
+        }
+        if let Some(map) = errs.get("missing_onclick_handlers").and_then(Value::as_object) {
+            for (name, locs) in map {
+                err_lines.push(format!(
+                    "- **Missing handler:** `{name}` at `{}`",
+                    format_locs(locs.as_array().map(Vec::as_slice).unwrap_or(&[]))
+                ));
+            }
+        }
+        if let Some(map) = errs.get("missing_dom_ids").and_then(Value::as_object) {
+            for (el, locs) in map {
+                err_lines.push(format!(
+                    "- **Missing DOM ID:** `#{el}` at `{}`",
+                    format_locs(locs.as_array().map(Vec::as_slice).unwrap_or(&[]))
+                ));
+            }
+        }
+    }
+    if err_lines.is_empty() {
+        lines.push("None detected.".to_string());
+    } else {
+        lines.extend(err_lines);
+    }
+    let unprotected = arr(res, "unprotected_route_warnings");
+    if !unprotected.is_empty() {
+        lines.push(String::new());
+        lines.push("### Unprotected Mutating Routes (Heuristic)".to_string());
+        lines.push("| Method | Path | Location | Handler | Note |".to_string());
+        lines.push("| --- | --- | --- | --- | --- |".to_string());
+        for w in unprotected {
+            let method = w["method"].as_str().unwrap_or("");
+            let path = w["path"].as_str().unwrap_or("");
+            let loc = format!("{}:{}", w["file"].as_str().unwrap_or(""), w["line"].as_u64().unwrap_or(0));
+            let handler = w["handler"].as_str().unwrap_or("-");
+            let reason = w["reason"].as_str().unwrap_or("");
+            lines.push(format!("| `{method}` | `{path}` | `{loc}` | `{handler}` | {reason} |"));
+        }
+    }
+    lines.push(String::new());
+    lines.push(format_coverage_line(res.get("scan_coverage")));
+    lines.join("\n")
+}
+
 pub fn format_doctor(res: &Value) -> String {
     let files = res.get("files").cloned().unwrap_or(Value::Null);
     let mut lines = vec![

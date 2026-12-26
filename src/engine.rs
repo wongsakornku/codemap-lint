@@ -1405,6 +1405,80 @@ impl CodeMapEngine {
         result
     }
 
+    pub fn pr_summary(&mut self, git_ref: &str, min_confidence: &str, limit: usize) -> Value {
+        let mut result = self.diff(git_ref, min_confidence, limit);
+        if result.get("error").is_some() {
+            return result;
+        }
+        const MUTATING: &[&str] = &["POST", "PUT", "PATCH", "DELETE"];
+        const AUTH_HINTS: &[&str] = &[
+            "auth",
+            "login_required",
+            "permission",
+            "jwt",
+            "depends(",
+            "preauthorize",
+            "secured",
+            "rolesallowed",
+            "middleware",
+            "bearer",
+            "verify_token",
+            "current_user",
+            "require_auth",
+            "authenticate",
+            "guard",
+            "csrf",
+        ];
+        let mut warnings = Vec::new();
+        if let Some(routes) = result.get("routes_in_changed").and_then(Value::as_array) {
+            for r in routes {
+                let method = r.get("method").and_then(Value::as_str).unwrap_or("");
+                let is_mutating = method
+                    .split(',')
+                    .any(|m| MUTATING.contains(&m.trim().to_ascii_uppercase().as_str()));
+                if !is_mutating {
+                    continue;
+                }
+                let file = r.get("file").and_then(Value::as_str).unwrap_or("");
+                let line = r.get("line").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let path = r.get("path").and_then(Value::as_str).unwrap_or("");
+                let handler = r.get("handler").and_then(Value::as_str).unwrap_or("");
+                let abs = self.root.join(file);
+                if !abs.is_file() {
+                    continue;
+                }
+                let lines = self.cache.read_lines(&abs.to_string_lossy());
+                let top_end = lines.len().min(40);
+                let win_start = line.saturating_sub(16);
+                let win_end = (line + 15).min(lines.len());
+                let has_auth_hint = lines[..top_end]
+                    .iter()
+                    .chain(lines[win_start..win_end].iter())
+                    .any(|l| {
+                        let lower = l.to_ascii_lowercase();
+                        AUTH_HINTS.iter().any(|h| lower.contains(h))
+                    });
+                if !has_auth_hint {
+                    let mut entry = json!({
+                        "method": method,
+                        "path": path,
+                        "file": file,
+                        "line": line,
+                        "reason": "mutating route without detected auth/middleware hint",
+                    });
+                    if !handler.is_empty() {
+                        entry["handler"] = json!(handler);
+                    }
+                    warnings.push(entry);
+                }
+            }
+        }
+        if !warnings.is_empty() {
+            result["unprotected_route_warnings"] = json!(warnings);
+        }
+        result
+    }
+
     pub fn doctor(&mut self) -> Value {
         self.cache.clear();
         let discovered = self.discover();

@@ -4398,3 +4398,56 @@ fn mcp_lean_exposes_five_core_tools_and_rejects_flag_without_mcp() {
     let _ = child.wait();
     fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn pr_summary_reports_routes_wiring_errors_and_unprotected_mutating_routes() {
+    let tmp = tempfile_dir("pr-summary");
+    fs::create_dir_all(tmp.join("templates")).unwrap();
+    fs::write(
+        tmp.join("app.py"),
+        "from fastapi import FastAPI\napp = FastAPI()\n\n@app.post('/api/orders')\ndef create_order():\n    return {'ok': True}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("templates/orders.html"),
+        "<button hx-post=\"/api/orders\">Create</button>\n",
+    )
+    .unwrap();
+    git_cmd(&tmp, &["init"]);
+    git_cmd(&tmp, &["add", "."]);
+    git_cmd(&tmp, &["commit", "-m", "Initial"]);
+
+    // Change POST -> GET (breaks HTMX caller) and add an unprotected DELETE route.
+    fs::write(
+        tmp.join("app.py"),
+        "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/api/orders')\ndef create_order():\n    return {'ok': True}\n\n@app.delete('/api/admin/reset')\ndef reset_admin():\n    return {'reset': True}\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--diff", "HEAD", "--pr-summary", "--strict"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let md = String::from_utf8(out.stdout).unwrap();
+    assert!(md.contains("## codemap-lint PR Summary"), "missing header: {md}");
+    assert!(md.contains("### Impacted Routes"), "missing routes section: {md}");
+    assert!(md.contains("/api/orders"), "missing /api/orders: {md}");
+    assert!(md.contains("### Wiring Errors"), "missing wiring errors section: {md}");
+    assert!(md.contains("Method mismatch"), "missing method mismatch: {md}");
+    assert!(md.contains("### Unprotected Mutating Routes (Heuristic)"), "missing unprotected section: {md}");
+    assert!(md.contains("/api/admin/reset"), "missing unprotected route: {md}");
+
+    let json_out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--diff", "HEAD", "--pr-summary", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert!(
+        body["unprotected_route_warnings"].as_array().is_some_and(|a| a.iter().any(|w| w["path"] == "/api/admin/reset")),
+        "missing unprotected_route_warnings in JSON: {body}"
+    );
+
+    fs::remove_dir_all(tmp).unwrap();
+}

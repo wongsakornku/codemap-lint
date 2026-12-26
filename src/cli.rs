@@ -10,7 +10,7 @@ use crate::constants::{ERROR_KEYS, INFO_KEYS, VERSION};
 use crate::diff_scope::DiffScope;
 use crate::discovery::{find_project_root, unsafe_auto_root_reason};
 use crate::engine::CodeMapEngine;
-use crate::formatters::{format_budget_outline, format_check, format_check_docs, format_compact_check, format_compact_outline, format_diff, format_doctor, format_find_with_options, format_json, format_outline, format_sql, format_trace_with_depth, outline_fits};
+use crate::formatters::{format_budget_outline, format_check, format_check_docs, format_compact_check, format_compact_outline, format_diff, format_doctor, format_find_with_options, format_json, format_outline, format_pr_summary, format_sql, format_trace_with_depth, outline_fits};
 use crate::hotspots::{GitDiffOutcome, git_diff_files};
 use crate::models::ProjectConfig;
 use crate::sarif::{build_baseline_toml, format_sarif_check, format_sarif_check_docs};
@@ -107,6 +107,9 @@ pub struct Args {
     strict: bool,
     #[arg(short = 'q', long)]
     errors_only: bool,
+    /// Emit a Markdown PR summary of changed routes, wiring errors, and unprotected mutating routes
+    #[arg(long)]
+    pr_summary: bool,
     #[arg(long = "json", overrides_with = "as_json")]
     as_json: bool,
     /// Output format (text, json, or sarif for --check / --check-docs)
@@ -223,7 +226,7 @@ fn run_main() -> i32 {
     let mcp = matches!(args.command, Some(Command::Mcp));
     if mcp && (args.explain_config || args.doctor || !args.outline.is_empty() || args.sql.is_some()
         || !args.find.is_empty() || !args.trace.is_empty() || args.check || args.diff.is_some()
-        || args.check_docs.is_some() || args.as_json || args.format.is_some() || args.baseline.is_some()
+        || args.pr_summary || args.check_docs.is_some() || args.as_json || args.format.is_some() || args.baseline.is_some()
         || args.generate_baseline.is_some() || args.full || args.compact || args.budget.is_some()
         || args.hotspots || args.strict
         || args.errors_only || args.exact || args.case_sensitive || !args.path.is_empty()
@@ -243,7 +246,7 @@ fn run_main() -> i32 {
     let is_sarif = output_format == OutputFormat::Sarif;
     let unsupported_sarif_mode = args.explain_config || args.doctor || !args.outline.is_empty()
         || args.sql.is_some() || !args.find.is_empty() || !args.trace.is_empty()
-        || (args.diff.is_some() && !args.check);
+        || args.pr_summary || (args.diff.is_some() && !args.check);
     if is_sarif && unsupported_sarif_mode {
         return input_error("--format sarif is supported with --check and --check-docs", false);
     }
@@ -278,7 +281,7 @@ fn run_main() -> i32 {
     if args.direction.is_some() && (args.trace.is_empty() || !args.to.is_empty()) {
         return input_error("--direction requires --trace without --to", as_json);
     }
-    if args.explain_config && (args.check || args.diff.is_some() || !args.find.is_empty() || !args.outline.is_empty() || args.sql.is_some() || args.check_docs.is_some() || args.doctor || !args.trace.is_empty()) {
+    if args.explain_config && (args.check || args.diff.is_some() || args.pr_summary || !args.find.is_empty() || !args.outline.is_empty() || args.sql.is_some() || args.check_docs.is_some() || args.doctor || !args.trace.is_empty()) {
         return input_error("--explain-config cannot be combined with a search or check", as_json);
     }
     let root = if args.root.is_empty() {
@@ -411,6 +414,20 @@ fn run_main() -> i32 {
     if args.doctor {
         let res = engine.doctor();
         if as_json { println!("{}", format_json(&res)); } else { println!("{}", format_doctor(&res)); }
+        return 0;
+    }
+    if args.pr_summary {
+        let git_ref = args.diff.as_deref().unwrap_or("");
+        let min_conf = match args.min_confidence { Confidence::Low => "low", Confidence::Medium => "medium", Confidence::High => "high" };
+        let res = engine.pr_summary(git_ref, min_conf, limit);
+        if as_json { println!("{}", format_json(&res)); } else { println!("{}", format_pr_summary(&res)); }
+        if let Some(error) = res["error"].as_str() {
+            if res["scan_coverage"]["reason"] == "git_unavailable" {
+                eprintln!("codemap-lint: warning: {error}");
+            }
+            return 1;
+        }
+        if args.strict && res.get("wiring_error_count").and_then(|v| v.as_u64()).unwrap_or(0) > 0 { return 1; }
         return 0;
     }
     let scope = if let Some(git_ref) = &args.diff {

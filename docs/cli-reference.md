@@ -160,7 +160,10 @@ codemap-lint --diff
 codemap-lint --diff HEAD~1
 codemap-lint --diff main --json
 codemap-lint --diff --strict   # exits 1 when wiring_error_count > 0
+codemap-lint --diff HEAD --pr-summary
 ```
+
+Add `--pr-summary` to render a ready-to-post Markdown PR comment summarizing changed files, impacted routes, wiring errors, and advisory heuristics for mutating routes (`POST`, `PUT`, `PATCH`, `DELETE`) without detected auth/middleware hints. Combine with `--strict` to exit `1` when `wiring_error_count > 0`.
 
 `--diff` always reports `scan_coverage` in JSON (`complete`, `partial`, or `unavailable` for non-git repos / invalid refs) and ends text output with `Coverage:` and `Next:` lines.
 

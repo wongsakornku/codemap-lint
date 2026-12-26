@@ -12,6 +12,7 @@ fn sarif_rule_meta(rule_id: &str) -> (&'static str, &'static str) {
         "missing_onclick_handlers" => ("Missing Event Handler", "UI event hook references a handler function that was not found."),
         "missing_dom_ids" => ("Missing DOM ID", "Code or template references a DOM element ID that is not defined."),
         "doc_issues" => ("Stale Documentation Reference", "Documentation references a path, symbol, route, or DOM ID not found in code."),
+        "agent_doc_issues" => ("Agent Instruction Hygiene", "Root AGENTS.md / CLAUDE.md interop or Codex 32 KiB size-limit finding."),
         "unresolved_routes" => ("Unresolved Route", "Backend route registration uses a dynamic or unresolved path/prefix."),
         "duplicate_routes" => ("Duplicate Route", "Multiple handlers register the same HTTP method and path."),
         "unresolved_api_origins" => ("Unresolved API Origin", "Request uses a dynamic host or base URL that cannot be matched statically."),
@@ -230,6 +231,13 @@ pub fn format_sarif_check_docs(res: &Value) -> String {
                 file,
                 line,
             ));
+        }
+    }
+    if let Some(items) = res.get("agent_doc_issues").and_then(Value::as_array) {
+        for item in items {
+            let file = item.get("file").and_then(Value::as_str).unwrap_or("");
+            let msg = item.get("message").and_then(Value::as_str).unwrap_or("Agent instruction issue");
+            results.push(make_result("agent_doc_issues", "warning", msg.to_string(), file, 1));
         }
     }
     wrap_sarif(results)
