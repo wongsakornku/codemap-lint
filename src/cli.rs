@@ -309,7 +309,9 @@ fn run_main() -> i32 {
         let res = engine.check_docs(if docs.is_empty() { None } else { Some(docs.as_slice()) });
         if args.as_json { println!("{}", format_json(&res)); } else { println!("{}", format_check_docs(&res)); }
         if res.get("missing_docs").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) { return 2; }
-        return if res.get("missing").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) { 1 } else { 0 };
+        let has_missing = res.get("missing").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
+        let has_agent_issues = res.get("agent_doc_issues").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
+        return if has_missing || (args.strict && has_agent_issues) { 1 } else { 0 };
     }
     if !args.outline.is_empty() {
         let detail = match args.detail {
