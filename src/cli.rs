@@ -34,7 +34,7 @@ pub(crate) enum OutlineDetail { #[default] Structure, Signatures, Docs }
 enum Command { Update, Mcp }
 
 #[derive(Parser, Debug)]
-#[command(name = "codemap-lint", version = VERSION, about = "Fast cross-layer code map & wiring linter for AI coding agents")]
+#[command(name = "codemap-lint", version = VERSION, about = "Zero-build cross-layer wiring verifier for CI and AI coding agents")]
 pub struct Args {
     #[arg(long, default_value = "", overrides_with = "root")]
     root: String,

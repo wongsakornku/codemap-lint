@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "codemap-lint"
 version = "0.2.0"
-description = "Fast cross-layer code map & wiring linter for AI coding agents"
+description = "Zero-build cross-layer wiring verifier for CI and AI coding agents"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
