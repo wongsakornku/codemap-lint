@@ -33,6 +33,8 @@ fn framework_of(path: &str) -> &'static str {
         "github.com/go-chi/chi" => "chi",
         "github.com/gofiber/fiber" => "fiber",
         "github.com/gorilla/mux" => "gorilla",
+        "github.com/danielgtaylor/huma" => "huma",
+        p if p.starts_with("github.com/danielgtaylor/huma/") && p.contains("/adapters/") => "huma",
         "net/http" => "http",
         _ => "",
     }
@@ -45,6 +47,7 @@ fn constructors(framework: &str) -> &'static [&'static str] {
         "chi" => &["NewRouter", "NewMux"],
         "fiber" => &["New"],
         "gorilla" => &["NewRouter"],
+        "huma" => &["New", "NewGroup"],
         "http" => &["NewServeMux"],
         _ => &[],
     }
@@ -57,6 +60,7 @@ fn router_types(framework: &str) -> &'static [&'static str] {
         "chi" => &["Router", "Mux"],
         "fiber" => &["App", "Router", "Group"],
         "gorilla" => &["Router"],
+        "huma" => &["API", "Group"],
         "http" => &["ServeMux"],
         _ => &[],
     }
@@ -509,7 +513,29 @@ impl GoWebFile {
             let opening = index + 3;
             let framework = self.imports.get(&word).cloned().unwrap_or_default();
             if self.go.closes.contains_key(&opening) && self.go.text(opening) == "(" && constructors(&framework).contains(&member.as_str()) {
-                value = Some(Binding::Router(self.new_router(index, &framework)));
+                if framework == "huma" && member == "NewGroup" {
+                    let args = self.go.parts(opening);
+                    if let Some(&(parent_start, _)) = args.first()
+                        && let (Some(Binding::Router(parent)), _) = self.value(parent_start)
+                    {
+                        let prefix = args
+                            .get(1)
+                            .and_then(|&(s, e)| self.go.string(s, e))
+                            .map(|p| join_url_prefix(&parent.prefix, &p))
+                            .unwrap_or_else(|| parent.prefix.clone());
+                        value = Some(Binding::Router(Router { prefix, ..parent }));
+                    } else {
+                        let prefix = args
+                            .get(1)
+                            .and_then(|&(s, e)| self.go.string(s, e))
+                            .unwrap_or_default();
+                        let mut router = self.new_router(index, "huma");
+                        router.prefix = prefix;
+                        value = Some(Binding::Router(router));
+                    }
+                } else {
+                    value = Some(Binding::Router(self.new_router(index, &framework)));
+                }
                 next_index = self.go.closes[&opening] + 1;
             } else if self.local_imports.contains_key(&word) && self.go.text(opening) == "{" {
                 value = Some(Binding::Resource(Resource {
@@ -658,6 +684,7 @@ impl GoWebFile {
                     Some(Binding::Router(router)) => Some(router),
                     _ => None,
                 };
+                let is_huma_import = self.imports.get(word).map(|s| s.as_str()) == Some("huma");
                 if router.is_none()
                     && self.imports.get(word).map(|s| s.as_str()) == Some("http")
                     && matches!(self.go.text(i + 2), "Handle" | "HandleFunc")
@@ -666,6 +693,30 @@ impl GoWebFile {
                 }
                 if let Some(router) = router && self.go.text(i + 1) == "." {
                     self.call(router, i + 2, self.go.tokens[i].line);
+                } else if is_huma_import
+                    && self.go.text(i + 1) == "."
+                    && self.go.text(i + 3) == "("
+                    && self.go.closes.contains_key(&(i + 3))
+                {
+                    let member = self.go.text(i + 2).to_string();
+                    if matches!(member.as_str(), "Get" | "Post" | "Put" | "Patch" | "Delete" | "Head" | "Options") {
+                        let args = self.go.parts(i + 3);
+                        if args.len() >= 2
+                            && let Some(raw_path) = self.go.string(args[1].0, args[1].1)
+                        {
+                            let (owner, prefix) = match self.value(args[0].0).0 {
+                                Some(Binding::Router(r)) => (r.owner, r.prefix),
+                                _ => (self.new_router(i, "huma").owner, String::new()),
+                            };
+                            let handler = if args.len() > 2 { self.handler(&args, 1) } else { String::new() };
+                            self.routes.entry(owner).or_default().push(Endpoint {
+                                method: member.to_uppercase(),
+                                path: with_prefix(&prefix, &raw_path),
+                                line: self.go.tokens[i].line,
+                                handler,
+                            });
+                        }
+                    }
                 } else if !self.routers.is_empty() && let Some((function, opening)) = callee {
                     self.registration(function, opening);
                 }
@@ -905,6 +956,7 @@ impl GoWebAdapter {
             "github.com/go-chi/chi",
             "github.com/gofiber/fiber",
             "github.com/gorilla/mux",
+            "github.com/danielgtaylor/huma",
             "net/http",
         ];
         let mut facts = LayerFacts::default();
@@ -1082,5 +1134,48 @@ impl GoWebAdapter {
             }
         }
         facts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huma_new_group_applies_prefix_to_routes() {
+        let dir = std::env::temp_dir().join(format!("codemap-lint-huma-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("routes.go");
+        std::fs::write(
+            &fp,
+            r#"package routes
+
+import (
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humafiber"
+)
+
+func Register(app any) {
+	api := humafiber.New(app, huma.DefaultConfig("Book API", "1.0.0"))
+	group := huma.NewGroup(api, "/v1")
+	huma.Get(group, "/books", getAllBooks)
+	huma.Get(group, "/books/{id}", getBookByID)
+	nested := huma.NewGroup(group, "/admin")
+	huma.Post(nested, "/reset", resetBooks)
+}
+"#,
+        )
+        .unwrap();
+        let mut files = DiscoveredFiles::default();
+        files.go_files.push(fp.to_string_lossy().into_owned());
+        let mut cache = FileCache::new(None);
+        let facts = GoWebAdapter.extract_facts(&files, &dir, &mut cache, &ProjectConfig::default());
+        let routes: Vec<(&str, &str)> = facts.routes.iter().map(|r| (r.method.as_str(), r.path.as_str())).collect();
+        assert!(routes.contains(&("GET", "/v1/books")), "{routes:?}");
+        assert!(routes.contains(&("GET", "/v1/books/{id}")), "{routes:?}");
+        assert!(routes.contains(&("POST", "/v1/admin/reset")), "{routes:?}");
+        assert!(!routes.contains(&("GET", "/books")), "{routes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

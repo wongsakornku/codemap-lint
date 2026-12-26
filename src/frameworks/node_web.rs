@@ -14,6 +14,7 @@ use crate::models::{DiscoveredFiles, LayerFacts, OutlineItem, ProjectConfig, Rou
 use crate::parsers::js_source::{is_identifier, normalize_posix, resolve_module, JsSource, Token};
 
 const PACKAGES: &[&str] = &["express", "fastify", "hono"];
+const FASTMCP_PACKAGE: &str = "fastmcp";
 const RAW_HTTP_MODULES: &[&str] = &["http", "node:http", "https", "node:https"];
 const STATIC_ASSET_EXTS: &[&str] = &[
     ".html", ".htm", ".css", ".js", ".mjs", ".ico", ".png", ".jpg", ".svg", ".woff", ".woff2", ".map",
@@ -64,30 +65,63 @@ fn quoted_package(src: &str, package: &str) -> bool {
         || src.contains(&format!("`{package}`"))
 }
 
+fn is_fastmcp_module(module: &str) -> bool {
+    if module == FASTMCP_PACKAGE {
+        return true;
+    }
+    let name = file_name(module);
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    stem == "FastMCP"
+}
+
 pub fn maybe_imports_framework(src: &str) -> bool {
-    (src.contains("import") || src.contains("require")) && PACKAGES.iter().any(|p| quoted_package(src, p))
+    (src.contains("import") || src.contains("require"))
+        && (PACKAGES.iter().any(|p| quoted_package(src, p))
+            || ((quoted_package(src, FASTMCP_PACKAGE) || src.contains("FastMCP")) && src.contains("getApp")))
+}
+
+fn has_fastmcp_get_app(js: &JsSource, fastmcp_imported: bool) -> bool {
+    fastmcp_imported && js.tokens.iter().any(|tok| tok.text == "getApp")
 }
 
 fn has_framework_import(js: &JsSource) -> bool {
-    if js.bindings(false).iter().any(|b| PACKAGES.contains(&b.module.as_str())) {
-        return true;
+    let mut fastmcp_imported = false;
+    for binding in js.bindings(false) {
+        if PACKAGES.contains(&binding.module.as_str()) {
+            return true;
+        }
+        if is_fastmcp_module(&binding.module)
+            && (binding.module == FASTMCP_PACKAGE || binding.member == "FastMCP")
+        {
+            fastmcp_imported = true;
+        }
     }
     for (i, token) in js.tokens.iter().enumerate() {
         if token.text == "import"
             && let Some(module) = literal_value(js, (i + 1, i + 2))
-                && PACKAGES.contains(&module.as_str()) {
-                    return true;
-                }
+        {
+            if PACKAGES.contains(&module.as_str()) {
+                return true;
+            }
+            if module == FASTMCP_PACKAGE {
+                fastmcp_imported = true;
+            }
+        }
         if token.text == "require" && js.text(i + 1) == "(" {
             let args = js.parts(i + 1);
             if let Some(first) = args.first()
                 && let Some(package) = literal_value(js, *first)
-                    && PACKAGES.contains(&package.as_str()) {
-                        return true;
-                    }
+            {
+                if PACKAGES.contains(&package.as_str()) {
+                    return true;
+                }
+                if package == FASTMCP_PACKAGE {
+                    fastmcp_imported = true;
+                }
+            }
         }
     }
-    false
+    has_fastmcp_get_app(js, fastmcp_imported)
 }
 
 pub fn maybe_raw_http_server(src: &str) -> bool {
@@ -429,6 +463,7 @@ pub(crate) struct NodeModule {
     pub base_paths: HashMap<String, Token>,
     pub functions: HashMap<String, (String, usize, usize)>,
     packages: HashMap<String, (String, String)>,
+    fastmcp_servers: HashSet<String>,
 }
 
 impl NodeModule {
@@ -447,10 +482,15 @@ impl NodeModule {
             base_paths: HashMap::new(),
             functions: HashMap::new(),
             packages: HashMap::new(),
+            fastmcp_servers: HashSet::new(),
         };
         for binding in module.js.bindings(false) {
             if PACKAGES.contains(&binding.module.as_str())
-                || matches!(binding.module.as_str(), "@fastify/autoload" | "fastify-plugin" | "path" | "node:path")
+                || matches!(
+                    binding.module.as_str(),
+                    "@fastify/autoload" | "fastify-plugin" | "path" | "node:path" | FASTMCP_PACKAGE
+                )
+                || (is_fastmcp_module(&binding.module) && binding.member == "FastMCP")
             {
                 module.packages.insert(binding.local, (binding.module, binding.member));
             } else {
@@ -593,7 +633,30 @@ impl NodeModule {
             }
             after += 1;
         }
+        if self.fastmcp_servers.contains(&receiver)
+            && self.js.words_are(start + 1, start + 4, &[".", "getApp", "("])
+            && self.js.closes.contains_key(&(start + 3))
+        {
+            self.receivers.insert(name.to_string(), "hono".to_string());
+            let tail = self.js.closes[&(start + 3)] + 1;
+            if self.js.text(tail) == "." {
+                self.chains.insert(tail, name.to_string());
+            }
+            if self.js.words_are(tail, tail + 3, &[".", "basePath", "("]) {
+                let args = self.js.parts(tail + 2);
+                if let Some(first) = args.first()
+                    && let Some(path) = span_literal(&self.js, *first)
+                {
+                    self.base_paths.insert(name.to_string(), path.clone());
+                }
+            }
+            return true;
+        }
         if self.js.text(after) != "(" || !self.js.closes.contains_key(&after) {
+            return false;
+        }
+        if is_fastmcp_module(&package) && member == "FastMCP" {
+            self.fastmcp_servers.insert(name.to_string());
             return false;
         }
         let allowed = matches!(
@@ -1163,7 +1226,11 @@ impl NodeWebAdapter {
             };
             if check_fw || check_raw {
                 if let Some(oxc) = cache.shared_oxc(fp) {
-                    let fw_hit = check_fw && oxc.imports.iter().any(|m| PACKAGES.contains(&m.as_str()));
+                    let fw_hit = check_fw
+                        && (oxc.imports.iter().any(|m| PACKAGES.contains(&m.as_str()))
+                            || (oxc.imports.iter().any(|m| is_fastmcp_module(m))
+                                && cache.text_ref(fp).contains("getApp")
+                                && has_fastmcp_get_app(&cache.shared_js(fp), true)));
                     let raw_hit = check_raw
                         && oxc.has_create_server_call
                         && oxc.imports.iter().any(|m| RAW_HTTP_MODULES.contains(&m.as_str()));
@@ -1509,6 +1576,73 @@ mod tests {
         files.ts_files.push(fp.to_string_lossy().into_owned());
         let mut cache = FileCache::new(None);
         assert!(!NodeWebAdapter.detect(&files, &mut cache));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fastmcp_get_app_extracts_hono_routes_and_ignores_plain_fastmcp() {
+        let dir = std::env::temp_dir().join(format!("codemap-lint-fastmcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let plain_fp = dir.join("plain.ts");
+        std::fs::write(
+            &plain_fp,
+            "import { FastMCP } from \"fastmcp\";\nconst server = new FastMCP({ name: \"x\" });\n",
+        )
+        .unwrap();
+        let mut plain_files = DiscoveredFiles::default();
+        plain_files.ts_files.push(plain_fp.to_string_lossy().into_owned());
+        let mut cache = FileCache::new(None);
+        assert!(!NodeWebAdapter.detect(&plain_files, &mut cache));
+
+        let routes_fp = dir.join("custom-routes.ts");
+        std::fs::write(
+            &routes_fp,
+            r#"import { FastMCP } from "fastmcp";
+const server = new FastMCP({ name: "demo" });
+const app = server.getApp();
+app.get("/status", async (c) => c.json({ ok: true }));
+app.get("/api/users", async (c) => c.json([]));
+"#,
+        )
+        .unwrap();
+        let mut files = DiscoveredFiles::default();
+        files.ts_files.push(routes_fp.to_string_lossy().into_owned());
+        assert!(NodeWebAdapter.detect(&files, &mut cache));
+        let mut hono_files = HashSet::new();
+        let facts = NodeWebAdapter.extract_facts_with(
+            &files,
+            &dir,
+            &mut cache,
+            &ProjectConfig::default(),
+            None,
+            Some(&mut hono_files),
+        );
+        let routes: Vec<(&str, &str)> = facts.routes.iter().map(|r| (r.method.as_str(), r.path.as_str())).collect();
+        assert!(routes.contains(&("GET", "/status")), "{routes:?}");
+        assert!(routes.contains(&("GET", "/api/users")), "{routes:?}");
+        assert!(hono_files.contains("custom-routes.ts"), "{hono_files:?}");
+
+        let rel_fp = dir.join("rel-routes.ts");
+        std::fs::write(
+            &rel_fp,
+            r#"import { FastMCP } from "../FastMCP.js";
+const server = new FastMCP<Record<string, unknown>>({ name: "demo" });
+const app = server.getApp();
+app.get("/health", async (c) => c.json({ ok: true }));
+"#,
+        )
+        .unwrap();
+        let mut rel_files = DiscoveredFiles::default();
+        rel_files.ts_files.push(rel_fp.to_string_lossy().into_owned());
+        assert!(NodeWebAdapter.detect(&rel_files, &mut cache));
+        let rel_facts = NodeWebAdapter.extract_facts(&rel_files, &dir, &mut cache, &ProjectConfig::default());
+        assert!(
+            rel_facts.routes.iter().any(|r| r.method == "GET" && r.path == "/health"),
+            "{:?}",
+            rel_facts.routes
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -41,6 +41,10 @@ fn ts_const() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^\s*(?:export\s+)?const\s+([A-Z][A-Z0-9_]{1,})\b(?:\s*:\s*[^=]+)?\s*=").unwrap())
 }
+fn ts_export_const() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*export\s+const\s+([A-Za-z_$][\w$]*)\b(?:\s*:\s*[^=]+)?\s*=").unwrap())
+}
 fn ts_method() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^\s*(?:(?:public|private|protected|static|readonly|override|abstract|async)\s+)*(?:(?:get|set)\s+)?([A-Za-z_$][\w$]*)\s*(?:<[^>{};]*>)?\s*\([^;{}]*\)\s*(?::\s*[^{;=]+)?\s*\{").unwrap())
@@ -78,7 +82,7 @@ pub fn ts_def(line: &str) -> String {
     if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
         return String::new();
     }
-    for pat in [ts_fn(), ts_const_fn(), ts_class(), ts_iface(), ts_type()] {
+    for pat in [ts_fn(), ts_const_fn(), ts_class(), ts_iface(), ts_type(), ts_export_const()] {
         if let Some(caps) = pat.captures(line) {
             return caps[1].to_string();
         }
@@ -403,4 +407,16 @@ pub fn extract_ts_facts(
         }
     }
     facts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ts_def_matches_exported_const_with_type_annotation() {
+        assert_eq!(ts_def("export const authOptions: NextAuthOptions = {"), "authOptions");
+        assert_eq!(ts_def("export const siteConfig: SiteConfig = {"), "siteConfig");
+        assert_eq!(ts_def("const localObj = { a: 1 };"), "");
+    }
 }

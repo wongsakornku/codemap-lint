@@ -1047,6 +1047,7 @@ fn push_callable_item(
 fn push_decl(
     decl: &Declaration<'_>,
     route_path: &str,
+    exported: bool,
     newlines: &[usize],
     items: &mut Vec<OutlineItem>,
 ) {
@@ -1104,7 +1105,9 @@ fn push_decl(
                     {
                         push_component_body(stmts, newlines, items);
                     }
-                } else if is_using || (var_decl.kind == VariableDeclarationKind::Const && is_upper_const(&name)) {
+                } else if is_using
+                    || (var_decl.kind == VariableDeclarationKind::Const && (exported || is_upper_const(&name)))
+                {
                     let (start, end) = span_lines(newlines, span);
                     let kind = if is_using { "using" } else { "const" };
                     items.push(OutlineItem::new(kind, name, start, end));
@@ -1153,7 +1156,7 @@ pub fn outline_ts_with_oxc_path(
     for stmt in &ret.program.body {
         match stmt {
             Statement::ExportDeclaration(exp) => {
-                push_decl(&exp.declaration, route_path, &newlines, &mut items);
+                push_decl(&exp.declaration, route_path, true, &newlines, &mut items);
             }
             Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
                 ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
@@ -1185,7 +1188,7 @@ pub fn outline_ts_with_oxc_path(
             },
             _ => {
                 if let Some(decl) = stmt.as_declaration() {
-                    push_decl(decl, route_path, &newlines, &mut items);
+                    push_decl(decl, route_path, false, &newlines, &mut items);
                 }
             }
         }
@@ -1310,5 +1313,21 @@ export { bad1, bad2, bad3, bad4, ok, t, s, Api };
         assert!(summary.has_trpc_ident);
         assert!(summary.has_mcp_ident);
         assert!(summary.fn_spans.iter().any(|s| s.2 == "fetchUsers"), "{:?}", summary.fn_spans);
+    }
+
+    #[test]
+    fn exported_const_objects_are_outlined_but_local_lowercase_consts_are_not() {
+        let lines = vec![
+            "export const authOptions: NextAuthOptions = { providers: [] };".to_string(),
+            "export const siteConfig = { name: 'codemap' };".to_string(),
+            "const localObj = { a: 1 };".to_string(),
+            "const MAX_RETRIES = 3;".to_string(),
+        ];
+        let items = outline_ts_with_oxc_path(&lines, "", "auth.ts").expect("valid ts");
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert!(names.contains(&"authOptions"), "{names:?}");
+        assert!(names.contains(&"siteConfig"), "{names:?}");
+        assert!(names.contains(&"MAX_RETRIES"), "{names:?}");
+        assert!(!names.contains(&"localObj"), "{names:?}");
     }
 }
