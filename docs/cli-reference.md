@@ -118,7 +118,14 @@ codemap-lint --check
 codemap-lint --check --full
 codemap-lint --check --full -q
 codemap-lint --check --json
+codemap-lint --check --format sarif
+codemap-lint --check-docs --format sarif
+codemap-lint --check --generate-baseline .codemap-baseline.toml
+codemap-lint --check --baseline .codemap-baseline.toml
 ```
+
+- **Output formats (`--format`).** Accepts `text`, `json`, or `sarif`. SARIF 2.1.0 is supported with `--check` and `--check-docs` for GitHub Code Scanning and PR annotations.
+- **Standalone baseline ratchet (`--baseline` / `--generate-baseline`).** Run `--generate-baseline` with `--check` to write a sorted `[baseline]` TOML file (or print to stdout when `PATH` is omitted) and exit `0`. Pass `--baseline` (TOML or JSON) in CI to suppress existing entries and fail only on newly introduced wiring issues.
 
 ## `--check-docs`
 

@@ -15,3 +15,4 @@ mod mcp;
 pub mod models;
 pub mod parsers;
 pub(crate) mod profile;
+pub mod sarif;

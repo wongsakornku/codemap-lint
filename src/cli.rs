@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::config::load_config;
+use crate::config::{load_baseline_file, load_config};
 use crate::constants::{ERROR_KEYS, INFO_KEYS, VERSION};
 use crate::diff_scope::DiffScope;
 use crate::discovery::{find_project_root, unsafe_auto_root_reason};
@@ -13,6 +13,10 @@ use crate::engine::CodeMapEngine;
 use crate::formatters::{format_budget_outline, format_check, format_check_docs, format_compact_check, format_compact_outline, format_diff, format_doctor, format_find_with_options, format_json, format_outline, format_sql, format_trace_with_depth, outline_fits};
 use crate::hotspots::{GitDiffOutcome, git_diff_files};
 use crate::models::ProjectConfig;
+use crate::sarif::{build_baseline_toml, format_sarif_check, format_sarif_check_docs};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum OutputFormat { #[default] Text, Json, Sarif }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -105,6 +109,15 @@ pub struct Args {
     errors_only: bool,
     #[arg(long = "json", overrides_with = "as_json")]
     as_json: bool,
+    /// Output format (text, json, or sarif for --check / --check-docs)
+    #[arg(long, value_enum)]
+    format: Option<OutputFormat>,
+    /// Load baseline suppressions from a TOML or JSON file
+    #[arg(long, value_name = "PATH")]
+    baseline: Option<PathBuf>,
+    /// Generate a [baseline] TOML file from current findings (stdout if PATH omitted)
+    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "PATH")]
+    generate_baseline: Option<String>,
     #[arg(value_enum)]
     command: Option<Command>,
 }
@@ -207,43 +220,60 @@ fn run_main() -> i32 {
     let mcp = matches!(args.command, Some(Command::Mcp));
     if mcp && (args.explain_config || args.doctor || !args.outline.is_empty() || args.sql.is_some()
         || !args.find.is_empty() || !args.trace.is_empty() || args.check || args.diff.is_some()
-        || args.check_docs.is_some() || args.as_json || args.full || args.compact || args.budget.is_some()
+        || args.check_docs.is_some() || args.as_json || args.format.is_some() || args.baseline.is_some()
+        || args.generate_baseline.is_some() || args.full || args.compact || args.budget.is_some()
         || args.hotspots || args.strict
         || args.errors_only || args.exact || args.case_sensitive || !args.path.is_empty()
         || args.direction.is_some() || args.depth != 4 || !matches!(args.min_confidence, Confidence::Low))
     {
         return input_error("mcp takes startup options only; pass analysis options in the tool call", false);
     }
+    if args.as_json && matches!(args.format, Some(fmt) if fmt != OutputFormat::Json) {
+        return input_error("--json cannot be combined with a non-json --format", false);
+    }
+    let output_format = if args.as_json {
+        OutputFormat::Json
+    } else {
+        args.format.unwrap_or(OutputFormat::Text)
+    };
+    let as_json = output_format == OutputFormat::Json;
+    let is_sarif = output_format == OutputFormat::Sarif;
+    let unsupported_sarif_mode = args.explain_config || args.doctor || !args.outline.is_empty()
+        || args.sql.is_some() || !args.find.is_empty() || !args.trace.is_empty()
+        || (args.diff.is_some() && !args.check);
+    if is_sarif && unsupported_sarif_mode {
+        return input_error("--format sarif is supported with --check and --check-docs", false);
+    }
     if !args.kind.is_empty() && args.find.is_empty() {
-        return input_error("--kind requires --find", args.as_json);
+        return input_error("--kind requires --find", as_json);
     }
     if !args.path.is_empty() && args.find.is_empty() {
-        return input_error("--path requires --find", args.as_json);
+        return input_error("--path requires --find", as_json);
     }
     if args.detail.is_some() && args.outline.is_empty() {
-        return input_error("--detail requires --outline", args.as_json);
+        return input_error("--detail requires --outline", as_json);
     }
-    if args.budget.is_some() && (args.outline.is_empty() || args.as_json || args.check_docs.is_some()) {
-        return input_error("--budget requires text output from --outline", args.as_json);
+    if args.budget.is_some() && (args.outline.is_empty() || as_json || is_sarif || args.check_docs.is_some()) {
+        return input_error("--budget requires text output from --outline", as_json);
     }
     let budget = match args.budget.map(usize::try_from).transpose() {
         Ok(budget) => budget,
-        Err(_) => return input_error("--budget must be a non-negative integer", args.as_json),
+        Err(_) => return input_error("--budget must be a non-negative integer", as_json),
     };
     if args.limit.is_some_and(|n| n < 0) {
-        return input_error("--limit must be a non-negative integer", args.as_json);
+        return input_error("--limit must be a non-negative integer", as_json);
     }
     if args.depth < 0 {
-        return input_error("--depth must be a non-negative integer", args.as_json);
+        return input_error("--depth must be a non-negative integer", as_json);
     }
     if !args.to.is_empty() && args.trace.is_empty() {
-        return input_error("--to requires --trace", args.as_json);
+        return input_error("--to requires --trace", as_json);
     }
     if args.direction.is_some() && (args.trace.is_empty() || !args.to.is_empty()) {
-        return input_error("--direction requires --trace without --to", args.as_json);
+        return input_error("--direction requires --trace without --to", as_json);
     }
     if args.explain_config && (args.check || args.diff.is_some() || !args.find.is_empty() || !args.outline.is_empty() || args.sql.is_some() || args.check_docs.is_some() || args.doctor || !args.trace.is_empty()) {
-        return input_error("--explain-config cannot be combined with a search or check", args.as_json);
+        return input_error("--explain-config cannot be combined with a search or check", as_json);
     }
     let root = if args.root.is_empty() {
         find_project_root(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
@@ -251,7 +281,7 @@ fn run_main() -> i32 {
         PathBuf::from(&args.root).canonicalize().unwrap_or_else(|_| PathBuf::from(&args.root))
     };
     if !root.is_dir() {
-        return input_error(&format!("project root is not a directory: {}", root.display()), args.as_json);
+        return input_error(&format!("project root is not a directory: {}", root.display()), as_json);
     }
     let outline_is_dir = if !args.outline.is_empty() {
         let op = Path::new(&args.outline);
@@ -264,7 +294,7 @@ fn run_main() -> i32 {
         && let Some(reason) = unsafe_auto_root_reason(&root) {
             return input_error(
                 &format!("refusing to scan {reason} ({}) without a project marker (.git, .codemap.toml, pyproject.toml); cd into a project or pass --root <dir>", root.display()),
-                args.as_json,
+                as_json,
             );
         }
     let mut cfg_cand = None;
@@ -275,14 +305,31 @@ fn run_main() -> i32 {
             cand = if cwd.is_file() { cwd } else { root.join(&args.config) };
         }
         if !cand.is_file() {
-            return input_error(&format!("config file not found: {}", args.config), args.as_json);
+            return input_error(&format!("config file not found: {}", args.config), as_json);
         }
         cfg_cand = Some(cand);
     }
-    let config = match load_config(&root, cfg_cand.as_deref(), None) {
+    let mut config = match load_config(&root, cfg_cand.as_deref(), None) {
         Ok(c) => c,
-        Err(exc) => return input_error(&format!("invalid configuration in {}: {exc}", cfg_cand.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| root.display().to_string())), args.as_json),
+        Err(exc) => return input_error(&format!("invalid configuration in {}: {exc}", cfg_cand.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| root.display().to_string())), as_json),
     };
+    if let Some(base_path) = &args.baseline {
+        let mut resolved = base_path.clone();
+        if !resolved.is_absolute() {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(&resolved);
+            resolved = if cwd.is_file() { cwd } else { root.join(base_path) };
+        }
+        let loaded = match load_baseline_file(&resolved) {
+            Ok(map) => map,
+            Err(exc) => return input_error(&exc, as_json),
+        };
+        for (k, vals) in loaded {
+            config.baseline.entry(k).or_default().extend(vals);
+        }
+    }
+    if args.generate_baseline.is_some() {
+        config.baseline.clear();
+    }
     let mut limit = args.limit.map(|n| n as usize).unwrap_or(config.output_limit);
     if args.all { limit = 0; }
     if mcp {
@@ -293,7 +340,7 @@ fn run_main() -> i32 {
     }
     if args.explain_config {
         let source = config.source.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "defaults".into());
-        if args.as_json {
+        if as_json {
             println!("{}", format_json(&config_details(&root, &config, limit)));
         } else {
             println!("root: {}\nconfig: {source}\nlimit: {limit}", root.display());
@@ -304,10 +351,16 @@ fn run_main() -> i32 {
         return 0;
     }
     let mut engine = CodeMapEngine::new(root, Some(config), args.parse_cache);
-    let compact = !args.full && !args.as_json;
+    let compact = !args.full && !as_json && !is_sarif;
     if let Some(docs) = args.check_docs {
         let res = engine.check_docs(if docs.is_empty() { None } else { Some(docs.as_slice()) });
-        if args.as_json { println!("{}", format_json(&res)); } else { println!("{}", format_check_docs(&res)); }
+        if is_sarif {
+            println!("{}", format_sarif_check_docs(&res));
+        } else if as_json {
+            println!("{}", format_json(&res));
+        } else {
+            println!("{}", format_check_docs(&res));
+        }
         if res.get("missing_docs").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) { return 2; }
         return if res.get("missing").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) { 1 } else { 0 };
     }
@@ -318,7 +371,7 @@ fn run_main() -> i32 {
             _ => "structure",
         };
         let scope = if let Some(git_ref) = &args.diff {
-            let Some(scope) = load_diff_scope(&engine.root, git_ref, args.as_json) else { return 1 };
+            let Some(scope) = load_diff_scope(&engine.root, git_ref, as_json) else { return 1 };
             Some(scope)
         } else {
             None
@@ -327,7 +380,7 @@ fn run_main() -> i32 {
         let view_count = if args.full && budget.is_some() { 2 } else { 1 };
         let results = engine.outline_views(&args.outline, &views[..view_count], limit, scope.as_ref());
         let res = &results[0];
-        if args.as_json {
+        if as_json {
             println!("{}", format_json(res));
         } else {
             let mut output = if compact { format_compact_outline(res) } else { format_outline(res) };
@@ -349,17 +402,17 @@ fn run_main() -> i32 {
     }
     if args.doctor {
         let res = engine.doctor();
-        if args.as_json { println!("{}", format_json(&res)); } else { println!("{}", format_doctor(&res)); }
+        if as_json { println!("{}", format_json(&res)); } else { println!("{}", format_doctor(&res)); }
         return 0;
     }
     let scope = if let Some(git_ref) = &args.diff {
         if args.check {
-            let Some(scope) = load_diff_scope(&engine.root, git_ref, args.as_json) else { return 1 };
+            let Some(scope) = load_diff_scope(&engine.root, git_ref, as_json) else { return 1 };
             Some(scope)
         } else {
             let min_conf = match args.min_confidence { Confidence::Low => "low", Confidence::Medium => "medium", Confidence::High => "high" };
             let res = engine.diff(git_ref, min_conf, limit);
-            if args.as_json { println!("{}", format_json(&res)); } else { println!("{}", format_diff(&res)); }
+            if as_json { println!("{}", format_json(&res)); } else { println!("{}", format_diff(&res)); }
             if let Some(error) = res["error"].as_str() {
                 if res["scan_coverage"]["reason"] == "git_unavailable" {
                     eprintln!("codemap-lint: warning: {error}");
@@ -375,7 +428,7 @@ fn run_main() -> i32 {
     if let Some(filter) = args.sql && scope.is_none() {
         let filter_opt = if filter.is_empty() { None } else { Some(filter.as_str()) };
         let res = engine.extract_sql(filter_opt, limit, args.case_sensitive);
-        if args.as_json { println!("{}", format_json(&res)); } else { println!("{}", format_sql(&res, limit)); }
+        if as_json { println!("{}", format_json(&res)); } else { println!("{}", format_sql(&res, limit)); }
         return 0;
     }
     if !args.trace.is_empty() && scope.is_none() {
@@ -385,14 +438,14 @@ fn run_main() -> i32 {
             _ => "downstream",
         };
         let res = engine.trace_with_direction(&args.trace, &args.to, args.depth as usize, direction);
-        if args.as_json { println!("{}", format_json(&res)); } else { println!("{}", format_trace_with_depth(&res, args.depth as usize)); }
+        if as_json { println!("{}", format_json(&res)); } else { println!("{}", format_trace_with_depth(&res, args.depth as usize)); }
         if res.get("error").is_some() { return 1; }
         if !args.to.is_empty() && !res.get("found").and_then(|v| v.as_bool()).unwrap_or(false) { return 1; }
         return 0;
     }
     if !args.find.is_empty() && scope.is_none() {
         let results = find_results(&mut engine, &args.find, limit, args.exact, args.case_sensitive, &args.kind, &args.path);
-        if args.as_json {
+        if as_json {
             if results.len() > 1 { println!("{}", format_json(&json!(results))); } else { println!("{}", format_json(&results[0])); }
         } else {
             let collapse_noise = limit > 0 && !args.kind.iter().any(|k| matches!(k, Kind::Text));
@@ -409,13 +462,39 @@ fn run_main() -> i32 {
     });
     let has_errors = ERROR_KEYS.iter().any(|k| res.get(*k).is_some_and(|v| match v { serde_json::Value::Array(a) => !a.is_empty(), serde_json::Value::Object(o) => !o.is_empty(), serde_json::Value::String(s) => !s.is_empty(), _ => false }));
     let has_info = INFO_KEYS.iter().any(|k| res.get(*k).is_some_and(|v| match v { serde_json::Value::Array(a) => !a.is_empty(), serde_json::Value::Object(o) => !o.is_empty(), _ => false }));
+    if let Some(out_target) = &args.generate_baseline {
+        if res.get("skipped").is_some() {
+            return 2;
+        }
+        let toml_out = build_baseline_toml(&res);
+        if out_target.is_empty() {
+            print!("{toml_out}");
+        } else {
+            let dest = PathBuf::from(out_target);
+            if let Some(parent) = dest.parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return input_error(&format!("failed to create directory for {}: {e}", dest.display()), as_json);
+            }
+            if let Err(e) = std::fs::write(&dest, &toml_out) {
+                return input_error(&format!("failed to write baseline {}: {e}", dest.display()), as_json);
+            }
+            eprintln!("codemap-lint: wrote baseline to {}", dest.display());
+        }
+        return 0;
+    }
     let skipped = res.get("skipped").is_some();
-    if compact {
+    if is_sarif {
+        let mut out_res = res;
+        if args.errors_only { retain_errors(&mut out_res); }
+        println!("{}", format_sarif_check(&out_res));
+    } else if compact {
         println!("{}", format_compact_check(&res, files_scanned, elapsed_ms, args.strict, args.errors_only));
     } else {
         let mut out_res = res;
         if args.errors_only { retain_errors(&mut out_res); }
-        if args.as_json { println!("{}", format_json(&out_res)); } else { println!("{}", format_check(&out_res, limit)); }
+        if as_json { println!("{}", format_json(&out_res)); } else { println!("{}", format_check(&out_res, limit)); }
     }
     if skipped { return 2; }
     if has_errors || (args.strict && has_info) { return 1; }

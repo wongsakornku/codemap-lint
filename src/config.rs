@@ -292,6 +292,63 @@ fn load_toml_file(path: &Path) -> Result<toml::Value, String> {
     toml::from_str(&text).map_err(|e| e.to_string())
 }
 
+pub fn load_baseline_file(path: &Path) -> Result<HashMap<String, HashSet<String>>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("failed to read baseline {}: {e}", path.display()))?;
+    let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+    let is_json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if is_json {
+        let val: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("invalid baseline JSON {}: {e}", path.display()))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| format!("baseline JSON {} must be an object", path.display()))?;
+        let tbl = obj
+            .get("baseline")
+            .and_then(serde_json::Value::as_object)
+            .unwrap_or(obj);
+        for (k, v) in tbl {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| format!("baseline entry '{k}' must be an array of strings"))?;
+            let set = out.entry(k.clone()).or_default();
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("baseline entry '{k}' must contain only strings"))?;
+                set.insert(s.to_string());
+            }
+        }
+    } else {
+        let val: toml::Value = toml::from_str(&text)
+            .map_err(|e| format!("invalid baseline TOML {}: {e}", path.display()))?;
+        let root = val
+            .as_table()
+            .ok_or_else(|| format!("baseline TOML {} must be a table", path.display()))?;
+        let tbl = match root.get("baseline") {
+            Some(inner) => inner
+                .as_table()
+                .ok_or_else(|| "baseline section must be a table".to_string())?,
+            None => root,
+        };
+        for (k, v) in tbl {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| format!("baseline entry '{k}' must be an array of strings"))?;
+            let set = out.entry(k.clone()).or_default();
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("baseline entry '{k}' must contain only strings"))?;
+                set.insert(s.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn load_config(root: &Path, config_path: Option<&Path>, user_config_path: Option<&Path>) -> Result<ProjectConfig, String> {
     let mut user_data = toml::Value::Table(Default::default());
     let mut user_source = None;
