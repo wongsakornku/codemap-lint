@@ -1,6 +1,6 @@
 # CLI Reference
 
-Detailed flags, edge cases, JSON fields, installation notes, and benchmarking for `codemap-lint`.
+Detailed flags, edge cases, JSON fields, installation notes, and benchmarking for `codemap-lint` — a zero-build cross-layer wiring verifier for CI and AI coding agents.
 
 ## `--outline <path>`
 
