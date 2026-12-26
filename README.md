@@ -192,6 +192,7 @@ Add `--full` to `--outline` for line ranges or to `--check` for coverage and inf
 - [Supported Stacks](docs/supported-stacks.md) — Framework-specific extraction and wiring rules
 - [Configuration Reference](docs/configuration.md) — `.codemap.toml`, `[external_api]`, wrappers, and baselines
 - [AI Agent Templates](docs/agent-templates.md) — Snippets for `AGENTS.md` / `CLAUDE.md` / `.cursorrules`
+- [MCP Server Guide](docs/mcp.md) — Lean 5-tool and full 9-tool stdio MCP server setup for Claude Code, Cursor, Codex, and Antigravity
 - [CI & Stack Integrations](docs/integrations.md) — GitHub Actions (SARIF & PR summary) and starter templates for FastAPI/Django+HTMX, Go+templ+HTMX, and Spring Boot+Thymeleaf
 - [Benchmarks & OSS Audit](docs/benchmarks.md) — Reproducible latency, RSS, MCP schema footprint, catch-rate fixtures, and OSS audit scripts
 - [Extending Language & Framework Adapters](docs/extending-languages.md)

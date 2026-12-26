@@ -188,7 +188,7 @@ codemap-lint --check --diff HEAD~1 --full
 - **Run without installing:** `uvx codemap-lint --check`
 - **Install from PyPI:** `pip install codemap-lint`, `pipx install codemap-lint`, or `uv tool install codemap-lint`
 - **Run via Python module:** `python -m code_map --check` (thin shim delegating to the native `codemap-lint` executable)
-- **Built-in MCP server:** `codemap-lint mcp` (stdio JSON-RPC server)
+- **Built-in MCP server:** `codemap-lint mcp` / `codemap-lint mcp --lean` (stdio JSON-RPC server) — see [MCP Server Guide](mcp.md)
 - **Build from a local checkout:**
 
 ```bash
