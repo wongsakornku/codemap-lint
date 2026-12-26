@@ -1,0 +1,137 @@
+name: codemap-lint
+description: Zero-build cross-layer wiring verifier for CI and AI coding agents
+author: wongsakornku
+branding:
+  icon: check-circle
+  color: green
+
+inputs:
+  version:
+    description: Release tag/version to download (e.g. v0.2.0, latest, or source)
+    required: false
+    default: latest
+  mode:
+    description: Execution mode (check, diff, or check-docs)
+    required: false
+    default: check
+  strict:
+    description: Exit non-zero on informational/strict findings
+    required: false
+    default: "false"
+  min-confidence:
+    description: Minimum confidence level for wiring checks (low, medium, high)
+    required: false
+    default: ""
+  baseline:
+    description: Optional path to a baseline TOML/JSON file
+    required: false
+    default: ""
+  sarif-file:
+    description: Optional path to write SARIF 2.1.0 output (supported for check and check-docs)
+    required: false
+    default: ""
+  args:
+    description: Extra CLI arguments passed verbatim to codemap-lint
+    required: false
+    default: ""
+  working-directory:
+    description: Directory to run codemap-lint in
+    required: false
+    default: .
+
+outputs:
+  sarif-file:
+    description: Path to the generated SARIF file when sarif-file input is set
+    value: ${{ steps.run.outputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install codemap-lint
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [[ "${INPUT_VERSION}" == "source" ]]; then
+          cargo install --path "${GITHUB_ACTION_PATH}" --locked
+          echo "bin=$(command -v codemap-lint)" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64)  TARGET="x86_64-unknown-linux-musl" ;;
+          Linux-aarch64) TARGET="aarch64-unknown-linux-musl" ;;
+          Darwin-x86_64) TARGET="x86_64-apple-darwin" ;;
+          Darwin-arm64)  TARGET="aarch64-apple-darwin" ;;
+          *)
+            echo "::error::Unsupported runner platform: $(uname -s)-$(uname -m)"
+            exit 1
+            ;;
+        esac
+
+        if [[ "${INPUT_VERSION}" == "latest" ]]; then
+          URL="https://github.com/wongsakornku/codemap-lint/releases/latest/download/codemap-lint-${TARGET}.tar.gz"
+        else
+          TAG="${INPUT_VERSION#v}"
+          URL="https://github.com/wongsakornku/codemap-lint/releases/download/v${TAG}/codemap-lint-${TARGET}.tar.gz"
+        fi
+
+        INSTALL_DIR="${RUNNER_TEMP}/codemap-lint-bin"
+        mkdir -p "${INSTALL_DIR}"
+        curl -fsSL "${URL}" | tar -xz -C "${INSTALL_DIR}"
+        chmod +x "${INSTALL_DIR}/codemap-lint"
+        echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+        echo "bin=${INSTALL_DIR}/codemap-lint" >> "${GITHUB_OUTPUT}"
+
+    - name: Run codemap-lint
+      id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        CODEMAP_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_MIN_CONFIDENCE: ${{ inputs.min-confidence }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_ARGS: ${{ inputs.args }}
+      run: |
+        set -euo pipefail
+        CMD=("${CODEMAP_BIN}")
+        case "${INPUT_MODE}" in
+          check)      CMD+=(--check) ;;
+          diff)       CMD+=(--diff) ;;
+          check-docs) CMD+=(--check-docs) ;;
+          *)
+            echo "::error::Invalid mode '${INPUT_MODE}' (expected check, diff, or check-docs)"
+            exit 2
+            ;;
+        esac
+
+        if [[ "${INPUT_STRICT}" == "true" ]]; then
+          CMD+=(--strict)
+        fi
+        if [[ -n "${INPUT_MIN_CONFIDENCE}" ]]; then
+          CMD+=(--min-confidence "${INPUT_MIN_CONFIDENCE}")
+        fi
+        if [[ -n "${INPUT_BASELINE}" ]]; then
+          CMD+=(--baseline "${INPUT_BASELINE}")
+        fi
+        if [[ -n "${INPUT_ARGS}" ]]; then
+          # shellcheck disable=SC2206
+          EXTRA=(${INPUT_ARGS})
+          CMD+=("${EXTRA[@]}")
+        fi
+
+        if [[ -n "${INPUT_SARIF_FILE}" ]]; then
+          echo "sarif-file=${INPUT_SARIF_FILE}" >> "${GITHUB_OUTPUT}"
+          set +e
+          "${CMD[@]}" --format sarif > "${INPUT_SARIF_FILE}"
+          STATUS=$?
+          set -e
+          exit "${STATUS}"
+        fi
+
+        "${CMD[@]}"

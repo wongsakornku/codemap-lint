@@ -1,0 +1,27 @@
+{
+  "name": "codemap-lint",
+  "version": "0.2.0",
+  "description": "Zero-build cross-layer wiring verifier for CI and AI coding agents",
+  "license": "MIT",
+  "homepage": "https://github.com/wongsakornku/codemap-lint",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wongsakornku/codemap-lint.git"
+  },
+  "bin": {
+    "codemap-lint": "bin/codemap-lint.js"
+  },
+  "files": [
+    "bin/codemap-lint.js"
+  ],
+  "optionalDependencies": {
+    "@codemap-lint/linux-x64": "0.2.0",
+    "@codemap-lint/linux-arm64": "0.2.0",
+    "@codemap-lint/darwin-x64": "0.2.0",
+    "@codemap-lint/darwin-arm64": "0.2.0",
+    "@codemap-lint/win32-x64": "0.2.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
