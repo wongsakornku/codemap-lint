@@ -424,6 +424,19 @@ pub struct HttpWrapper {
     pub path_arg: usize,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RouteRule {
+    pub name: String,
+    pub extensions: Vec<String>,
+    pub pattern: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub hint: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProjectConfig {
     pub exclude: Vec<String>,
@@ -437,6 +450,7 @@ pub struct ProjectConfig {
     pub external_api: HashMap<String, String>,
     pub output_limit: usize,
     pub http_wrappers: Vec<HttpWrapper>,
+    pub route_rules: Vec<RouteRule>,
     pub source: Option<PathBuf>,
 }
 
@@ -454,6 +468,7 @@ impl Default for ProjectConfig {
             external_api: HashMap::new(),
             output_limit: DEFAULT_OUTPUT_LIMIT,
             http_wrappers: Vec::new(),
+            route_rules: Vec::new(),
             source: None,
         }
     }

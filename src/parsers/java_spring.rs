@@ -86,7 +86,11 @@ re!(
 );
 re!(
     spring_method_map_re,
-    r#"@(Get|Post|Put|Delete|Patch|Request)Mapping(?:\s*\(([^)]*)\))?"#
+    r#"@(Get|Post|Put|Delete|Patch|Request|Http)(?:Mapping|Exchange)(?:\s*\(([^)]*)\))?"#
+);
+re!(
+    http_exchange_method_re,
+    r#"\bmethod\s*=\s*"(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)""#
 );
 re!(quoted_str_re, r#"^["']([^"']*)["']$"#);
 re!(req_method_re, r"RequestMethod\.(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b");
@@ -246,9 +250,32 @@ fn unique_paths(paths: impl IntoIterator<Item = SpringPath>) -> Vec<SpringPath> 
     out
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JvmMaskState {
+    pub in_block_comment: bool,
+    pub in_text_block: bool,
+}
+
 pub fn mask_jvm_comments_and_strings(line: &str, in_block_comment: bool) -> (String, String, bool) {
-    if !in_block_comment && !line.contains("/*") && !line.contains("//") && !line.contains('"') && !line.contains('\'') {
-        return (line.to_string(), line.to_string(), false);
+    let (code, masked, next) = mask_jvm_comments_and_strings_state(
+        line,
+        JvmMaskState {
+            in_block_comment,
+            in_text_block: false,
+        },
+    );
+    (code, masked, next.in_block_comment)
+}
+
+pub fn mask_jvm_comments_and_strings_state(line: &str, state: JvmMaskState) -> (String, String, JvmMaskState) {
+    if !state.in_block_comment
+        && !state.in_text_block
+        && !line.contains("/*")
+        && !line.contains("//")
+        && !line.contains('"')
+        && !line.contains('\'')
+    {
+        return (line.to_string(), line.to_string(), state);
     }
     let chars: Vec<char> = line.chars().collect();
     let n = chars.len();
@@ -256,7 +283,8 @@ pub fn mask_jvm_comments_and_strings(line: &str, in_block_comment: bool) -> (Str
     let mut bracket_chars = Vec::with_capacity(n);
     let mut in_sq = false;
     let mut in_dq = false;
-    let mut in_block = in_block_comment;
+    let mut in_block = state.in_block_comment;
+    let mut in_text_block = state.in_text_block;
     let mut i = 0;
     while i < n {
         let ch = chars[i];
@@ -273,17 +301,38 @@ pub fn mask_jvm_comments_and_strings(line: &str, in_block_comment: bool) -> (Str
             i += 1;
             continue;
         }
+        if in_text_block {
+            if ch == '\\' && i + 1 < n {
+                let next_ch = chars[i + 1];
+                code_chars.push(ch);
+                code_chars.push(next_ch);
+                bracket_chars.extend([' ', ' ']);
+                i += 2;
+                continue;
+            }
+            if ch == '"' && i + 2 < n && chars[i + 1] == '"' && chars[i + 2] == '"' {
+                code_chars.extend(['"', '"', '"']);
+                bracket_chars.extend([' ', ' ', ' ']);
+                in_text_block = false;
+                i += 3;
+                continue;
+            }
+            code_chars.push(ch);
+            bracket_chars.push(' ');
+            i += 1;
+            continue;
+        }
         if in_dq || in_sq {
             if ch == '\\' && i + 1 < n {
                 let next_ch = chars[i + 1];
                 code_chars.push(ch);
                 code_chars.push(next_ch);
-                bracket_chars.extend(std::iter::repeat_n(' ', ch.len_utf8() + next_ch.len_utf8()));
+                bracket_chars.extend([' ', ' ']);
                 i += 2;
                 continue;
             }
             code_chars.push(ch);
-            bracket_chars.extend(std::iter::repeat_n(' ', ch.len_utf8()));
+            bracket_chars.push(' ');
             if (in_dq && ch == '"') || (in_sq && ch == '\'') {
                 in_dq = false;
                 in_sq = false;
@@ -307,6 +356,13 @@ pub fn mask_jvm_comments_and_strings(line: &str, in_block_comment: bool) -> (Str
                 break;
             }
         }
+        if ch == '"' && i + 2 < n && chars[i + 1] == '"' && chars[i + 2] == '"' {
+            in_text_block = true;
+            code_chars.extend(['"', '"', '"']);
+            bracket_chars.extend([' ', ' ', ' ']);
+            i += 3;
+            continue;
+        }
         if ch == '"' {
             in_dq = true;
             code_chars.push(ch);
@@ -321,16 +377,23 @@ pub fn mask_jvm_comments_and_strings(line: &str, in_block_comment: bool) -> (Str
         }
         i += 1;
     }
-    (code_chars.into_iter().collect(), bracket_chars.into_iter().collect(), in_block)
+    (
+        code_chars.into_iter().collect(),
+        bracket_chars.into_iter().collect(),
+        JvmMaskState {
+            in_block_comment: in_block,
+            in_text_block,
+        },
+    )
 }
 
 pub fn jvm_source_lines(lines: &[String]) -> (Vec<String>, Vec<String>) {
     let mut code_lines = Vec::with_capacity(lines.len());
     let mut masked_lines = Vec::with_capacity(lines.len());
-    let mut in_comment = false;
+    let mut state = JvmMaskState::default();
     for raw in lines {
-        let (code, masked, next) = mask_jvm_comments_and_strings(raw, in_comment);
-        in_comment = next;
+        let (code, masked, next) = mask_jvm_comments_and_strings_state(raw, state);
+        state = next;
         code_lines.push(code);
         masked_lines.push(masked);
     }
@@ -865,10 +928,22 @@ pub fn extract_spring_mapping_specs(ann_text: &str, default_method: Option<&str>
     for m in spring_method_map_re().captures_iter(ann_text) {
         let kind = m[1].to_uppercase();
         let args = m.get(2).map(|g| g.as_str()).unwrap_or("").trim();
-        let methods = if kind == "REQUEST" {
+        let methods = if kind == "REQUEST" || kind == "HTTP" {
             let found: Vec<String> = req_method_re().captures_iter(args).map(|c| c[1].to_string()).collect();
             if !found.is_empty() {
                 found
+            } else if kind == "HTTP" {
+                let by_str: Vec<String> = http_exchange_method_re()
+                    .captures_iter(args)
+                    .map(|c| c[1].to_string())
+                    .collect();
+                if !by_str.is_empty() {
+                    by_str
+                } else if let Some(d) = default_method {
+                    vec![d.to_string()]
+                } else {
+                    vec!["ANY".into()]
+                }
             } else if let Some(d) = default_method {
                 vec![d.to_string()]
             } else {

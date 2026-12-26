@@ -1,0 +1,34 @@
+# Built-in declarative route rule pack (loaded via include_str!).
+# Each rule uses a regex with a required (?P<path>...) capture group and an
+# optional (?P<method>...) capture group (or fixed `method`).
+# Rules only scan files matching `extensions` AND containing `hint`.
+
+[[route_rules]]
+name = "koa-router"
+extensions = [".js", ".ts", ".mjs", ".cjs", ".mts", ".cts"]
+hint = "@koa/router"
+pattern = '''(?m)^\s*[\w$.]+\.(?P<method>get|post|put|patch|delete|all)\s*\(\s*['"`](?P<path>/[^'"`]*)['"`]'''
+
+[[route_rules]]
+name = "koa-router-legacy"
+extensions = [".js", ".ts", ".mjs", ".cjs", ".mts", ".cts"]
+hint = "koa-router"
+pattern = '''(?m)^\s*[\w$.]+\.(?P<method>get|post|put|patch|delete|all)\s*\(\s*['"`](?P<path>/[^'"`]*)['"`]'''
+
+[[route_rules]]
+name = "huma"
+extensions = [".go"]
+hint = "huma."
+pattern = '''(?m)\bhuma\.(?P<method>Get|Post|Put|Patch|Delete)\s*\(\s*[\w.]+\s*,\s*["`](?P<path>/[^"`]*)["`]'''
+
+[[route_rules]]
+name = "gorilla-mux"
+extensions = [".go"]
+hint = "gorilla/mux"
+pattern = '''(?m)\.HandleFunc\s*\(\s*["`](?P<path>/[^"`]*)["`][^)\n]*\)(?:\s*\.Methods\s*\(\s*["`](?P<method>[A-Z]+)["`])?'''
+
+[[route_rules]]
+name = "elysia"
+extensions = [".ts", ".js", ".mts", ".mjs"]
+hint = "elysia"
+pattern = '''(?m)\.(?P<method>get|post|put|patch|delete|all)\s*\(\s*['"`](?P<path>/[^'"`]*)['"`]'''

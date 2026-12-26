@@ -4451,3 +4451,185 @@ fn pr_summary_reports_routes_wiring_errors_and_unprotected_mutating_routes() {
 
     fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn test_phase1_outline_registry_and_syntax_gaps() {
+    let tmp = tempfile_dir("phase1-syntax-gaps");
+    fs::create_dir_all(tmp.join("app/api/items")).unwrap();
+    fs::create_dir_all(tmp.join("src")).unwrap();
+
+    // Next.js App Router .mts route file
+    fs::write(
+        tmp.join("app/api/items/route.mts"),
+        "export async function GET() { return new Response('ok'); }\n",
+    )
+    .unwrap();
+
+    // Java 21 text block with braces/comments followed by Spring 6 @GetExchange
+    fs::write(
+        tmp.join("src/ItemsClient.java"),
+        "import org.springframework.web.service.annotation.GetExchange;\n\
+         import org.springframework.web.service.annotation.HttpExchange;\n\
+         @HttpExchange(\"/api/v2\")\n\
+         public interface ItemsClient {\n\
+             String TEMPLATE = \"\"\"\n\
+                 { \"not\": \"code\", \"url\": \"//fake\" }\n\
+                 \"\"\";\n\
+             @GetExchange(\"/items\")\n\
+             String listItems();\n\
+         }\n",
+    )
+    .unwrap();
+
+    // Outline via unified ALL_ADAPTERS registry includes Next.js and Spring
+    let next_outline = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--outline", "app/api/items/route.mts", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(next_outline.status.code(), Some(0));
+    let next_text = String::from_utf8_lossy(&next_outline.stdout);
+    assert!(next_text.contains("/api/items"), "missing Next.js .mts route in outline: {next_text}");
+
+    let spring_outline = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--outline", "src/ItemsClient.java", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(spring_outline.status.code(), Some(0));
+    let spring_text = String::from_utf8_lossy(&spring_outline.stdout);
+    assert!(spring_text.contains("/api/v2/items"), "missing Spring @GetExchange route in outline: {spring_text}");
+
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn test_phase1_doctor_manifest_compatibility() {
+    let tmp = tempfile_dir("phase1-compat");
+    fs::write(
+        tmp.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\naxum = \"0.9\"\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("pom.xml"),
+        "<project><parent><artifactId>spring-boot-starter-parent</artifactId><version>5.0.0</version></parent><properties><java.version>29</java.version></properties></project>\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("pyproject.toml"),
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"mcp>=2.0\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("package.json"),
+        "{\"dependencies\": {\"@modelcontextprotocol/sdk\": \"^2.0.0\"}}\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let hints = body["version_hints"].as_array().expect("version_hints array");
+    let pkgs: Vec<&str> = hints.iter().filter_map(|h| h["package"].as_str()).collect();
+    for expected in ["edition", "axum", "spring-boot", "java", "mcp", "@modelcontextprotocol/sdk"] {
+        assert!(pkgs.contains(&expected), "missing hint for {expected} in {hints:?}");
+    }
+
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn test_phase2_oxc_ts_outline_modern_syntax() {
+    let tmp = tempfile_dir("phase2-oxc-ts");
+    fs::write(
+        tmp.join("modern.ts"),
+        "export enum Status { Ok = 1, Fail = 2 }\n\
+         export namespace Api {\n\
+           export type Id = string;\n\
+         }\n\
+         export interface Item { id: Api.Id }\n\
+         export const CONFIG = { url: `/v1/${`nested-${1}`}` } satisfies Record<string, string>;\n\
+         export { Status as CurrentStatus } from './modern';\n\
+         export function useItems<T extends Item = Item>(x: T): T {\n\
+           using handle = { [Symbol.dispose]() {} };\n\
+           return x;\n\
+         }\n\
+         @sealed\n\
+         export class Store {\n\
+           accessor count = 0;\n\
+           @log\n\
+           async load<T = string>(url: string): Promise<T> {\n\
+             return Promise.resolve('' as T);\n\
+           }\n\
+         }\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--outline", "modern.ts", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    for needle in ["Status", "Api", "Item", "CONFIG", "useItems", "Store", "count", "load"] {
+        assert!(text.contains(needle), "missing {needle} in oxc TS outline: {text}");
+    }
+
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn test_phase3_declarative_route_rules() {
+    let tmp = tempfile_dir("phase3-route-rules");
+    fs::write(
+        tmp.join(".codemap.toml"),
+        "[[route_rules]]\n\
+         name = \"internal-py\"\n\
+         extensions = [\".py\"]\n\
+         hint = \"@my_route\"\n\
+         method = \"POST\"\n\
+         prefix = \"/api/v3\"\n\
+         pattern = '@my_route\\(\"(?P<path>/[^\"]+)\"\\)'\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("server.py"),
+        "@my_route(\"/items\")\ndef create_item():\n    return {}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("router.ts"),
+        "import Router from '@koa/router';\nconst router = new Router();\nrouter.get('/api/koa/users', () => {});\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("client.js"),
+        "fetch('/api/v3/items', { method: 'POST' });\nfetch('/api/koa/users', { method: 'GET' });\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&out.stdout));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["unmapped_fetches"].as_array().map(|a| a.len()).unwrap_or(0), 0, "{body}");
+    assert_eq!(body["method_mismatches"].as_array().map(|a| a.len()).unwrap_or(0), 0, "{body}");
+
+    let doctor = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(doctor.status.code(), Some(0));
+    let doc_body: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let detected = doc_body["detected_frameworks"].as_array().unwrap();
+    assert!(
+        detected.iter().any(|v| v == "custom_rules"),
+        "expected custom_rules in doctor detected_frameworks: {detected:?}"
+    );
+
+    fs::remove_dir_all(tmp).unwrap();
+}

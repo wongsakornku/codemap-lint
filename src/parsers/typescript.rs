@@ -216,6 +216,9 @@ fn ts_type_or_block_end(lines: &[String], start_idx: usize) -> usize {
 }
 
 pub fn outline_ts_react(lines: &[String], route_path: &str) -> Vec<OutlineItem> {
+    if let Some(items) = crate::parsers::oxc_ts::outline_ts_with_oxc(lines, route_path) {
+        return items;
+    }
     let mut items = Vec::new();
     let mut brace_depth = 0i32;
     let mut containers: Vec<(i32, String)> = Vec::new();

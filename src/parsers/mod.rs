@@ -6,6 +6,7 @@ pub mod html_templates;
 pub mod java_spring;
 pub mod javascript;
 pub mod js_source;
+pub mod oxc_ts;
 pub mod py_ast;
 pub mod python;
 pub mod robot;

@@ -28,6 +28,12 @@ const SPRING_HINT_TOKENS: &[&str] = &[
     "@PutMapping",
     "@DeleteMapping",
     "@PatchMapping",
+    "@HttpExchange",
+    "@GetExchange",
+    "@PostExchange",
+    "@PutExchange",
+    "@DeleteExchange",
+    "@PatchExchange",
     "RouterFunctions",
     "RouterFunction",
     "coRouter",
@@ -37,7 +43,7 @@ const SPRING_HINT_TOKENS: &[&str] = &[
 
 fn mapping_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"@(?:Get|Post|Put|Delete|Patch|Request)Mapping\b").unwrap())
+    RE.get_or_init(|| Regex::new(r"@(?:(?:Get|Post|Put|Delete|Patch|Request)Mapping|(?:Get|Post|Put|Delete|Patch|Http)Exchange)\b").unwrap())
 }
 fn dsl_nest_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();

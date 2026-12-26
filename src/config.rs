@@ -8,14 +8,16 @@ use crate::constants::{
     JS_TS_EXTS, PYPROJECT_FILENAME,
 };
 use crate::models::{
-    DocsConfig, DuplicateHelpersConfig, HttpWrapper, ProjectConfig, ServiceConfig, SettingsConfig,
+    DocsConfig, DuplicateHelpersConfig, HttpWrapper, ProjectConfig, RouteRule, ServiceConfig,
+    SettingsConfig,
 };
 use crate::parsers::js_source::is_identifier;
 
 const TOP_KEYS: &[&str] = &[
     "project", "settings", "services", "duplicate_helpers", "docs", "baseline", "external_api",
-    "output", "wrappers",
+    "output", "wrappers", "route_rules",
 ];
+const ROUTE_RULE_KEYS: &[&str] = &["name", "extensions", "pattern", "method", "prefix", "hint"];
 const PROJECT_KEYS: &[&str] = &["exclude", "api_prefixes", "max_file_bytes"];
 const SETTINGS_KEYS: &[&str] = &["sources", "strict_getters"];
 const SERVICE_KEYS: &[&str] = &["name", "route_files", "web_files"];
@@ -259,6 +261,58 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
         }
     }
 
+    let mut route_rules = Vec::new();
+    if let Some(raw_rules) = root.get("route_rules") {
+        let arr = raw_rules
+            .as_array()
+            .ok_or_else(|| "route_rules must be an array of tables".to_string())?;
+        for (idx, item) in arr.iter().enumerate() {
+            let rt = reject_unknown_keys(item, ROUTE_RULE_KEYS, &format!("route_rules[{idx}]"))?;
+            let name = rt
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("route_rules[{idx}] requires a non-empty name"))?
+                .to_string();
+            let extensions = str_tuple(rt.get("extensions"), Vec::new());
+            if extensions.is_empty() {
+                return Err(format!("route_rules[{idx}] requires non-empty extensions"));
+            }
+            let pattern = rt
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("route_rules[{idx}] requires a non-empty pattern"))?
+                .to_string();
+            if let Err(err) = Regex::new(&pattern) {
+                return Err(format!("route_rules[{idx}] has invalid regex: {err}"));
+            }
+            let method = rt
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let prefix = rt
+                .get("prefix")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let hint = rt
+                .get("hint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            route_rules.push(RouteRule {
+                name,
+                extensions,
+                pattern,
+                method,
+                prefix,
+                hint,
+            });
+        }
+    }
+
     Ok(ProjectConfig {
         exclude,
         api_prefixes,
@@ -271,6 +325,7 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
         external_api,
         output_limit,
         http_wrappers,
+        route_rules,
         source: None,
     })
 }

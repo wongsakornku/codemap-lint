@@ -116,6 +116,15 @@ impl CodeMapEngine {
             let _p = crate::profile::scope("facts.adapter_rust");
             facts.merge(RustWebAdapter.extract_facts(discovered, &self.root, &mut self.cache, &self.config));
         }
+        {
+            let _p = crate::profile::scope("facts.adapter_custom_rules");
+            facts.merge(crate::frameworks::custom_rules::CustomRulesAdapter.extract_facts(
+                discovered,
+                &self.root,
+                &mut self.cache,
+                &self.config,
+            ));
+        }
 
         let html_and_jsp: Vec<String> = discovered.html_files.iter().chain(discovered.jsp_files.iter()).cloned().collect();
         let (axios_imports, http_imports) = if !discovered.ts_files.is_empty() || !discovered.js_non_vendor_files.is_empty() {
@@ -525,51 +534,12 @@ impl CodeMapEngine {
     fn outline_project_routes(
         &mut self, paths: &[String], discovered: Option<&DiscoveredFiles>,
     ) -> HashMap<String, Vec<RouteDef>> {
-        let fastapi = paths.iter().any(|path| path.ends_with(".py") && self.cache.read_text(path).contains("APIRouter"));
-        let flask = paths.iter().any(|path| {
-            if !path.ends_with(".py") {
-                return false;
-            }
-            let txt = self.cache.read_text(path);
-            txt.contains('@')
-                && (!txt.contains("APIRouter") || txt.contains("Blueprint") || txt.contains("Flask"))
-                && [".route", ".get", ".post", ".put", ".delete", ".patch"]
-                    .iter()
-                    .any(|verb| txt.contains(verb))
-        });
-        let node = paths.iter().any(|path| has_ext(path, JS_TS_EXTS));
-        let trpc = paths.iter().any(|path| {
-            if !has_ext(path, JS_TS_EXTS) {
-                return false;
-            }
-            let txt = self.cache.read_text(path);
-            txt.contains("router(")
-                || txt.contains("router<")
-                || txt.contains("createTRPCRouter(")
-                || txt.contains("createTRPCRouter<")
-                || txt.contains("TRPCRouterRecord")
-                || txt.contains("Procedure")
-        });
-        let mcp = paths.iter().any(|path| {
-            if !(path.ends_with(".py") || has_ext(path, JS_TS_EXTS)) {
-                return false;
-            }
-            let txt = self.cache.read_text(path);
-            (txt.contains("FastMCP")
-                || txt.contains("fastmcp")
-                || txt.contains("McpServer")
-                || txt.contains("from mcp")
-                || txt.contains("import mcp")
-                || txt.contains("@modelcontextprotocol/"))
-                && [".tool", ".registerTool", ".addTool", ".resource", ".registerResource", ".addResource"]
-                    .iter()
-                    .any(|kw| txt.contains(kw))
-        });
-        let sveltekit = paths.iter().any(|path| {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            name.starts_with("+server.")
-        });
-        if !fastapi && !flask && !node && !trpc && !mcp && !sveltekit {
+        let relevant: Vec<&dyn crate::frameworks::FrameworkAdapter> = crate::frameworks::ALL_ADAPTERS
+            .iter()
+            .copied()
+            .filter(|adapter| adapter.outline_relevant(paths, &mut self.cache))
+            .collect();
+        if relevant.is_empty() {
             return HashMap::new();
         }
         let owned;
@@ -581,23 +551,8 @@ impl CodeMapEngine {
             }
         };
         let mut routes = Vec::new();
-        if fastapi {
-            routes.extend(FastAPIAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
-        }
-        if flask {
-            routes.extend(FlaskAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
-        }
-        if node {
-            routes.extend(NodeWebAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
-        }
-        if trpc {
-            routes.extend(TrpcAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
-        }
-        if mcp {
-            routes.extend(McpAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
-        }
-        if sveltekit {
-            routes.extend(SvelteKitAdapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
+        for adapter in relevant {
+            routes.extend(adapter.extract_facts(files, &self.root, &mut self.cache, &self.config).routes);
         }
         outline_routes_by_file(&routes)
     }
@@ -1483,19 +1438,11 @@ impl CodeMapEngine {
         self.cache.clear();
         let discovered = self.discover();
         let mut detected = Vec::new();
-        if FastAPIAdapter.detect(&discovered, &mut self.cache) { detected.push("fastapi"); }
-        if FlaskAdapter.detect(&discovered, &mut self.cache) { detected.push("flask"); }
-        if DjangoAdapter.detect(&discovered, &mut self.cache) { detected.push("django"); }
-        if NextJSAdapter.detect(&discovered, &mut self.cache) { detected.push("nextjs"); }
-        if NodeWebAdapter.detect(&discovered, &mut self.cache) { detected.push("node_web"); }
-        if ViteAdapter.detect(&discovered, &mut self.cache) { detected.push("vite"); }
-        if TanStackStartAdapter.detect(&discovered, &mut self.cache) { detected.push("tanstack"); }
-        if SvelteKitAdapter.detect(&discovered, &self.root) { detected.push("sveltekit"); }
-        if TrpcAdapter.detect(&discovered, &mut self.cache) { detected.push("trpc"); }
-        if McpAdapter.detect(&discovered, &mut self.cache) { detected.push("mcp"); }
-        if SpringBootAdapter.detect(&discovered, &mut self.cache) { detected.push("spring"); }
-        if GoWebAdapter.detect(&discovered, &mut self.cache) { detected.push("go_web"); }
-        if RustWebAdapter.detect(&discovered, &mut self.cache) { detected.push("rust_web"); }
+        for adapter in crate::frameworks::ALL_ADAPTERS {
+            if adapter.detect(&discovered, &self.root, &mut self.cache) {
+                detected.push(adapter.id());
+            }
+        }
         let (version_hints, version_diags) = check_manifest_versions(&discovered, &self.root, &mut self.cache);
         let mut diagnostics: Vec<Value> = self.cache.diagnostics.iter().map(|d| {
             let mut rel_diag = d.clone();

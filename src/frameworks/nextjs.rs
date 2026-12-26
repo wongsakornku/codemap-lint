@@ -185,12 +185,12 @@ fn rewrite_prefixes(js: &JsSource) -> (HashSet<String>, Vec<Token>) {
 
 fn pages_api_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:^|/)pages/(api/.+)\.(?:tsx?|jsx?|mjs)$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?:^|/)pages/(api/.+)\.(?:tsx?|jsx?|mjs|cts|mts)$").unwrap())
 }
 
 fn next_route_file_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:^|/)app/(?:(.+)/)?route\.(?:ts|tsx|js|mjs)$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?:^|/)app/(?:(.+)/)?route\.(?:ts|tsx|js|mjs|cts|mts)$").unwrap())
 }
 
 fn route_group_re() -> &'static Regex {

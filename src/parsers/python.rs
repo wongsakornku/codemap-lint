@@ -811,6 +811,15 @@ impl PyFindCtx<'_> {
                             self.walk_stmts(module, &s.orelse, cls_ctx);
                             self.walk_stmts(module, &s.finalbody, cls_ctx);
                         }
+                        Stmt::Match(s) => {
+                            self.walk_expr(module, &s.subject);
+                            for case in &s.cases {
+                                if let Some(guard) = &case.guard {
+                                    self.walk_expr(module, guard);
+                                }
+                                self.walk_stmts(module, &case.body, cls_ctx);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -955,6 +964,7 @@ fn walk_stmt_exprs(stmt: &Stmt, f: &mut dyn FnMut(&Expr)) {
         Stmt::AsyncFor(s) => { f(&s.iter); f(&s.target); }
         Stmt::With(s) => { for i in &s.items { f(&i.context_expr); } }
         Stmt::AsyncWith(s) => { for i in &s.items { f(&i.context_expr); } }
+        Stmt::TypeAlias(s) => f(&s.value),
         _ => {}
     }
 }

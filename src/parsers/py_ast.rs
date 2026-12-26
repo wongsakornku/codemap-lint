@@ -251,6 +251,7 @@ fn walk_stmt_calls<'a, const INCLUDE_NESTED: bool>(stmt: &'a Stmt, out: &mut Vec
         }
         Stmt::Assert(s) => walk_expr_calls(&s.test, out),
         Stmt::Expr(s) => walk_expr_calls(&s.value, out),
+        Stmt::TypeAlias(s) => walk_expr_calls(&s.value, out),
         _ => {}
     }
 }

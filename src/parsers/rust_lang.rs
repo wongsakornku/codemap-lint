@@ -10,10 +10,10 @@ pub const RUST_NON_CALLS: &[&str] = &[
     "if", "while", "for", "match", "loop", "return", "fn", "let", "mut", "pub", "struct", "enum",
     "trait", "impl", "mod", "use", "where", "async", "await", "move", "unsafe", "extern", "type",
     "const", "static", "ref", "in", "as", "else", "break", "continue", "crate", "super", "self",
-    "Self", "macro_rules",
+    "Self", "macro_rules", "gen",
 ];
 
-const ITEM_QUALIFIERS: &[&str] = &["async", "unsafe", "default"];
+const ITEM_QUALIFIERS: &[&str] = &["async", "unsafe", "default", "gen"];
 const ENV_FN_NAMES: &[&str] = &["var", "var_os"];
 const ENV_MACROS: &[&str] = &["env", "option_env"];
 

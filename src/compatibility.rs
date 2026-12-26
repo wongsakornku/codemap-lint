@@ -377,6 +377,8 @@ fn check_pyproject(
             "fastapi" => (0, "0.x"),
             "flask" => (3, "3.x"),
             "django" => (5, "5.x"),
+            "mcp" => (1, "1.x"),
+            "fastmcp" => (2, "2.x"),
             _ => return,
         };
         if major > max_major {
@@ -537,6 +539,7 @@ fn check_package_json(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut
                 "@sveltejs/kit" => (2, "2.x"),
                 "@trpc/server" => (11, "11.x"),
                 "@tanstack/react-start" => (1, "1.x"),
+                "@modelcontextprotocol/sdk" => (1, "1.x"),
                 _ => continue,
             };
             if major > max_major {
@@ -616,6 +619,86 @@ pub fn enrich_py001_diagnostics(
     }
 }
 
+fn check_cargo_toml(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>) {
+    let Ok(val) = toml::from_str::<toml::Value>(text) else {
+        return;
+    };
+    if let Some(edition) = val
+        .get("package")
+        .and_then(|p| p.get("edition"))
+        .and_then(|v| v.as_str())
+        && let Ok(ed) = edition.trim().parse::<u32>()
+        && ed > 2024
+    {
+        push_hint(hints, diags, rel, "rust", "edition", edition, "2024");
+    }
+    let check_dep = |name: &str, spec: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>| {
+        let Some((major, minor)) = parse_lower_bound_version(spec) else {
+            return;
+        };
+        let (exceeded, tested_label) = match name {
+            "axum" => ((major, minor) > (0, 8), "0.8.x"),
+            "actix-web" => (major > 4, "4.x"),
+            "rocket" => ((major, minor) > (0, 5), "0.5.x"),
+            _ => return,
+        };
+        if exceeded {
+            push_hint(hints, diags, rel, "rust", name, spec, tested_label);
+        }
+    };
+    for section in ["dependencies", "dev-dependencies"] {
+        let Some(table) = val.get(section).and_then(|v| v.as_table()) else {
+            continue;
+        };
+        for (name, spec_val) in table {
+            let spec = spec_val
+                .as_str()
+                .or_else(|| spec_val.get("version").and_then(|v| v.as_str()));
+            if let Some(s) = spec {
+                check_dep(name, s, hints, diags);
+            }
+        }
+    }
+}
+
+fn check_pom_xml(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>) {
+    static SPRING_BOOT_RE: OnceLock<Regex> = OnceLock::new();
+    let sb_re = SPRING_BOOT_RE.get_or_init(|| {
+        Regex::new(r"(?s)<artifactId>\s*spring-boot-starter-parent\s*</artifactId>\s*<version>\s*([^<\s]+)\s*</version>")
+            .unwrap()
+    });
+    if let Some(caps) = sb_re.captures(text)
+        && let Some((major, _)) = parse_lower_bound_version(&caps[1])
+        && major > 4
+    {
+        push_hint(hints, diags, rel, "jvm", "spring-boot", &caps[1], "3.x/4.x");
+    }
+    static JAVA_VER_RE: OnceLock<Regex> = OnceLock::new();
+    let jv_re = JAVA_VER_RE.get_or_init(|| {
+        Regex::new(r"<(?:java\.version|maven\.compiler\.(?:source|release))>\s*(\d+)\s*</").unwrap()
+    });
+    if let Some(caps) = jv_re.captures(text)
+        && let Ok(ver) = caps[1].parse::<u32>()
+        && ver > 25
+    {
+        push_hint(hints, diags, rel, "jvm", "java", &caps[1], "25");
+    }
+}
+
+fn check_gradle(rel: &str, text: &str, hints: &mut Vec<Value>, diags: &mut Vec<Diagnostic>) {
+    static SB_PLUGIN_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SB_PLUGIN_RE.get_or_init(|| {
+        Regex::new(r#"org\.springframework\.boot["']?\s*(?:\)|,)?\s*version\s*\(?["']([^"']+)["']"#)
+            .unwrap()
+    });
+    if let Some(caps) = re.captures(text)
+        && let Some((major, _)) = parse_lower_bound_version(&caps[1])
+        && major > 4
+    {
+        push_hint(hints, diags, rel, "jvm", "spring-boot", &caps[1], "3.x/4.x");
+    }
+}
+
 pub fn check_manifest_versions(
     discovered: &DiscoveredFiles,
     root: &Path,
@@ -625,7 +708,10 @@ pub fn check_manifest_versions(
     let mut diags = Vec::new();
     for fp in &discovered.all_files {
         let name = file_name(fp);
-        if !matches!(name, "pyproject.toml" | "go.mod" | "package.json") {
+        if !matches!(
+            name,
+            "pyproject.toml" | "go.mod" | "package.json" | "Cargo.toml" | "pom.xml" | "build.gradle" | "build.gradle.kts"
+        ) {
             continue;
         }
         let rel = rel_path(fp, root);
@@ -634,6 +720,9 @@ pub fn check_manifest_versions(
             "pyproject.toml" => check_pyproject(&rel, &text, &mut hints, &mut diags),
             "go.mod" => check_go_mod(&rel, &text, &mut hints, &mut diags),
             "package.json" => check_package_json(&rel, &text, &mut hints, &mut diags),
+            "Cargo.toml" => check_cargo_toml(&rel, &text, &mut hints, &mut diags),
+            "pom.xml" => check_pom_xml(&rel, &text, &mut hints, &mut diags),
+            "build.gradle" | "build.gradle.kts" => check_gradle(&rel, &text, &mut hints, &mut diags),
             _ => {}
         }
     }
