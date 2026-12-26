@@ -1,0 +1,39 @@
+name: codemap-lint (PR Summary)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  pr-summary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install codemap-lint
+        run: curl -fsSL https://github.com/wongsakornku/codemap-lint/releases/latest/download/codemap-lint-x86_64-unknown-linux-musl.tar.gz | tar -xz -C /usr/local/bin
+
+      - name: Generate Markdown PR summary
+        id: summary
+        continue-on-error: true
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          codemap-lint --diff "origin/${BASE_REF}" --pr-summary --strict > pr-summary.md
+          echo "exit_code=0" >> "$GITHUB_OUTPUT"
+
+      - name: Post PR summary comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr comment "$PR_NUMBER" --body-file pr-summary.md --edit-last || gh pr comment "$PR_NUMBER" --body-file pr-summary.md
+
+      - name: Fail job if strict check reported wiring errors
+        if: steps.summary.outcome == 'failure'
+        run: exit 1
