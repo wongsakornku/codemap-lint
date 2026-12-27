@@ -12,7 +12,7 @@ use crate::compatibility::{
 };
 use crate::config::load_config;
 use crate::diff_scope::{DiffScope, outline_counterparts, scope_check};
-use crate::constants::{has_ext, DEFAULT_OUTPUT_LIMIT, HTML_EXTS, JS_EXTS, JS_TS_EXTS, JSP_EXTS, JVM_EXTS, MIN_QUERY_LEN, ROBOT_EXTS, TS_EXTS, VERSION};
+use crate::constants::{has_ext, DEFAULT_OUTPUT_LIMIT, HTML_EXTS, JS_EXTS, JS_TS_EXTS, JSP_EXTS, JVM_EXTS, MIN_QUERY_LEN, ROBOT_EXTS, VERSION};
 use crate::discovery::{discover_files_with_source_root, find_nested_git_repos, is_robot_artifact, rel_path};
 use crate::frameworks::common::{match_route_methods, normalize_api_path, route_match_key, RouteMatcher};
 use crate::frameworks::django::DjangoAdapter;
@@ -30,6 +30,7 @@ use crate::frameworks::trpc::TrpcAdapter;
 use crate::frameworks::vite::ViteAdapter;
 use crate::graph::{build_call_graph, shortest_path, walk_chain_in_direction};
 use crate::hotspots::{git_change_counts, git_diff_files, GitDiffOutcome};
+use crate::languages::LanguageId;
 use crate::models::{DiscoveredFiles, LayerFacts, OutlineItem, ProjectConfig, RouteDef};
 use crate::parsers::common::{cap_outline_text, collapse_ws, exact_text_pattern, SymbolQuery};
 use crate::parsers::css::{extract_css_id_selectors, outline_css_views};
@@ -40,11 +41,8 @@ use crate::parsers::java_spring::{extract_java_facts, find_java_symbols, index_k
 use crate::parsers::javascript::{extract_js_facts, find_js_symbols, imported_axios_clients, imported_http_wrappers, outline_js, outline_js_hooks, ApiRequestPatterns, JsExtractContext};
 use crate::parsers::python::{extract_python_facts, extract_static_setting_keys, find_python_symbols, outline_python_items};
 use crate::parsers::robot::{extract_robot_facts, find_robot_symbols, is_local_robot_request, outline_robot, robot_name};
-use crate::parsers::rust_lang::{extract_rust_facts, find_rust_symbols, outline_rust_source};
-use crate::parsers::sql::{
-    extract_sql_from_go, extract_sql_from_js, extract_sql_from_jvm, extract_sql_from_python,
-    extract_sql_from_rust, extract_sql_from_sql_file, has_sql_signal, outline_sql, SqlSnippet,
-};
+use crate::parsers::rust_lang::{extract_rust_facts, find_rust_symbols, outline_rust_ast, outline_rust_source};
+use crate::parsers::sql::{has_sql_signal, outline_sql, SqlSnippet};
 use crate::parsers::typescript::{extract_ts_facts, outline_ts_react, outline_ts_react_for_path};
 use crate::parsers::vue_sfc::vue_script_lines;
 
@@ -52,6 +50,28 @@ pub struct CodeMapEngine {
     pub root: PathBuf,
     pub config: ProjectConfig,
     pub cache: FileCache,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FactMode {
+    Check,
+    Diff,
+    Docs,
+    Routes,
+    Find,
+    Trace,
+}
+
+impl FactMode {
+    fn parser_mode(self) -> &'static str {
+        match self {
+            FactMode::Check | FactMode::Diff => "check",
+            FactMode::Docs => "docs",
+            FactMode::Routes => "routes",
+            FactMode::Find => "find",
+            FactMode::Trace => "trace",
+        }
+    }
 }
 
 impl CodeMapEngine {
@@ -78,7 +98,7 @@ impl CodeMapEngine {
         discover_files_with_source_root(&self.root, &self.config, self.cache.source_root())
     }
 
-    pub(crate) fn collect_facts(&mut self, discovered: &DiscoveredFiles, mode: &str, needles: Option<&HashSet<String>>) -> LayerFacts {
+    pub(crate) fn collect_facts(&mut self, discovered: &DiscoveredFiles, mode: FactMode, needles: Option<&HashSet<String>>) -> LayerFacts {
         let _p = crate::profile::scope("collect_facts");
         let mut facts = LayerFacts::default();
         let mut route_literals: HashMap<String, crate::frameworks::node_web::LiteralPositions> = HashMap::new();
@@ -121,7 +141,7 @@ impl CodeMapEngine {
         }
         if !discovered.go_files.is_empty() {
             let _p = crate::profile::scope("facts.adapter_go");
-            facts.merge(GoWebAdapter.extract_facts_with(discovered, &self.root, &mut self.cache, &self.config, mode == "trace" || mode == "diff"));
+            facts.merge(GoWebAdapter.extract_facts_with(discovered, &self.root, &mut self.cache, &self.config, matches!(mode, FactMode::Trace | FactMode::Diff)));
         }
         if !discovered.rust_files.is_empty() {
             let _p = crate::profile::scope("facts.adapter_rust");
@@ -147,16 +167,16 @@ impl CodeMapEngine {
         } else {
             (HashMap::new(), HashMap::new())
         };
-        if mode == "docs" {
+        if mode == FactMode::Docs {
             if !discovered.js_files.is_empty() {
                 let _p = crate::profile::scope("facts.js");
-                facts.merge(extract_js_facts(&discovered.js_files, &discovered.js_non_vendor_files, &html_and_jsp, &self.root, &mut self.cache, &self.config, JsExtractContext { mode: "docs", ..Default::default() }));
+                facts.merge(extract_js_facts(&discovered.js_files, &discovered.js_non_vendor_files, &html_and_jsp, &self.root, &mut self.cache, &self.config, JsExtractContext { mode: mode.parser_mode(), ..Default::default() }));
             }
             if !html_and_jsp.is_empty() {
                 let _p = crate::profile::scope("facts.html");
-                facts.merge(extract_html_facts(&html_and_jsp, &self.root, &mut self.cache, &self.config, "docs"));
+                facts.merge(extract_html_facts(&html_and_jsp, &self.root, &mut self.cache, &self.config, mode.parser_mode()));
             }
-        } else if mode != "routes" {
+        } else if mode != FactMode::Routes {
             let mut py_files = discovered.py_files.clone();
             let mut js_files = discovered.js_files.clone();
             let mut js_non_vendor = discovered.js_non_vendor_files.clone();
@@ -166,7 +186,7 @@ impl CodeMapEngine {
             let mut env_files = discovered.env_files.clone();
             let mut shell_files = discovered.shell_files.clone();
             let mut html_targets = html_and_jsp.clone();
-            if mode == "find"
+            if mode == FactMode::Find
                 && let Some(needles) = needles {
                     let _p = crate::profile::scope("facts.find_prefilter");
                     let all_ascii = needles.iter().all(|n| n.is_ascii());
@@ -222,7 +242,7 @@ impl CodeMapEngine {
                     shell_files.retain(|fp| has_needle(&mut self.cache, fp));
                     html_targets.retain(|fp| has_needle(&mut self.cache, fp));
                 }
-            let parser_mode = if mode == "diff" { "check" } else { mode };
+            let parser_mode = mode.parser_mode();
             if !py_files.is_empty() || !self.config.settings.sources.is_empty() {
                 let _p = crate::profile::scope("facts.python");
                 let py_facts = self.cache.cached_py_facts(
@@ -258,11 +278,11 @@ impl CodeMapEngine {
                 let _p = crate::profile::scope("facts.rust");
                 facts.merge(extract_rust_facts(&rust_files, &self.root, &mut self.cache));
             }
-            if !discovered.robot_files.is_empty() && matches!(mode, "check" | "diff" | "find" | "trace") {
+            if !discovered.robot_files.is_empty() && matches!(mode, FactMode::Check | FactMode::Diff | FactMode::Find | FactMode::Trace) {
                 let _p = crate::profile::scope("facts.robot");
                 facts.merge(extract_robot_facts(discovered, &self.root, &mut self.cache));
             }
-            if mode == "find" {
+            if mode == FactMode::Find {
                 for fp in &discovered.all_files {
                     if fp.ends_with("pom.xml") {
                         let xml = self.cache.read_text(fp);
@@ -272,7 +292,7 @@ impl CodeMapEngine {
             }
             if !discovered.java_files.is_empty() || !discovered.spring_config_files.is_empty() {
                 let _p = crate::profile::scope("facts.java");
-                facts.merge(extract_java_facts(&discovered.java_files, &discovered.spring_config_files, &self.root, &mut self.cache, &self.config, &discovered.other_files, mode == "find"));
+                facts.merge(extract_java_facts(&discovered.java_files, &discovered.spring_config_files, &self.root, &mut self.cache, &self.config, &discovered.other_files, mode == FactMode::Find));
             }
             if !html_targets.is_empty() {
                 let _p = crate::profile::scope("facts.html");
@@ -298,7 +318,7 @@ impl CodeMapEngine {
             }
         }
         enrich_py001_diagnostics(discovered, &self.root, &mut self.cache, &mut facts.diagnostics);
-        if matches!(mode, "check" | "diff" | "routes" | "trace") {
+        if matches!(mode, FactMode::Check | FactMode::Diff | FactMode::Routes | FactMode::Trace) {
             let py_fw = adapters_py
                 && (FastAPIAdapter.detect(discovered, &mut self.cache)
                     || FlaskAdapter.detect(discovered, &mut self.cache));
@@ -361,7 +381,7 @@ impl CodeMapEngine {
         let mut related = BTreeSet::new();
         if !changed.is_empty() {
             let files = self.discover();
-            let facts = self.collect_facts(&files, "check", None);
+            let facts = self.collect_facts(&files, FactMode::Check, None);
             project_routes = outline_routes_by_file(&facts.routes);
             if hook_patterns.is_some() {
                 web_hooks = outline_web_hook_rows(&facts);
@@ -565,83 +585,103 @@ impl CodeMapEngine {
         let abs_s = abs.to_string_lossy().to_string();
         let rel = rel_path(&abs_s, &self.root);
         let lines = self.cache.shared_lines(&abs_s);
-        let is_python = rel.ends_with(".py");
-        let is_css = rel.ends_with(".css");
-        let is_html = has_ext(&rel, HTML_EXTS) || has_ext(&rel, JSP_EXTS);
-        let is_robot = has_ext(&rel, ROBOT_EXTS);
+        let lang = LanguageId::from_path(&rel);
+        let is_python = lang == Some(LanguageId::Python);
+        let is_css = lang == Some(LanguageId::Css);
+        let is_robot = lang == Some(LanguageId::Robot);
         let mut parser_fallback = false;
         let mut route_literals = crate::parsers::js_source::LiteralPositions::new();
-        let vue_lines = rel.ends_with(".vue").then(|| vue_script_lines(self.cache.text_ref(&abs_s)));
-        let items_by_view = if is_css || is_html || is_robot {
-            let details: Vec<_> = views.iter().map(|&(detail, _)| detail).collect();
-            if is_css {
+        let vue_lines = (lang == Some(LanguageId::Vue)).then(|| vue_script_lines(self.cache.text_ref(&abs_s)));
+        let items_by_view = match lang {
+            Some(LanguageId::Css) => {
+                let details: Vec<_> = views.iter().map(|&(detail, _)| detail).collect();
                 outline_css_views(&lines, &details)
-            } else if is_robot {
-                details.iter().map(|&detail| outline_robot(&lines, detail)).collect()
-            } else {
+            }
+            Some(LanguageId::Robot) => {
+                views.iter().map(|&(detail, _)| outline_robot(&lines, detail)).collect()
+            }
+            Some(LanguageId::Html) => {
+                let details: Vec<_> = views.iter().map(|&(detail, _)| detail).collect();
                 outline_html_views(&lines, rel.ends_with(".templ"), &details)
             }
-        } else {
-            let items = if is_python {
-                let compact_requested = hook_patterns.is_some();
-                outline_python_items(&abs_s, &mut self.cache, views[0].0, compact_requested, compact_requested, routes)
-            } else if let Some(lines) = &vue_lines {
-                outline_ts_react(lines, "")
-            } else if has_ext(&rel, TS_EXTS) {
-                let rpath = nextjs_route_path(&rel, &self.config.api_prefixes).unwrap_or_default();
-                let mut items = outline_ts_react_for_path(&lines, &rpath, &rel);
-                if rpath.is_empty() {
-                    let src = self.cache.read_text(&abs_s);
-                    if !routes.is_empty() || maybe_imports_framework(&src) || maybe_raw_http_server(&src) {
-                        let js = self.cache.shared_js(&abs_s);
-                        items.extend(outline_node_routes_with_literals(&rel, &src, &js, &mut route_literals, routes));
-                        items.sort_by_key(|i| i.start_line);
+            other_lang => {
+                let items = match other_lang {
+                    Some(LanguageId::Python) => {
+                        let compact_requested = hook_patterns.is_some();
+                        outline_python_items(&abs_s, &mut self.cache, views[0].0, compact_requested, compact_requested, routes)
                     }
-                }
-                items
-            } else if has_ext(&rel, JVM_EXTS) {
-                let imports = if rel.ends_with(".kt") && lines.iter().any(|l| l.contains("Mapping") || l.contains("Exchange")) && lines.iter().any(|l| l.trim_start().starts_with("import ")) {
-                    let owned_disc;
-                    let disc = match discovered {
-                        Some(d) => d,
-                        None => {
-                            owned_disc = self.discover();
-                            &owned_disc
+                    Some(LanguageId::Vue) => {
+                        outline_ts_react(vue_lines.as_deref().unwrap_or(&[]), "")
+                    }
+                    Some(LanguageId::TypeScript) => {
+                        let rpath = nextjs_route_path(&rel, &self.config.api_prefixes).unwrap_or_default();
+                        let mut items = outline_ts_react_for_path(&lines, &rpath, &rel);
+                        if rpath.is_empty() {
+                            let src = self.cache.read_text(&abs_s);
+                            if !routes.is_empty() || maybe_imports_framework(&src) || maybe_raw_http_server(&src) {
+                                let js = self.cache.shared_js(&abs_s);
+                                items.extend(outline_node_routes_with_literals(&rel, &src, &js, &mut route_literals, routes));
+                                items.sort_by_key(|i| i.start_line);
+                            }
                         }
-                    };
-                    let constants = index_kotlin_string_constants(&disc.java_files, &mut self.cache);
-                    Some(kotlin_mapping_imports(&lines, &constants))
-                } else {
-                    None
-                };
-                outline_java_lang(&lines, imports.as_ref(), rel.ends_with(".kt"))
-            } else if rel.ends_with(".go") {
-                let go = self.cache.shared_go(&abs_s);
-                outline_go_source(&go)
-            } else if rel.ends_with(".rs") {
-                let rs = self.cache.shared_rust(&abs_s);
-                outline_rust_source(&rs)
-            } else if rel.ends_with(".robot") || rel.ends_with(".resource") {
-                outline_robot(&lines, views[0].0)
-            } else if rel.ends_with(".sql") {
-                outline_sql(&lines)
-            } else {
-                let rpath = nextjs_route_path(&rel, &self.config.api_prefixes).unwrap_or_default();
-                if !rpath.is_empty() {
-                    outline_ts_react_for_path(&lines, &rpath, &rel)
-                } else {
-                    let mut items = outline_js(&lines);
-                    let src = self.cache.read_text(&abs_s);
-                    if !routes.is_empty() || maybe_imports_framework(&src) || maybe_raw_http_server(&src) {
-                        let js = self.cache.shared_js(&abs_s);
-                        items.extend(outline_node_routes_with_literals(&rel, &src, &js, &mut route_literals, routes));
-                        items.sort_by_key(|i| i.start_line);
+                        items
                     }
-                    parser_fallback = rpath.is_empty() && !has_ext(&rel, JS_EXTS);
-                    items
-                }
-            };
-            std::iter::repeat_n(items, views.len()).collect()
+                    Some(LanguageId::Jvm) => {
+                        let imports = if rel.ends_with(".kt") && lines.iter().any(|l| l.contains("Mapping") || l.contains("Exchange")) && lines.iter().any(|l| l.trim_start().starts_with("import ")) {
+                            let owned_disc;
+                            let disc = match discovered {
+                                Some(d) => d,
+                                None => {
+                                    owned_disc = self.discover();
+                                    &owned_disc
+                                }
+                            };
+                            let constants = index_kotlin_string_constants(&disc.java_files, &mut self.cache);
+                            Some(kotlin_mapping_imports(&lines, &constants))
+                        } else {
+                            None
+                        };
+                        outline_java_lang(&lines, imports.as_ref(), rel.ends_with(".kt"))
+                    }
+                    Some(LanguageId::Go) => {
+                        let text = self.cache.text_ref(&abs_s);
+                        if let Some(items) = crate::parsers::ts_ast::outline_go_ast(text) {
+                            items
+                        } else {
+                            let go = self.cache.shared_go(&abs_s);
+                            outline_go_source(&go)
+                        }
+                    }
+                    Some(LanguageId::Rust) => {
+                        let text = self.cache.text_ref(&abs_s);
+                        if let Some(items) = outline_rust_ast(text) {
+                            items
+                        } else {
+                            let rs = self.cache.shared_rust(&abs_s);
+                            outline_rust_source(&rs)
+                        }
+                    }
+                    Some(LanguageId::Sql) => outline_sql(&lines),
+                    Some(LanguageId::JavaScript | LanguageId::EnvShell) | None => {
+                        let rpath = nextjs_route_path(&rel, &self.config.api_prefixes).unwrap_or_default();
+                        if !rpath.is_empty() {
+                            outline_ts_react_for_path(&lines, &rpath, &rel)
+                        } else {
+                            let mut items = outline_js(&lines);
+                            let src = self.cache.read_text(&abs_s);
+                            if !routes.is_empty() || maybe_imports_framework(&src) || maybe_raw_http_server(&src) {
+                                let js = self.cache.shared_js(&abs_s);
+                                items.extend(outline_node_routes_with_literals(&rel, &src, &js, &mut route_literals, routes));
+                                items.sort_by_key(|i| i.start_line);
+                            }
+                            parser_fallback = rpath.is_empty() && !has_ext(&rel, JS_EXTS);
+                            items
+                        }
+                    }
+                    Some(LanguageId::Css | LanguageId::Html | LanguageId::Robot) => unreachable!(),
+                };
+                std::iter::repeat_n(items, views.len()).collect()
+            }
         };
         views.iter().zip(items_by_view).map(|(&(detail, compact), mut items)| {
             let is_go = rel.ends_with(".go");
@@ -700,88 +740,44 @@ impl CodeMapEngine {
         }).collect()
     }
 
+    fn collect_sql_snippets(
+        &mut self,
+        discovered: &DiscoveredFiles,
+        changed_only: Option<&HashSet<String>>,
+    ) -> Vec<SqlSnippet> {
+        let mut snippets: Vec<SqlSnippet> = Vec::new();
+        for &lang in LanguageId::ALL {
+            if !lang.supports_sql() {
+                continue;
+            }
+            let candidates = lang.sql_files(discovered);
+            let mut files = Vec::new();
+            for fp in candidates {
+                if let Some(changed_set) = changed_only {
+                    let rel = rel_path(&fp, &self.root);
+                    if !changed_set.contains(&rel) || !Path::new(&fp).is_file() {
+                        continue;
+                    }
+                }
+                if lang.requires_sql_signal() && !has_sql_signal(self.cache.text_ref(&fp)) {
+                    continue;
+                }
+                files.push(fp);
+            }
+            lang.prepare_sql_files(&files, &mut self.cache);
+            for fp in &files {
+                let rel = rel_path(fp, &self.root);
+                snippets.extend(lang.extract_sql_from_file(fp, &rel, &mut self.cache));
+            }
+        }
+        snippets
+    }
+
     pub fn extract_sql(&mut self, filter: Option<&str>, limit: usize, case_sensitive: bool) -> Value {
         let _p = crate::profile::scope("engine.extract_sql");
         self.cache.clear();
         let discovered = self.discover();
-        let mut snippets: Vec<SqlSnippet> = Vec::new();
-
-        for fp in &discovered.other_files {
-            if fp.ends_with(".sql") {
-                let rel = rel_path(fp, &self.root);
-                let lines = self.cache.shared_lines(fp);
-                snippets.extend(extract_sql_from_sql_file(&rel, &lines));
-            }
-        }
-        let go_sql_files: Vec<String> = discovered
-            .go_files
-            .iter()
-            .filter(|fp| has_sql_signal(self.cache.text_ref(fp)))
-            .cloned()
-            .collect();
-        self.cache.prepare_go(&go_sql_files);
-        for fp in &go_sql_files {
-            let rel = rel_path(fp, &self.root);
-            let go = self.cache.shared_go(fp);
-            snippets.extend(extract_sql_from_go(&rel, &go));
-        }
-        let rust_sql_files: Vec<String> = discovered
-            .rust_files
-            .iter()
-            .filter(|fp| has_sql_signal(self.cache.text_ref(fp)))
-            .cloned()
-            .collect();
-        self.cache.prepare_rust(&rust_sql_files);
-        for fp in &rust_sql_files {
-            let rel = rel_path(fp, &self.root);
-            let rs = self.cache.shared_rust(fp);
-            snippets.extend(extract_sql_from_rust(&rel, &rs));
-        }
-        let ts_sql_files: Vec<String> = discovered
-            .ts_files
-            .iter()
-            .filter(|fp| has_sql_signal(self.cache.text_ref(fp)))
-            .cloned()
-            .collect();
-        self.cache.prepare_js(&ts_sql_files);
-        for fp in &ts_sql_files {
-            let rel = rel_path(fp, &self.root);
-            let js = self.cache.shared_js(fp);
-            snippets.extend(extract_sql_from_js(&rel, "ts", &js));
-        }
-        let js_sql_files: Vec<String> = discovered
-            .js_non_vendor_files
-            .iter()
-            .filter(|fp| has_sql_signal(self.cache.text_ref(fp)))
-            .cloned()
-            .collect();
-        self.cache.prepare_js(&js_sql_files);
-        for fp in &js_sql_files {
-            let rel = rel_path(fp, &self.root);
-            let js = self.cache.shared_js(fp);
-            snippets.extend(extract_sql_from_js(&rel, "js", &js));
-        }
-        let py_sql_files: Vec<String> = discovered
-            .py_files
-            .iter()
-            .filter(|fp| has_sql_signal(self.cache.text_ref(fp)))
-            .cloned()
-            .collect();
-        self.cache.prepare_py_ast(&py_sql_files);
-        for fp in &py_sql_files {
-            if let Some(module) = self.cache.parse_ast(fp) {
-                let rel = rel_path(fp, &self.root);
-                snippets.extend(extract_sql_from_python(&rel, &module));
-            }
-        }
-        for fp in &discovered.java_files {
-            if !has_sql_signal(self.cache.text_ref(fp)) {
-                continue;
-            }
-            let rel = rel_path(fp, &self.root);
-            let lang = if fp.ends_with(".kt") { "kotlin" } else { "java" };
-            snippets.extend(extract_sql_from_jvm(&rel, lang, self.cache.text_ref(fp)));
-        }
+        let mut snippets = self.collect_sql_snippets(&discovered, None);
 
         let needle = filter.filter(|f| !f.is_empty()).map(|f| {
             if case_sensitive { f.to_string() } else { f.to_lowercase() }
@@ -880,7 +876,7 @@ impl CodeMapEngine {
         }
         let discovered = self.discover();
         let files_scanned = discovered.all_files.len();
-        let facts = self.collect_facts(&discovered, "check", None);
+        let facts = self.collect_facts(&discovered, FactMode::Check, None);
         let wiring = {
             let _p = crate::profile::scope("check.wiring");
             check_wiring(&facts, &self.config, min_confidence)
@@ -953,7 +949,7 @@ impl CodeMapEngine {
 
         self.cache.clear();
         let discovered = self.discover();
-        let facts = self.collect_facts(&discovered, "diff", None);
+        let facts = self.collect_facts(&discovered, FactMode::Diff, None);
         let wiring = {
             let _p = crate::profile::scope("diff.wiring");
             check_wiring(&facts, &self.config, min_confidence)
@@ -1220,67 +1216,10 @@ impl CodeMapEngine {
         let call_graph_vals: Vec<Value> = call_graph_impact.into_iter().map(|x| x.2).collect();
 
         // 5. SQL snippets in changed files that still exist on disk
-        let mut sql_items: Vec<SqlSnippet> = Vec::new();
-        {
+        let mut sql_items: Vec<SqlSnippet> = {
             let _p = crate::profile::scope("diff.sql");
-            for fp in &discovered.other_files {
-                let rel = rel_path(fp, &self.root);
-                if fp.ends_with(".sql") && changed_set.contains(&rel) && Path::new(fp).is_file() {
-                    let lines = self.cache.read_lines(fp);
-                    sql_items.extend(extract_sql_from_sql_file(&rel, &lines));
-                }
-            }
-            let changed_go: Vec<String> = discovered
-                .go_files
-                .iter()
-                .filter(|fp| changed_set.contains(&rel_path(fp, &self.root)) && Path::new(fp).is_file())
-                .filter(|fp| has_sql_signal(self.cache.text_ref(fp)))
-                .cloned()
-                .collect();
-            if !changed_go.is_empty() {
-                self.cache.prepare_go(&changed_go);
-                for fp in &changed_go {
-                    let rel = rel_path(fp, &self.root);
-                    let go = self.cache.shared_go(fp);
-                    sql_items.extend(extract_sql_from_go(&rel, &go));
-                }
-            }
-            for fp in &discovered.rust_files {
-                let rel = rel_path(fp, &self.root);
-                if changed_set.contains(&rel) && Path::new(fp).is_file() && has_sql_signal(self.cache.text_ref(fp)) {
-                    let rs = self.cache.shared_rust(fp);
-                    sql_items.extend(extract_sql_from_rust(&rel, &rs));
-                }
-            }
-            for fp in &discovered.ts_files {
-                let rel = rel_path(fp, &self.root);
-                if changed_set.contains(&rel) && Path::new(fp).is_file() && has_sql_signal(self.cache.text_ref(fp)) {
-                    let js = self.cache.shared_js(fp);
-                    sql_items.extend(extract_sql_from_js(&rel, "ts", &js));
-                }
-            }
-            for fp in &discovered.js_non_vendor_files {
-                let rel = rel_path(fp, &self.root);
-                if changed_set.contains(&rel) && Path::new(fp).is_file() && has_sql_signal(self.cache.text_ref(fp)) {
-                    let js = self.cache.shared_js(fp);
-                    sql_items.extend(extract_sql_from_js(&rel, "js", &js));
-                }
-            }
-            for fp in &discovered.py_files {
-                let rel = rel_path(fp, &self.root);
-                if changed_set.contains(&rel) && Path::new(fp).is_file() && has_sql_signal(self.cache.text_ref(fp))
-                    && let Some(module) = self.cache.parse_ast(fp) {
-                        sql_items.extend(extract_sql_from_python(&rel, &module));
-                    }
-            }
-            for fp in &discovered.java_files {
-                let rel = rel_path(fp, &self.root);
-                if changed_set.contains(&rel) && Path::new(fp).is_file() && has_sql_signal(self.cache.text_ref(fp)) {
-                    let lang = if fp.ends_with(".kt") { "kotlin" } else { "java" };
-                    sql_items.extend(extract_sql_from_jvm(&rel, lang, self.cache.text_ref(fp)));
-                }
-            }
-        }
+            self.collect_sql_snippets(&discovered, Some(&changed_set))
+        };
         sql_items.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)).then(a.end_line.cmp(&b.end_line)));
         let dynamic_sql_count = sql_items.iter().filter(|s| s.dynamic).count();
 
@@ -1545,7 +1484,7 @@ impl CodeMapEngine {
     pub fn check_docs(&mut self, doc_files: Option<&[String]>) -> Value {
         self.cache.clear();
         let discovered = self.discover();
-        let facts = self.collect_facts(&discovered, "docs", None);
+        let facts = self.collect_facts(&discovered, FactMode::Docs, None);
         run_check_docs(&self.root, &mut self.cache, &discovered, &facts, &self.config, doc_files)
     }
 
@@ -1557,7 +1496,7 @@ impl CodeMapEngine {
         let _p = crate::profile::scope("engine.trace");
         self.cache.clear();
         let discovered = self.discover();
-        let facts = self.collect_facts(&discovered, "trace", None);
+        let facts = self.collect_facts(&discovered, FactMode::Trace, None);
         let graph = {
             let _p = crate::profile::scope("trace.call_graph");
             build_call_graph(&facts, &discovered, &self.root, &mut self.cache)
@@ -1649,7 +1588,7 @@ impl CodeMapEngine {
                     && caps[1].len() >= MIN_QUERY_LEN { needles.insert(caps[1].to_lowercase()); }
             }
             let routes_only = kinds.is_some_and(|k| k.len() == 1 && k[0] == "route") && queries.iter().all(|q| q.starts_with('/'));
-            let f = self.collect_facts(&disc, if routes_only { "routes" } else { "find" }, if has_slash { None } else { Some(&needles) });
+            let f = self.collect_facts(&disc, if routes_only { FactMode::Routes } else { FactMode::Find }, if has_slash { None } else { Some(&needles) });
             discovered = Some(disc);
             facts = Some(f);
         }
@@ -1690,7 +1629,7 @@ impl CodeMapEngine {
         let text_pat = if exact { Some(exact_text_pattern(query, case_sensitive)) } else { None };
         let discovered = discovered.cloned().unwrap_or_else(|| self.discover());
         let owned_facts;
-        let facts = if let Some(f) = facts { f } else { owned_facts = self.collect_facts(&discovered, "find", None); &owned_facts };
+        let facts = if let Some(f) = facts { f } else { owned_facts = self.collect_facts(&discovered, FactMode::Find, None); &owned_facts };
         let rank_cand = |cand: &str| -> u8 {
             if cand == query { 0 }
             else if cand.to_lowercase() == q { 1 }
@@ -1999,8 +1938,8 @@ impl CodeMapEngine {
         let includes: Vec<Value> = facts
             .template_includes
             .iter()
-            .filter(|inc| inc.get("name").and_then(|v| v.as_str()).is_some_and(match_name))
-            .cloned()
+            .filter(|inc| match_name(&inc.name))
+            .map(|inc| json!(inc))
             .collect();
 
         let mut py_path_refs = Vec::new();
@@ -2064,9 +2003,7 @@ impl CodeMapEngine {
                     settings_uses.insert(key.clone(), json!(reads));
                     let locs = key_read_locs.entry(key.as_str()).or_default();
                     for u in reads {
-                        if let (Some(f), Some(l)) = (u.get("file").and_then(|v| v.as_str()), u.get("line").and_then(|v| v.as_u64())) {
-                            locs.insert((f.to_string(), l as usize));
-                        }
+                        locs.insert((u.file.clone(), u.line));
                     }
                 }
             }
@@ -2281,14 +2218,15 @@ impl CodeMapEngine {
             }
         }
         let mut outbound: Vec<Value> = facts.webclient.iter().filter(|call| {
-            ["template", "uri", "base_url", "base_ref"].iter().any(|key| match_name(call.get(*key).and_then(|v| v.as_str()).unwrap_or("")))
-        }).cloned().collect();
+            match_name(&call.template)
+                || match_name(&call.uri)
+                || call.base_url.as_deref().is_some_and(match_name)
+                || call.base_ref.as_deref().is_some_and(match_name)
+        }).map(|call| json!(call)).collect();
         let mut maven: Vec<Value> = facts.maven.iter().filter(|entry| {
-            match_name(entry.get("name").and_then(|v| v.as_str()).unwrap_or(""))
-                || entry.get("source_roots").and_then(|v| v.as_object()).is_some_and(|roots| {
-                    roots.values().any(|paths| paths.as_array().is_some_and(|arr| arr.iter().any(|src| match_name(src.as_str().unwrap_or("")))))
-                })
-        }).cloned().collect();
+            match_name(&entry.name)
+                || entry.source_roots.values().any(|paths| paths.iter().any(|src| match_name(src)))
+        }).map(|entry| json!(entry)).collect();
         let mut env_hits = Map::new();
         let mut env_keys_set: HashSet<String> = facts.env_reads.keys().cloned().collect();
         env_keys_set.extend(facts.env_decls.keys().cloned());

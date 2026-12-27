@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use crate::cache::FileCache;
 use crate::discovery::rel_path;
 use crate::frameworks::common::{file_name, posix_dirname};
-use crate::models::{Diagnostic, DiscoveredFiles, LayerFacts};
+use crate::models::{Diagnostic, DiagnosticSeverity, DiscoveredFiles, LayerFacts};
 
 const MAX_TESTED_PYTHON: (u32, u32) = (3, 13);
 const MAX_TESTED_GO: (u32, u32) = (1, 27);
@@ -169,7 +169,7 @@ pub fn silent_miss_route_diagnostics(
             if let Some(m) = py_route_dec_re().find(text) {
                 let mut d = Diagnostic::new(
                     "ROUTE001",
-                    "warning",
+                    DiagnosticSeverity::Warning,
                     "route-like decorator found but 0 routes extracted; pattern may be unsupported — verify this file or check for a newer codemap-lint",
                 );
                 d.file = rel;
@@ -193,7 +193,7 @@ pub fn silent_miss_route_diagnostics(
         if let Some(m) = go_route_call_re().find(&scan) {
             let mut d = Diagnostic::new(
                 "ROUTE001",
-                "warning",
+                DiagnosticSeverity::Warning,
                 "Go router call found but 0 routes extracted; routing pattern may be unsupported — verify this file or check for a newer codemap-lint",
             );
             d.file = rel;
@@ -220,7 +220,7 @@ pub fn silent_miss_route_diagnostics(
         if let Some(m) = js_route_call_re().find(&scan) {
             let mut d = Diagnostic::new(
                 "ROUTE001",
-                "warning",
+                DiagnosticSeverity::Warning,
                 "JS/TS route call found but 0 routes extracted; routing pattern may be unsupported — verify this file or check for a newer codemap-lint",
             );
             d.file = rel;
@@ -348,7 +348,7 @@ fn push_hint(
         "severity": "warning",
         "message": message,
     }));
-    let mut d = Diagnostic::new("VER001", "warning", message);
+    let mut d = Diagnostic::new("VER001", DiagnosticSeverity::Warning, message);
     d.file = manifest.to_string();
     d.producer = "compatibility".into();
     diags.push(d);

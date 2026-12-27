@@ -1,5 +1,4 @@
 use regex::Regex;
-use serde_json::json;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -7,7 +6,7 @@ use std::sync::OnceLock;
 use crate::cache::FileCache;
 use crate::discovery::rel_path;
 use crate::frameworks::common::{normalize_api_path, route_service_for};
-use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef};
+use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef, UnresolvedRoute};
 use crate::parsers::java_spring::{
     JavaMember, SpringPath,
     extract_spring_mapping_specs, index_kotlin_string_constants, iter_java_members_lang, join_spring_paths,
@@ -561,12 +560,12 @@ impl SpringBootAdapter {
                         }
                     }
                     if !unresolved.is_empty() {
-                        facts.unresolved_routes.push(json!({
-                            "file": rel,
-                            "line": ann_lineno,
-                            "fn": member.name,
-                            "expressions": unresolved,
-                        }));
+                        facts.unresolved_routes.push(UnresolvedRoute {
+                            file: rel.clone(),
+                            line: *ann_lineno,
+                            enclosing_fn: member.name.clone(),
+                            expressions: unresolved,
+                        });
                     }
                     for (verb, subpath) in &specs {
                         for prefix in &member.class_prefixes {

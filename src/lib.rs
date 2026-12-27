@@ -11,6 +11,7 @@ pub mod formatters;
 pub mod frameworks;
 pub mod graph;
 pub mod hotspots;
+pub mod languages;
 mod mcp;
 pub mod models;
 pub mod parsers;

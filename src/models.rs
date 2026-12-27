@@ -1,15 +1,62 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::constants::{DEFAULT_API_PREFIXES, DEFAULT_MAX_FILE_BYTES, DEFAULT_OUTPUT_LIMIT};
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfidenceLevel {
+    Low,
+    Medium,
+    #[default]
+    High,
+}
+
+impl ConfidenceLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConfidenceLevel::Low => "low",
+            ConfidenceLevel::Medium => "medium",
+            ConfidenceLevel::High => "high",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("high") {
+            ConfidenceLevel::High
+        } else if s.eq_ignore_ascii_case("medium") {
+            ConfidenceLevel::Medium
+        } else {
+            ConfidenceLevel::Low
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagnosticSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+impl DiagnosticSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiagnosticSeverity::Info => "info",
+            DiagnosticSeverity::Warning => "warning",
+            DiagnosticSeverity::Error => "error",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub code: String,
-    pub severity: String,
+    pub severity: DiagnosticSeverity,
     pub message: String,
     pub file: String,
     pub line: usize,
@@ -17,10 +64,10 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    pub fn new(code: &str, severity: &str, message: impl Into<String>) -> Self {
+    pub fn new(code: &str, severity: DiagnosticSeverity, message: impl Into<String>) -> Self {
         Self {
             code: code.to_string(),
-            severity: severity.to_string(),
+            severity,
             message: message.into(),
             file: String::new(),
             line: 0,
@@ -31,7 +78,7 @@ impl Diagnostic {
     pub fn to_value(&self) -> Value {
         let mut out = json!({
             "code": self.code,
-            "severity": self.severity,
+            "severity": self.severity.as_str(),
             "message": self.message,
         });
         if !self.file.is_empty() {
@@ -152,7 +199,7 @@ pub struct RouteDef {
     pub order: i64,
     pub handler_line: usize,
     pub handler_end_line: usize,
-    pub confidence: String,
+    pub confidence: ConfidenceLevel,
     pub go_handler: String,
 }
 
@@ -171,7 +218,7 @@ impl RouteDef {
             order: 0,
             handler_line: 0,
             handler_end_line: 0,
-            confidence: "high".into(),
+            confidence: ConfidenceLevel::High,
             go_handler: String::new(),
         }
     }
@@ -202,8 +249,8 @@ impl RouteDef {
         if self.mount_unresolved {
             out["mount_unresolved"] = json!(true);
         }
-        if self.confidence != "high" {
-            out["confidence"] = json!(self.confidence);
+        if self.confidence != ConfidenceLevel::High {
+            out["confidence"] = json!(self.confidence.as_str());
         }
         out
     }
@@ -224,7 +271,7 @@ pub struct ApiCall {
     pub origin_dynamic: bool,
     pub wrapper: String,
     pub unresolved_arguments: Vec<String>,
-    pub confidence: String,
+    pub confidence: ConfidenceLevel,
 }
 
 impl ApiCall {
@@ -243,21 +290,21 @@ impl ApiCall {
             origin_dynamic: false,
             wrapper: String::new(),
             unresolved_arguments: Vec::new(),
-            confidence: "high".into(),
+            confidence: ConfidenceLevel::High,
         }
     }
 
-    pub fn effective_confidence(&self) -> &str {
-        if self.confidence == "low" || self.confidence == "medium" {
-            return &self.confidence;
+    pub fn effective_confidence(&self) -> ConfidenceLevel {
+        if matches!(self.confidence, ConfidenceLevel::Low | ConfidenceLevel::Medium) {
+            return self.confidence;
         }
         if self.origin_dynamic || !self.unresolved_arguments.is_empty() {
-            return "low";
+            return ConfidenceLevel::Low;
         }
         if self.dynamic || self.via == "ref" || self.via == "path_ref" || self.norm.contains("{}") || self.norm.contains("{*") {
-            return "medium";
+            return ConfidenceLevel::Medium;
         }
-        "high"
+        ConfidenceLevel::High
     }
 
     pub fn to_value(&self) -> Value {
@@ -267,7 +314,7 @@ impl ApiCall {
             "raw": self.raw,
             "norm": self.norm,
             "via": self.via,
-            "confidence": self.effective_confidence(),
+            "confidence": self.effective_confidence().as_str(),
         });
         if let Some(method) = &self.method {
             out["method"] = json!(method);
@@ -301,12 +348,64 @@ pub struct GoCall {
     pub site: Location,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnresolvedRoute {
+    pub file: String,
+    pub line: usize,
+    #[serde(rename = "fn")]
+    pub enclosing_fn: String,
+    pub expressions: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateInclude {
+    pub name: String,
+    pub file: String,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigRead {
+    pub file: String,
+    pub line: usize,
+    #[serde(rename = "fn", default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_fn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MavenEntry {
+    pub kind: String,
+    pub name: String,
+    pub file: String,
+    pub line: usize,
+    pub group: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_roots: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebClientCall {
+    pub method: String,
+    pub template: String,
+    pub file: String,
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_keys: Vec<String>,
+    pub uri: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LayerFacts {
     pub routes: Vec<RouteDef>,
-    pub maven: Vec<Value>,
-    pub webclient: Vec<Value>,
-    pub unresolved_routes: Vec<Value>,
+    pub maven: Vec<MavenEntry>,
+    pub webclient: Vec<WebClientCall>,
+    pub unresolved_routes: Vec<UnresolvedRoute>,
     pub proxy_prefixes: HashSet<String>,
     pub api_calls: Vec<ApiCall>,
     pub go_definitions: HashMap<String, Vec<Location>>,
@@ -322,12 +421,12 @@ pub struct LayerFacts {
     pub env_decls: HashMap<String, Vec<Location>>,
     pub env_sh: HashMap<String, Vec<Location>>,
     pub config_defs: HashSet<String>,
-    pub config_reads: HashMap<String, Vec<Value>>,
+    pub config_reads: HashMap<String, Vec<ConfigRead>>,
     pub config_strict_reads: HashSet<String>,
     pub config_ui: HashMap<String, Vec<Location>>,
     pub config_used_keys: HashSet<String>,
     pub config_typo_candidates: HashMap<String, Vec<Location>>,
-    pub template_includes: Vec<Value>,
+    pub template_includes: Vec<TemplateInclude>,
     pub py_top_defs: HashMap<String, Vec<Location>>,
     pub js_defs: HashMap<String, Vec<Location>>,
     pub py_path_refs: Vec<Location>,

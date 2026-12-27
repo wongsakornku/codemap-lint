@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use crate::constants::{
-    has_ext, CONFIG_FILENAME, HTML_EXTS, JS_EXTS, JSP_EXTS, JVM_EXTS, PYPROJECT_FILENAME, TS_EXTS,
+    has_ext, CONFIG_FILENAME, HTML_EXTS, JS_EXTS, JSP_EXTS, PYPROJECT_FILENAME,
 };
+use crate::languages::LanguageId;
 use crate::models::{DiscoveredFiles, ProjectConfig};
 
 pub const DEFAULT_IGNORED_DIRS: &[&str] = &[
@@ -900,73 +901,97 @@ pub(crate) fn classify_file(out: &mut DiscoveredFiles, abs_fp: &str, rel: &str, 
     let name = rel.rsplit('/').next().unwrap_or(rel);
     out.all_files.push(abs_fp.to_owned());
 
-    if name.ends_with(".py") {
-        if GENERATED_PY_SUFFIXES.iter().any(|s| name.ends_with(s)) {
-            return;
-        }
-        if is_test_py(rel) {
-            out.py_test_files.push(abs_fp.to_owned());
-        } else {
-            out.py_files.push(abs_fp.to_owned());
-        }
-    } else if has_ext(name, HTML_EXTS) || name.ends_with(".vue") {
-        if !robot_report {
-            out.html_files.push(abs_fp.to_owned());
-        }
-    } else if has_ext(name, JSP_EXTS) {
-        out.jsp_files.push(abs_fp.to_owned());
-    } else if has_ext(name, TS_EXTS) {
-        if GENERATED_JS_TS_SUFFIXES.iter().any(|s| name.ends_with(s)) {
-            return;
-        }
-        if is_test_js_ts(rel) {
-            out.ts_test_files.push(abs_fp.to_owned());
-        } else {
-            out.ts_files.push(abs_fp.to_owned());
-        }
-    } else if has_ext(name, JS_EXTS) {
-        if GENERATED_JS_TS_SUFFIXES.iter().any(|s| name.ends_with(s)) {
-            return;
-        }
-        if is_test_js_ts(rel) {
-            out.ts_test_files.push(abs_fp.to_owned());
-        } else {
-            out.js_files.push(abs_fp.to_owned());
-            if !is_vendor_js(rel) {
-                out.js_non_vendor_files.push(abs_fp.to_owned());
+    match LanguageId::from_path(name) {
+        Some(LanguageId::Python) => {
+            if GENERATED_PY_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+                return;
+            }
+            if is_test_py(rel) {
+                out.py_test_files.push(abs_fp.to_owned());
+            } else {
+                out.py_files.push(abs_fp.to_owned());
             }
         }
-    } else if name.ends_with(".go") {
-        if rel.starts_with("vendor/") || rel.contains("/vendor/") || name.ends_with("_templ.go") || name.ends_with(".pb.go") {
-            return;
+        Some(LanguageId::Vue) => {
+            if !robot_report {
+                out.html_files.push(abs_fp.to_owned());
+            }
         }
-        if name.ends_with("_test.go") {
-            out.go_test_files.push(abs_fp.to_owned());
-        } else {
-            out.go_files.push(abs_fp.to_owned());
+        Some(LanguageId::Html) => {
+            if has_ext(name, JSP_EXTS) {
+                out.jsp_files.push(abs_fp.to_owned());
+            } else if !robot_report {
+                out.html_files.push(abs_fp.to_owned());
+            }
         }
-    } else if name.ends_with(".rs") {
-        if is_test_rust(rel, name) {
-            out.rust_test_files.push(abs_fp.to_owned());
-        } else {
-            out.rust_files.push(abs_fp.to_owned());
+        Some(LanguageId::TypeScript) => {
+            if GENERATED_JS_TS_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+                return;
+            }
+            if is_test_js_ts(rel) {
+                out.ts_test_files.push(abs_fp.to_owned());
+            } else {
+                out.ts_files.push(abs_fp.to_owned());
+            }
         }
-    } else if name.ends_with(".robot") || name.ends_with(".resource") {
-        out.robot_files.push(abs_fp.to_owned());
-    } else if has_ext(name, JVM_EXTS) {
-        if is_test_java(rel, name) {
-            out.java_test_files.push(abs_fp.to_owned());
-        } else {
-            out.java_files.push(abs_fp.to_owned());
+        Some(LanguageId::JavaScript) => {
+            if GENERATED_JS_TS_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+                return;
+            }
+            if is_test_js_ts(rel) {
+                out.ts_test_files.push(abs_fp.to_owned());
+            } else {
+                out.js_files.push(abs_fp.to_owned());
+                if !is_vendor_js(rel) {
+                    out.js_non_vendor_files.push(abs_fp.to_owned());
+                }
+            }
         }
-    } else if is_spring_config(name) {
-        out.spring_config_files.push(abs_fp.to_owned());
-    } else if name.ends_with(".css") && !name.ends_with(".min.css") {
-        out.css_files.push(abs_fp.to_owned());
-    } else if matches!(name, ".env.example" | ".env.sample" | ".env.template" | ".env.local.example") {
-        out.env_files.push(abs_fp.to_owned());
-    } else if name.ends_with(".sh") {
-        out.shell_files.push(abs_fp.to_owned());
+        Some(LanguageId::Go) => {
+            if rel.starts_with("vendor/") || rel.contains("/vendor/") || name.ends_with("_templ.go") || name.ends_with(".pb.go") {
+                return;
+            }
+            if name.ends_with("_test.go") {
+                out.go_test_files.push(abs_fp.to_owned());
+            } else {
+                out.go_files.push(abs_fp.to_owned());
+            }
+        }
+        Some(LanguageId::Rust) => {
+            if is_test_rust(rel, name) {
+                out.rust_test_files.push(abs_fp.to_owned());
+            } else {
+                out.rust_files.push(abs_fp.to_owned());
+            }
+        }
+        Some(LanguageId::Robot) => {
+            out.robot_files.push(abs_fp.to_owned());
+        }
+        Some(LanguageId::Jvm) => {
+            if is_test_java(rel, name) {
+                out.java_test_files.push(abs_fp.to_owned());
+            } else {
+                out.java_files.push(abs_fp.to_owned());
+            }
+        }
+        Some(LanguageId::Css) => {
+            if !name.ends_with(".min.css") {
+                out.css_files.push(abs_fp.to_owned());
+            }
+        }
+        Some(LanguageId::EnvShell) => {
+            if matches!(name, ".env.example" | ".env.sample" | ".env.template" | ".env.local.example") {
+                out.env_files.push(abs_fp.to_owned());
+            } else if name.ends_with(".sh") {
+                out.shell_files.push(abs_fp.to_owned());
+            }
+        }
+        Some(LanguageId::Sql) => {}
+        None => {
+            if is_spring_config(name) {
+                out.spring_config_files.push(abs_fp.to_owned());
+            }
+        }
     }
 
     if name.ends_with(".md") || name == ".cursorrules" {

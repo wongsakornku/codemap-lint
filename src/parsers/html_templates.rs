@@ -9,7 +9,7 @@ use crate::cache::FileCache;
 use crate::constants::DEFAULT_API_PREFIXES;
 use crate::discovery::rel_path;
 use crate::frameworks::common::normalize_api_path;
-use crate::models::{ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig};
+use crate::models::{ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig, TemplateInclude};
 use crate::parsers::go_lang::{is_go_identifier, GoSource};
 use crate::parsers::javascript::{
     dom_def_pats, dom_ref_pats, extract_api_calls_pure, extract_api_calls_with_patterns, extract_js_env_reads,
@@ -860,7 +860,7 @@ fn extract_single_html_facts(
             parser.inline_scripts
         };
         facts.template_includes.extend(go_template_includes(src).into_iter().map(|(_, target, lineno)| {
-            serde_json::json!({"name": target, "file": rel, "line": lineno})
+            TemplateInclude { name: target, file: rel.to_string(), line: lineno }
         }));
         if !inline_scripts.is_empty() {
             let script_lines: Vec<String> = (1..=lines.len())
@@ -906,7 +906,7 @@ fn extract_single_html_facts(
             }
             if line.contains("{%") {
                 for caps in jinja_inc().captures_iter(line) {
-                    facts.template_includes.push(serde_json::json!({"name": caps[2].to_string(), "file": rel, "line": lineno}));
+                    facts.template_includes.push(TemplateInclude { name: caps[2].to_string(), file: rel.to_string(), line: lineno });
                 }
             }
         }

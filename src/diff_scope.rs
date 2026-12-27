@@ -8,7 +8,7 @@ use crate::cache::FileCache;
 use crate::checkers::{check_docs, doc_file_path};
 use crate::constants::{HTML_EXTS, JS_TS_EXTS, JSP_EXTS, has_ext};
 use crate::discovery::{classify_file, rel_path};
-use crate::engine::{CodeMapEngine, filter_discovered_files};
+use crate::engine::{CodeMapEngine, FactMode, filter_discovered_files};
 use crate::frameworks::common::{RouteMatcher, normalize_api_path, route_match_key};
 use crate::hotspots::{ChangedFile, git_previous_text};
 use crate::models::{ApiCall, DiscoveredFiles, LayerFacts, Location};
@@ -119,7 +119,7 @@ impl DiffScope {
         let mut previous =
             CodeMapEngine::new(engine.root.clone(), Some(engine.config.clone()), None);
         previous.cache = engine.cache.fork_with_overrides(texts.clone(), &added);
-        (previous.collect_facts(&historic, "check", None), texts)
+        (previous.collect_facts(&historic, FactMode::Check, None), texts)
     }
 }
 
@@ -578,7 +578,7 @@ pub(crate) fn scope_check(
                         facts
                             .config_reads
                             .get(name)
-                            .is_some_and(|locs| locs.iter().any(in_changed))
+                            .is_some_and(|locs| locs.iter().any(|loc| changed.contains(loc.file.as_str())))
                     })
             })
         });

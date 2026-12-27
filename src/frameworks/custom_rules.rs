@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use crate::cache::FileCache;
 use crate::discovery::rel_path;
 use crate::frameworks::common::{join_route_path, normalize_api_path, route_service_for};
-use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef, RouteRule};
+use crate::models::{ConfidenceLevel, DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef, RouteRule};
 use crate::parsers::js_source::{JsSource, is_identifier};
 
 const DEFAULT_RULES_TOML: &str = include_str!("default_route_rules.toml");
@@ -192,7 +192,7 @@ fn scan_file_with_rules(
             for method in methods {
                 let mut route = RouteDef::new(&method, &full_path, &norm, rel, lineno);
                 route.service = svc.to_string();
-                route.confidence = "medium".to_string();
+                route.confidence = ConfidenceLevel::Medium;
                 out.push(route);
             }
         }

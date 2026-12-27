@@ -468,7 +468,11 @@ pub fn outline_go_source(go: &GoSource) -> Vec<OutlineItem> {
 }
 
 pub fn outline_go(lines: &[String]) -> Vec<OutlineItem> {
-    let go = GoSource::new(&lines.join("\n"));
+    let source = lines.join("\n");
+    if let Some(items) = crate::parsers::ts_ast::outline_go_ast(&source) {
+        return items;
+    }
+    let go = GoSource::new(&source);
     outline_go_source(&go)
 }
 

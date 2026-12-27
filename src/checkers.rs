@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use crate::cache::FileCache;
 use crate::discovery::{fnmatch_path, rel_path};
 use crate::frameworks::common::{route_match_key, MethodRouteMatcher, MethodSet, RouteMatcher};
-use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig};
+use crate::models::{ConfidenceLevel, DiscoveredFiles, LayerFacts, ProjectConfig};
 
 fn web_service(file_rel: &str, config: &ProjectConfig) -> String {
     for svc in &config.services {
@@ -67,16 +67,8 @@ fn python_request_in_scope(
     route_heads.contains(&head)
 }
 
-fn conf_rank(level: &str) -> i32 {
-    match level {
-        "medium" => 1,
-        "high" => 2,
-        _ => 0,
-    }
-}
-
 pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: &str) -> Value {
-    let conf_threshold = conf_rank(min_confidence);
+    let conf_threshold = ConfidenceLevel::from_str_lossy(min_confidence);
     let mut route_methods: HashMap<String, MethodSet> = HashMap::with_capacity(facts.routes.len());
     let mut route_services: HashMap<String, HashSet<String>> = HashMap::new();
     let has_services = !config.services.is_empty();
@@ -224,7 +216,7 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
             continue;
         }
         checked += 1;
-        let call_conf = conf_rank(f.effective_confidence());
+        let call_conf = f.effective_confidence();
         let allowed = route_matcher.match_path(&f.norm);
         if allowed.is_none() {
             let signature = if let Some(method) = &f.method { format!("{method} {}", f.norm) } else { f.norm.clone() };

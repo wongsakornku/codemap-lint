@@ -696,7 +696,7 @@ impl RustSource {
                 continue;
             }
 
-            if matches!(tok, "struct" | "enum") && j + 1 < stop && is_rust_identifier(self.text(j + 1)) {
+            if matches!(tok, "struct" | "enum" | "union") && j + 1 < stop && is_rust_identifier(self.text(j + 1)) {
                 let name_idx = j + 1;
                 let (_, end_idx) = self.find_block_or_semi(name_idx + 1, stop);
                 out.push(RustDeclaration {
@@ -1005,8 +1005,262 @@ pub fn outline_rust_source(rs: &RustSource) -> Vec<OutlineItem> {
         .collect()
 }
 
+fn first_non_attr_line(vis: &syn::Visibility, fallback: proc_macro2::Span) -> usize {
+    use syn::spanned::Spanned;
+    match vis {
+        syn::Visibility::Inherited => fallback.start().line,
+        _ => vis.span().start().line,
+    }
+}
+
+fn syn_path_short_name(path: &syn::Path) -> String {
+    path.segments
+        .last()
+        .map(|s| s.ident.to_string())
+        .unwrap_or_default()
+}
+
+fn syn_type_short_name(ty: &syn::Type) -> String {
+    match ty {
+        syn::Type::Path(tp) => syn_path_short_name(&tp.path),
+        syn::Type::Reference(tr) => syn_type_short_name(&tr.elem),
+        syn::Type::Group(tg) => syn_type_short_name(&tg.elem),
+        syn::Type::Paren(tp) => syn_type_short_name(&tp.elem),
+        _ => String::new(),
+    }
+}
+
+fn push_syn_item(
+    out: &mut Vec<OutlineItem>,
+    kind: &str,
+    name: String,
+    start_line: usize,
+    end_line: usize,
+) {
+    if start_line == 0 || name.is_empty() {
+        return;
+    }
+    out.push(OutlineItem::new(
+        kind,
+        name,
+        start_line,
+        end_line.max(start_line),
+    ));
+}
+
+fn collect_syn_items(items: &[syn::Item], out: &mut Vec<OutlineItem>) {
+    use syn::spanned::Spanned;
+    for item in items {
+        match item {
+            syn::Item::Fn(f) => {
+                push_syn_item(
+                    out,
+                    "fn",
+                    f.sig.ident.to_string(),
+                    first_non_attr_line(&f.vis, f.sig.span()),
+                    f.span().end().line,
+                );
+            }
+            syn::Item::Struct(s) => {
+                push_syn_item(
+                    out,
+                    "struct",
+                    s.ident.to_string(),
+                    first_non_attr_line(&s.vis, s.struct_token.span),
+                    s.span().end().line,
+                );
+            }
+            syn::Item::Enum(e) => {
+                push_syn_item(
+                    out,
+                    "enum",
+                    e.ident.to_string(),
+                    first_non_attr_line(&e.vis, e.enum_token.span),
+                    e.span().end().line,
+                );
+            }
+            syn::Item::Union(u) => {
+                push_syn_item(
+                    out,
+                    "union",
+                    u.ident.to_string(),
+                    first_non_attr_line(&u.vis, u.union_token.span),
+                    u.span().end().line,
+                );
+            }
+            syn::Item::Trait(t) => {
+                let fallback = t
+                    .unsafety
+                    .map(|u| u.span)
+                    .or_else(|| t.auto_token.map(|a| a.span))
+                    .unwrap_or(t.trait_token.span);
+                push_syn_item(
+                    out,
+                    "trait",
+                    t.ident.to_string(),
+                    first_non_attr_line(&t.vis, fallback),
+                    t.span().end().line,
+                );
+                for ti in &t.items {
+                    match ti {
+                        syn::TraitItem::Fn(m) => {
+                            push_syn_item(
+                                out,
+                                "method",
+                                format!("{}::{}", t.ident, m.sig.ident),
+                                m.sig.span().start().line,
+                                m.span().end().line,
+                            );
+                        }
+                        syn::TraitItem::Type(ty) => {
+                            push_syn_item(
+                                out,
+                                "type",
+                                ty.ident.to_string(),
+                                ty.type_token.span.start().line,
+                                ty.span().end().line,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            syn::Item::Impl(imp) => {
+                let self_name = syn_type_short_name(&imp.self_ty);
+                let (label, owner) = if let Some((_, trait_path, _)) = &imp.trait_ {
+                    let trait_name = syn_path_short_name(trait_path);
+                    let label = if !trait_name.is_empty() && !self_name.is_empty() {
+                        format!("{trait_name} for {self_name}")
+                    } else if !self_name.is_empty() {
+                        self_name.clone()
+                    } else {
+                        trait_name.clone()
+                    };
+                    let owner = if !self_name.is_empty() {
+                        self_name
+                    } else {
+                        trait_name
+                    };
+                    (label, owner)
+                } else {
+                    (self_name.clone(), self_name)
+                };
+                if !owner.is_empty() {
+                    let start = imp
+                        .defaultness
+                        .map(|d| d.span)
+                        .or_else(|| imp.unsafety.map(|u| u.span))
+                        .unwrap_or(imp.impl_token.span)
+                        .start()
+                        .line;
+                    push_syn_item(out, "impl", label, start, imp.span().end().line);
+                    for ii in &imp.items {
+                        match ii {
+                            syn::ImplItem::Fn(m) => {
+                                let fallback = m
+                                    .defaultness
+                                    .map(|d| d.span)
+                                    .unwrap_or_else(|| m.sig.span());
+                                push_syn_item(
+                                    out,
+                                    "method",
+                                    format!("{owner}::{}", m.sig.ident),
+                                    first_non_attr_line(&m.vis, fallback),
+                                    m.span().end().line,
+                                );
+                            }
+                            syn::ImplItem::Type(ty) => {
+                                let fallback = m_default_or(ty.defaultness, ty.type_token.span);
+                                push_syn_item(
+                                    out,
+                                    "type",
+                                    ty.ident.to_string(),
+                                    first_non_attr_line(&ty.vis, fallback),
+                                    ty.span().end().line,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            syn::Item::Mod(m) => {
+                let fallback = m.unsafety.map(|u| u.span).unwrap_or(m.mod_token.span);
+                push_syn_item(
+                    out,
+                    "mod",
+                    m.ident.to_string(),
+                    first_non_attr_line(&m.vis, fallback),
+                    m.span().end().line,
+                );
+                if let Some((_, nested)) = &m.content {
+                    collect_syn_items(nested, out);
+                }
+            }
+            syn::Item::Type(t) => {
+                push_syn_item(
+                    out,
+                    "type",
+                    t.ident.to_string(),
+                    first_non_attr_line(&t.vis, t.type_token.span),
+                    t.span().end().line,
+                );
+            }
+            syn::Item::Const(c) => {
+                push_syn_item(
+                    out,
+                    "const",
+                    c.ident.to_string(),
+                    first_non_attr_line(&c.vis, c.const_token.span),
+                    c.span().end().line,
+                );
+            }
+            syn::Item::Static(s) => {
+                push_syn_item(
+                    out,
+                    "static",
+                    s.ident.to_string(),
+                    first_non_attr_line(&s.vis, s.static_token.span),
+                    s.span().end().line,
+                );
+            }
+            syn::Item::Macro(m) => {
+                if m.mac.path.is_ident("macro_rules")
+                    && let Some(ident) = &m.ident
+                {
+                    push_syn_item(
+                        out,
+                        "macro",
+                        ident.to_string(),
+                        m.mac.path.span().start().line,
+                        m.span().end().line,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn m_default_or(defaultness: Option<syn::token::Default>, fallback: proc_macro2::Span) -> proc_macro2::Span {
+    defaultness.map(|d| d.span).unwrap_or(fallback)
+}
+
+/// AST-backed Rust outline using `syn` (pure Rust). Returns `None` on syntax errors so
+/// callers can fall back to the tolerant `RustSource` scanner.
+pub fn outline_rust_ast(source: &str) -> Option<Vec<OutlineItem>> {
+    let file = syn::parse_file(source).ok()?;
+    let mut out = Vec::new();
+    collect_syn_items(&file.items, &mut out);
+    Some(out)
+}
+
 pub fn outline_rust(lines: &[String]) -> Vec<OutlineItem> {
-    let rs = RustSource::new(&lines.join("\n"));
+    let source = lines.join("\n");
+    if let Some(items) = outline_rust_ast(&source) {
+        return items;
+    }
+    let rs = RustSource::new(&source);
     outline_rust_source(&rs)
 }
 

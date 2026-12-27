@@ -17,7 +17,10 @@ fn write_cache_file_atomic(dir: &Path, entry: &Path, stem: &str, payload: &[u8])
 }
 
 use crate::constants::VERSION;
-use crate::models::{ApiCall, Diagnostic, GoCall, LayerFacts, Location, ProjectConfig, RouteDef};
+use crate::models::{
+    ApiCall, ConfigRead, Diagnostic, DiagnosticSeverity, GoCall, LayerFacts, Location,
+    ProjectConfig, RouteDef, TemplateInclude, UnresolvedRoute,
+};
 use crate::parsers::go_lang::GoSource;
 use crate::parsers::js_source::{JsSource, Token};
 use crate::parsers::oxc_ts::{OxcFileSummary, parse_oxc_summary};
@@ -366,7 +369,7 @@ impl FileCache {
             Err(exc) => {
                 self.diagnostics.push(Diagnostic {
                     code: "IO001".into(),
-                    severity: "warning".into(),
+                    severity: DiagnosticSeverity::Warning,
                     message: format!("cannot read file: {exc}"),
                     file: fp.to_string(),
                     line: 0,
@@ -414,7 +417,7 @@ impl FileCache {
                 Err(exc) => {
                     self.diagnostics.push(Diagnostic {
                         code: "IO001".into(),
-                        severity: "warning".into(),
+                        severity: DiagnosticSeverity::Warning,
                         message: format!("cannot read file: {exc}"),
                         file: fp.clone(),
                         line: 0,
@@ -539,13 +542,15 @@ impl FileCache {
             hasher.update(include_bytes!("frameworks/flask.rs"));
             hasher.update(b"\0");
             hasher.update(include_bytes!("frameworks/django.rs"));
+            hasher.update(b"\0");
+            hasher.update(include_bytes!("models.rs"));
             hasher.finalize().to_hex().to_string()
         });
 
         #[derive(serde::Deserialize)]
         struct CachedFacts {
             routes: Vec<RouteDef>,
-            unresolved_routes: Vec<serde_json::Value>,
+            unresolved_routes: Vec<UnresolvedRoute>,
             proxy_prefixes: Vec<String>,
             api_calls: Vec<ApiCall>,
             go_calls: Vec<GoCall>,
@@ -559,12 +564,12 @@ impl FileCache {
             env_decls: HashMap<String, Vec<Location>>,
             env_sh: HashMap<String, Vec<Location>>,
             config_defs: Vec<String>,
-            config_reads: HashMap<String, Vec<serde_json::Value>>,
+            config_reads: HashMap<String, Vec<ConfigRead>>,
             config_strict_reads: Vec<String>,
             config_ui: HashMap<String, Vec<Location>>,
             config_used_keys: Vec<String>,
             config_typo_candidates: HashMap<String, Vec<Location>>,
-            template_includes: Vec<serde_json::Value>,
+            template_includes: Vec<TemplateInclude>,
             py_top_defs: HashMap<String, Vec<Location>>,
             js_defs: HashMap<String, Vec<Location>>,
             py_path_refs: Vec<Location>,
@@ -575,7 +580,7 @@ impl FileCache {
         #[derive(serde::Serialize)]
         struct CachedFactsRef<'a> {
             routes: &'a [RouteDef],
-            unresolved_routes: &'a [serde_json::Value],
+            unresolved_routes: &'a [UnresolvedRoute],
             proxy_prefixes: &'a HashSet<String>,
             api_calls: &'a [ApiCall],
             go_calls: &'a [GoCall],
@@ -589,12 +594,12 @@ impl FileCache {
             env_decls: &'a HashMap<String, Vec<Location>>,
             env_sh: &'a HashMap<String, Vec<Location>>,
             config_defs: &'a HashSet<String>,
-            config_reads: &'a HashMap<String, Vec<serde_json::Value>>,
+            config_reads: &'a HashMap<String, Vec<ConfigRead>>,
             config_strict_reads: &'a HashSet<String>,
             config_ui: &'a HashMap<String, Vec<Location>>,
             config_used_keys: &'a HashSet<String>,
             config_typo_candidates: &'a HashMap<String, Vec<Location>>,
-            template_includes: &'a [serde_json::Value],
+            template_includes: &'a [TemplateInclude],
             py_top_defs: &'a HashMap<String, Vec<Location>>,
             js_defs: &'a HashMap<String, Vec<Location>>,
             py_path_refs: &'a [Location],
@@ -938,7 +943,7 @@ impl FileCache {
                     self.ast.insert(fp.clone(), None);
                     self.diagnostics.push(Diagnostic {
                         code: "PY001".into(),
-                        severity: "warning".into(),
+                        severity: DiagnosticSeverity::Warning,
                         message: format!("syntax error: {msg}"),
                         file: fp,
                         line,
@@ -992,7 +997,7 @@ impl FileCache {
                 self.ast.insert(fp.to_string(), None);
                 self.diagnostics.push(Diagnostic {
                     code: "PY001".into(),
-                    severity: "warning".into(),
+                    severity: DiagnosticSeverity::Warning,
                     message: format!("syntax error: {msg}"),
                     file: fp.to_string(),
                     line,

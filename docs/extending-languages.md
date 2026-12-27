@@ -27,7 +27,7 @@
    - When a construct cannot be resolved statically, emit a `Diagnostic` or mark the corresponding gap so `scan_coverage` reports `partial` with `gaps`.
 
 5. **Add integration tests**
-   - Add end-to-end fixture tests in [tests/cli.rs](../tests/cli.rs) covering `--outline`, `--find`, `--trace`, `--sql`, `--check`, and `scan_coverage`.
+   - Add end-to-end fixture tests in [tests/cli/](../tests/cli/) covering `--outline`, `--find`, `--trace`, `--sql`, `--check`, and `scan_coverage`.
 
 6. **Update documentation**
    - Document supported frameworks and stack behavior in [supported-stacks.md](supported-stacks.md).

@@ -12,5 +12,6 @@ pub mod python;
 pub mod robot;
 pub mod rust_lang;
 pub mod sql;
+pub mod ts_ast;
 pub mod typescript;
 pub mod vue_sfc;

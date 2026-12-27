@@ -1,12 +1,12 @@
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::cache::FileCache;
 use crate::discovery::rel_path;
-use crate::models::{LayerFacts, Location, OutlineItem, ProjectConfig};
+use crate::models::{ConfigRead, LayerFacts, Location, MavenEntry, OutlineItem, ProjectConfig, WebClientCall};
 use crate::parsers::common::{cap_results, exact_text_pattern, SymbolQuery};
 
 const SPRING_BUILTIN_PREFIXES: &[&str] = &["spring.", "server.", "logging.", "management."];
@@ -931,7 +931,7 @@ fn class_strings(lines: &[String], start: usize, is_kotlin: bool) -> HashMap<Str
     fields
 }
 
-fn resolve_mapping(ann: &str, fields: &HashMap<String, String>) -> String {
+pub(crate) fn resolve_mapping(ann: &str, fields: &HashMap<String, String>) -> String {
     if fields.is_empty() || !spring_method_map_re().is_match(ann) {
         return ann.to_string();
     }
@@ -1540,7 +1540,7 @@ fn parse_xml_elem(chars: &[char], i: &mut usize) -> Option<XmlElem> {
     }
 }
 
-pub fn maven_entries(text: &str, rel: &str) -> Vec<Value> {
+pub fn maven_entries(text: &str, rel: &str) -> Vec<MavenEntry> {
     let Some(project) = parse_xml(text) else { return Vec::new() };
     let clean = xml_comment_re().replace_all(text, |caps: &regex::Captures| "\n".repeat(caps[0].matches('\n').count())).into_owned();
     let tags: Vec<_> = artifact_tag_re().find_iter(&clean).collect();
@@ -1567,14 +1567,7 @@ pub fn maven_entries(text: &str, rel: &str) -> Vec<Value> {
             let mut artifact_nodes = Vec::new();
             project.iter_tag("artifactId", &mut artifact_nodes);
             let loc_idx = artifact_nodes.iter().position(|n| std::ptr::eq(*n, artifact));
-            let mut entry = json!({
-                "kind": node.tag,
-                "name": artifact.text.trim(),
-                "file": rel,
-                "line": loc_idx.and_then(|i| locations.get(&i).copied()).unwrap_or(1),
-                "group": node.findtext("groupId"),
-            });
-            let mut roots = Map::new();
+            let mut source_roots = BTreeMap::new();
             let mut executions = vec![node];
             executions.extend(node.findall("executions/execution"));
             for execution in executions {
@@ -1594,13 +1587,17 @@ pub fn maven_entries(text: &str, rel: &str) -> Vec<Value> {
                             if !phase.is_empty() { phase } else { "default".into() }
                         }
                     };
-                    roots.insert(key, json!(sources));
+                    source_roots.insert(key, sources);
                 }
             }
-            if !roots.is_empty() {
-                entry["source_roots"] = Value::Object(roots);
-            }
-            result.push(entry);
+            result.push(MavenEntry {
+                kind: node.tag.clone(),
+                name: artifact.text.trim().to_string(),
+                file: rel.to_string(),
+                line: loc_idx.and_then(|i| locations.get(&i).copied()).unwrap_or(1),
+                group: node.findtext("groupId"),
+                source_roots,
+            });
             let _ = node_i;
         }
     }
@@ -1611,14 +1608,60 @@ pub fn outline_java(lines: &[String], mapping_imports: Option<&HashMap<String, S
     outline_java_lang(lines, mapping_imports, false)
 }
 
-pub(crate) fn outline_java_lang(
+pub(crate) struct ResolvedJvmClass {
+    pub(crate) prefixes: Vec<SpringPath>,
+    pub(crate) anns: Vec<(usize, String)>,
+    pub(crate) fields: HashMap<String, String>,
+}
+
+pub(crate) fn resolve_jvm_class_prefixes(
+    ann_entries: &[(usize, String)],
+    class_name: &str,
     lines: &[String],
+    start_idx: usize,
     mapping_imports: Option<&HashMap<String, String>>,
+    is_kotlin: bool,
+) -> ResolvedJvmClass {
+    let mut fields = class_strings(lines, start_idx, is_kotlin);
+    let extras: Vec<(String, String)> = fields
+        .iter()
+        .map(|(f, v)| (format!("{class_name}.{f}"), v.clone()))
+        .collect();
+    fields.extend(extras);
+    if let Some(imports) = mapping_imports {
+        let mut merged = imports.clone();
+        merged.extend(fields);
+        fields = merged;
+    }
+    let resolved: Vec<(usize, String)> = ann_entries
+        .iter()
+        .map(|(ln, txt)| (*ln, resolve_mapping(txt, &fields)))
+        .collect();
+    let ann_blob = resolved
+        .iter()
+        .map(|(_, txt)| txt.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let class_specs = extract_spring_mapping_specs(&ann_blob, None);
+    let mut class_prefixes = unique_paths(class_specs.into_iter().map(|(_, p)| p));
+    if class_prefixes.is_empty() {
+        class_prefixes.push(SpringPath::Literal(String::new()));
+    }
+    ResolvedJvmClass {
+        prefixes: class_prefixes,
+        anns: resolved,
+        fields,
+    }
+}
+
+pub(crate) fn build_jvm_outline_items(
+    members: Vec<JavaMember>,
+    lines: &[String],
     is_kotlin: bool,
 ) -> Vec<OutlineItem> {
     let mut items = Vec::new();
     let masked = jvm_source_lines_lang(lines, is_kotlin).1;
-    for member in iter_java_members_lang(lines, true, mapping_imports, is_kotlin) {
+    for member in members {
         let ann_blob = member.ann_entries.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" ");
         if member.kind != "method" && member.kind != "fn" {
             let mut badges: Vec<String> = SPRING_CLASS_BADGE_ANNS.iter().filter(|a| ann_blob.contains(*a)).map(|s| s.to_string()).collect();
@@ -1650,6 +1693,21 @@ pub(crate) fn outline_java_lang(
         }
     }
     items
+}
+
+pub(crate) fn outline_java_lang(
+    lines: &[String],
+    mapping_imports: Option<&HashMap<String, String>>,
+    is_kotlin: bool,
+) -> Vec<OutlineItem> {
+    let source = lines.join("\n");
+    if !is_kotlin
+        && let Some(items) = crate::parsers::ts_ast::outline_java_ast(&source, lines, mapping_imports)
+    {
+        return items;
+    }
+    let members = iter_java_members_lang(lines, true, mapping_imports, is_kotlin);
+    build_jvm_outline_items(members, lines, is_kotlin)
 }
 
 pub fn jvm_dotted_call_pattern(query: &str, case_sensitive: bool) -> Option<Regex> {
@@ -2056,7 +2114,7 @@ pub fn find_java_symbols(
     })
 }
 
-pub fn webclient_calls(lines: &[String], rel: &str) -> Vec<Value> {
+pub fn webclient_calls(lines: &[String], rel: &str) -> Vec<WebClientCall> {
     let (code_lines, masks) = jvm_source_lines_lang(lines, rel.ends_with(".kt"));
     let code = code_lines.join("\n");
     let mask = masks.join("\n");
@@ -2085,20 +2143,16 @@ pub fn webclient_calls(lines: &[String], rel: &str) -> Vec<Value> {
         let args = code[m.get(0).unwrap().end()..end.saturating_sub(1)].trim();
         let Some(path) = uri_path_re().captures(args) else { continue };
         let template = path[1].to_string();
-        let mut call = json!({
-            "method": m[2].to_uppercase(),
-            "template": template,
-            "file": rel,
-            "line": code[..m.get(0).unwrap().start()].matches('\n').count() + 1,
-        });
         let mut base = String::new();
+        let mut base_url = None;
+        let mut base_ref = None;
         if bases.get(&m[1]).map(|s| s.len()).unwrap_or(0) == 1 {
             let value = bases[&m[1]].iter().next().unwrap().clone();
             if value.starts_with('"') {
                 base = value[1..value.len() - 1].to_string();
-                call["base_url"] = json!(base);
+                base_url = Some(base.clone());
             } else {
-                call["base_ref"] = json!(config_keys.get(&value).cloned().unwrap_or(value));
+                base_ref = Some(config_keys.get(&value).cloned().unwrap_or(value));
             }
         }
         let mut uri = template.clone();
@@ -2116,18 +2170,28 @@ pub fn webclient_calls(lines: &[String], rel: &str) -> Vec<Value> {
         for param in query_param_re().captures_iter(args) {
             query.push((param[1].to_string(), param[2].trim().to_string()));
         }
-        if !query.is_empty() {
-            call["query_keys"] = json!(query.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
+        let query_keys = if !query.is_empty() {
             if query.iter().all(|(_, v)| client_literal_re().is_match(v)) {
                 uri.push('?');
                 uri.push_str(&query.iter().map(|(k, v)| format!("{k}={}", v.trim_matches('"'))).collect::<Vec<_>>().join("&"));
             }
-        }
+            query.into_iter().map(|(k, _)| k).collect()
+        } else {
+            Vec::new()
+        };
         if !base.is_empty() && !uri.starts_with("http://") && !uri.starts_with("https://") {
             uri = format!("{}/{}", base.trim_end_matches('/'), uri.trim_start_matches('/'));
         }
-        call["uri"] = json!(uri);
-        calls.push(call);
+        calls.push(WebClientCall {
+            method: m[2].to_uppercase(),
+            template,
+            file: rel.to_string(),
+            line: code[..m.get(0).unwrap().start()].matches('\n').count() + 1,
+            base_url,
+            base_ref,
+            query_keys,
+            uri,
+        });
     }
     calls
 }
@@ -2235,9 +2299,12 @@ pub fn extract_java_facts(
         if has_cond_prop {
             for (lineno, key) in conditional_property_reads_lang(&lines, is_kotlin) {
                 facts.config_used_keys.insert(key.clone());
-                facts.config_reads.entry(key).or_default().push(json!({
-                    "file": rel, "line": lineno, "via": "@ConditionalOnProperty",
-                }));
+                facts.config_reads.entry(key).or_default().push(ConfigRead {
+                    file: rel.clone(),
+                    line: lineno,
+                    enclosing_fn: None,
+                    via: Some("@ConditionalOnProperty".into()),
+                });
             }
         }
         if !has_val && !has_env {
@@ -2270,7 +2337,12 @@ pub fn extract_java_facts(
                     let has_default = m.get(2).is_some();
                     let is_env_style = env_style_key_re().is_match(&key);
                     facts.config_used_keys.insert(key.clone());
-                    facts.config_reads.entry(key.clone()).or_default().push(json!({"file": rel, "line": lineno, "via": "@Value"}));
+                    facts.config_reads.entry(key.clone()).or_default().push(ConfigRead {
+                        file: rel.clone(),
+                        line: lineno,
+                        enclosing_fn: None,
+                        via: Some("@Value".into()),
+                    });
                     if is_env_style {
                         facts.env_reads.entry(key).or_default().push(Location::new(&rel, lineno));
                     } else if !has_default {

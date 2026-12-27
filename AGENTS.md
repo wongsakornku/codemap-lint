@@ -7,7 +7,7 @@
 - CLI & entry point: `src/main.rs`, `src/cli.rs`
 - Engine: `src/engine.rs`
 - Python shim: `python/code_map/__init__.py`, `python/code_map/__main__.py`
-- Integration tests & bench: `tests/cli.rs`, `tests/lang_versions.rs` (`tests/fixtures/lang_versions/`), `scripts/benchmark.py`
+- Integration tests & bench: `tests/cli/`, `tests/lang_versions.rs` (`tests/fixtures/lang_versions/`), `tests/parser_invariants.rs`, `tests/language_contracts.rs`, `scripts/benchmark.py`
 - Detailed CLI flags & JSON fields: `docs/cli-reference.md` (don't duplicate here; check it or `--help` when needed)
 
 ## Module Map
@@ -15,11 +15,12 @@
 - `src/main.rs`: Minimal entry point delegating to `codemap_lint::cli::main()`.
 - `src/cli.rs`: Argument parsing (`clap` derive) and command dispatch.
 - `src/mcp.rs`: Local `stdio` MCP server (`codemap-lint mcp`) exposing CLI tools over JSON-RPC.
-- `src/engine.rs`: Core `CodeMapEngine` orchestrating discovery, fact collection, queries, tracing, SQL extraction, and checks.
-- `src/discovery.rs`: Workspace file discovery and nested git repo detection.
-- `src/config.rs` / `src/constants.rs` / `src/models.rs`: Configuration loading, shared constants (`VERSION`), and core data models (`DiscoveredFiles`, `LayerFacts`, `ProjectConfig`).
+- `src/engine.rs`: Core `CodeMapEngine` (with typed `FactMode`) orchestrating discovery, fact collection, queries, tracing, SQL extraction, and checks.
+- `src/languages.rs`: Canonical `LanguageId` enum with exhaustive dispatch helpers for language identification, discovery classification, outline routing, and SQL extraction.
+- `src/discovery.rs`: Workspace file discovery (using exhaustive `LanguageId::from_path` dispatch in `classify_file`) and nested git repo detection.
+- `src/config.rs` / `src/constants.rs` / `src/models.rs`: Configuration loading, shared constants (`VERSION`), and core data models (`DiscoveredFiles`, fully typed `LayerFacts` with no raw `Value` fields, `ProjectConfig`, `ConfidenceLevel`, and `DiagnosticSeverity`).
 - `src/cache.rs`: File parse cache (`.codemap-cache/`).
-- `src/parsers/`: Language and format parsers (`python`, `py_ast`, `javascript`, `js_source`, `typescript`, `oxc_ts`, `vue_sfc`, `go_lang`, `rust_lang`, `java_spring`, `html_templates`, `css`, `env_shell`, `sql`, `robot`, `common`).
+- `src/parsers/`: Language and format parsers (`python`, `py_ast`, `javascript`, `js_source`, `typescript`, `oxc_ts`, `vue_sfc`, `go_lang`, `rust_lang` with `syn` AST outlining, `java_spring`, `ts_ast` with `tree-sitter` Go/Java AST outlining, `html_templates`, `css`, `env_shell`, `sql`, `robot`, `common`).
 - `src/frameworks/`: Framework adapters registered via `mod.rs` (`FrameworkAdapter` trait + `ALL_ADAPTERS`) extracting routes/wiring (`fastapi`, `flask`, `django`, `nextjs`, `node_web`, `tanstack`, `sveltekit`, `trpc`, `mcp`, `vite`, `go_web`, `rust_web`, `spring`, `custom_rules` with `default_route_rules.toml`, `common`).
 - `src/compatibility.rs`: Manifest version compatibility guards (`VER001`) and silent-miss route diagnostics (`ROUTE001`).
 - `src/checkers.rs`: Cross-layer wiring checks, config/env checks, and doc checks.
@@ -87,4 +88,5 @@ python3 scripts/benchmark.py --runs 5 --json
 - Keep `dependencies = []` (zero Python runtime dependencies).
 - Run `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets` before finishing changes, and `scripts/benchmark.py` when editing hot parsers or matchers.
 - When changing tokenization, parse caching, or `LayerFacts`, test cold, warm, edited, and corrupt `--parse-cache` entries.
-- When changing language parsers or framework adapters, keep `tests/lang_versions.rs` (`tests/fixtures/lang_versions/`) green.
+- When changing language parsers or framework adapters, keep `tests/lang_versions.rs` (`tests/fixtures/lang_versions/`), `tests/parser_invariants.rs`, and `tests/language_contracts.rs` green.
+- When adding a new language, add it to `LanguageId` in `src/languages.rs` and avoid `_ =>` wildcards in `LanguageId` matches so the compiler flags every dispatch site.

@@ -12,7 +12,7 @@ use crate::discovery::rel_path;
 use crate::frameworks::common::normalize_api_path;
 use crate::frameworks::fastapi::fastapi_route_label_from_decorators;
 use crate::frameworks::flask::flask_route_label_from_decorators;
-use crate::models::{ApiCall, LayerFacts, Location, OutlineItem, ProjectConfig, RouteDef};
+use crate::models::{ApiCall, ConfigRead, LayerFacts, Location, OutlineItem, ProjectConfig, RouteDef};
 use crate::parsers::common::{cap_outline_text, cap_results, collapse_ws, enclosing_fn, exact_text_pattern, sub_limit, SymbolQuery};
 use crate::parsers::py_ast::{call_name, const_str, ident, is_const_name, visit_nested_func_defs, walk_calls, walk_calls_in_scope, PyModule};
 
@@ -1525,13 +1525,23 @@ pub fn extract_python_facts(files: &[String], root: &Path, cache: &mut FileCache
                 let strict_here: HashSet<String> = strict_pat.as_ref().map(|p| p.captures_iter(line).map(|c| c[1].to_string()).collect()).unwrap_or_default();
                 for key in &strict_here {
                     facts.config_strict_reads.insert(key.clone());
-                    facts.config_reads.entry(key.clone()).or_default().push(json!({"file": rel, "line": idx + 1, "fn": enclosing_fn(&spans, idx + 1)}));
+                    facts.config_reads.entry(key.clone()).or_default().push(ConfigRead {
+                        file: rel.clone(),
+                        line: idx + 1,
+                        enclosing_fn: Some(enclosing_fn(&spans, idx + 1)),
+                        via: None,
+                    });
                 }
                 for caps in dict_get().captures_iter(line) {
                     let key = caps[1].to_string();
                     if strict_here.contains(&key) { continue; }
                     if known_keys.contains(&key) {
-                        facts.config_reads.entry(key).or_default().push(json!({"file": rel, "line": idx + 1, "fn": enclosing_fn(&spans, idx + 1), "via": "dict"}));
+                        facts.config_reads.entry(key).or_default().push(ConfigRead {
+                            file: rel.clone(),
+                            line: idx + 1,
+                            enclosing_fn: Some(enclosing_fn(&spans, idx + 1)),
+                            via: Some("dict".into()),
+                        });
                     } else if need_full && key.len() >= 8 && key.contains('_') {
                         facts.config_typo_candidates.entry(key).or_default().push(Location::new(rel.clone(), idx + 1));
                     }
