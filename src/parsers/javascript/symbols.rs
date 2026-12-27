@@ -428,7 +428,7 @@ pub fn find_js_symbols(
         let mut sorted: Vec<_> = names.iter().cloned().collect();
         sorted.sort();
         let call_pat = Regex::new(&format!(
-            r"(?:^|[^\w$])({})\s*\(",
+            r"(?:^|[^\w$])({})(?:\s*\(|\s*\??\.\s*[A-Za-z_$][\w$]*\s*\()",
             sorted.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|")
         ))
         .unwrap();

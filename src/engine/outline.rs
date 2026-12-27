@@ -72,7 +72,7 @@ impl CodeMapEngine {
                     || path.metadata().is_ok_and(|meta| meta.len() <= self.config.max_file_bytes))
             {
                 let routes = project_routes.get(file).map_or(&[][..], Vec::as_slice);
-                self.outline_file(&path, views, discovered.as_ref(), hook_patterns, &web_hooks, routes)
+                self.outline_file(&path, views, discovered.as_ref(), hook_patterns, &web_hooks, routes, None)
             } else {
                 let mut entry = json!({"file": file, "items": [], "total_lines": 0});
                 if !path.exists() {
@@ -121,7 +121,7 @@ impl CodeMapEngine {
             let project_routes = self.outline_project_routes(&paths, None);
             let rel = rel_path(&paths[0], &self.root);
             let routes = project_routes.get(&rel).map_or(&[][..], Vec::as_slice);
-            return self.outline_file(&abs, views, None, hook_patterns, &web_hooks, routes);
+            return self.outline_file(&abs, views, None, hook_patterns, &web_hooks, routes, None);
         }
         if abs.is_dir() {
             let abs_dir = abs.canonicalize().unwrap_or(abs);
@@ -178,11 +178,51 @@ impl CodeMapEngine {
             };
             let files_scanned = candidates.len();
             let project_routes = self.outline_project_routes(&candidates, Some(&discovered));
+            let precomputed_ast: Option<HashMap<String, Option<Vec<OutlineItem>>>> = if candidates.len() > 1 {
+                let ast_files: Vec<String> = candidates
+                    .iter()
+                    .filter(|fp| matches!(LanguageId::from_path(fp), Some(LanguageId::Go | LanguageId::Rust)))
+                    .cloned()
+                    .collect();
+                if ast_files.is_empty() {
+                    None
+                } else {
+                    use rayon::prelude::*;
+                    self.cache.prepare_texts(&ast_files);
+                    let pairs: Vec<(String, String)> = ast_files
+                        .iter()
+                        .map(|fp| (fp.clone(), self.cache.read_text(fp)))
+                        .collect();
+                    Some(
+                        pairs
+                            .into_par_iter()
+                            .map(|(fp, text)| {
+                                let parsed = match LanguageId::from_path(&fp) {
+                                    Some(LanguageId::Go) => crate::parsers::ts_ast::outline_go_ast(&text),
+                                    Some(LanguageId::Rust) => outline_rust_ast(&text),
+                                    _ => None,
+                                };
+                                (fp, parsed)
+                            })
+                            .collect(),
+                    )
+                }
+            } else {
+                None
+            };
             let mut outlined = vec![Vec::new(); views.len()];
             for fp in &candidates {
                 let rel = rel_path(fp, &self.root);
                 let routes = project_routes.get(&rel).map_or(&[][..], Vec::as_slice);
-                let entries = self.outline_file(Path::new(fp), views, Some(&discovered), hook_patterns, &web_hooks, routes);
+                let entries = self.outline_file(
+                    Path::new(fp),
+                    views,
+                    Some(&discovered),
+                    hook_patterns,
+                    &web_hooks,
+                    routes,
+                    precomputed_ast.as_ref(),
+                );
                 for (files, entry) in outlined.iter_mut().zip(entries) {
                     if ["items", "hooks"].iter().any(|key| entry[*key].as_array().is_some_and(|a| !a.is_empty())) {
                         files.push(entry);
@@ -248,9 +288,11 @@ impl CodeMapEngine {
         outline_routes_by_file(&routes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn outline_file(
         &mut self, abs: &Path, views: &[(&str, bool)], discovered: Option<&DiscoveredFiles>,
-        hook_patterns: Option<&OnceCell<ApiRequestPatterns>>, web_hooks: &HashMap<String, BTreeSet<String>>, routes: &[RouteDef],
+        hook_patterns: Option<&OnceCell<ApiRequestPatterns>>, web_hooks: &HashMap<String, BTreeSet<String>>,
+        routes: &[RouteDef], precomputed_ast: Option<&HashMap<String, Option<Vec<OutlineItem>>>>,
     ) -> Vec<Value> {
         let abs_s = abs.to_string_lossy().to_string();
         let rel = rel_path(&abs_s, &self.root);
@@ -314,8 +356,11 @@ impl CodeMapEngine {
                         outline_java_lang(&lines, imports.as_ref(), rel.ends_with(".kt"))
                     }
                     Some(LanguageId::Go) => {
-                        let text = self.cache.text_ref(&abs_s);
-                        if let Some(items) = crate::parsers::ts_ast::outline_go_ast(text) {
+                        let ast_items = match precomputed_ast.and_then(|m| m.get(&abs_s)) {
+                            Some(cached) => cached.clone(),
+                            None => crate::parsers::ts_ast::outline_go_ast(self.cache.text_ref(&abs_s)),
+                        };
+                        if let Some(items) = ast_items {
                             items
                         } else {
                             let go = self.cache.shared_go(&abs_s);
@@ -323,8 +368,11 @@ impl CodeMapEngine {
                         }
                     }
                     Some(LanguageId::Rust) => {
-                        let text = self.cache.text_ref(&abs_s);
-                        if let Some(items) = outline_rust_ast(text) {
+                        let ast_items = match precomputed_ast.and_then(|m| m.get(&abs_s)) {
+                            Some(cached) => cached.clone(),
+                            None => outline_rust_ast(self.cache.text_ref(&abs_s)),
+                        };
+                        if let Some(items) = ast_items {
                             items
                         } else {
                             let rs = self.cache.shared_rust(&abs_s);

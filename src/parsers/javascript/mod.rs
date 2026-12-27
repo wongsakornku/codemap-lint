@@ -38,7 +38,7 @@ pub type ImportedHttpWrappers = HashMap<String, HashMap<String, HttpWrapper>>;
 const AXIOS_METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options"];
 const PATH_PREDICATES: &[&str] = &[
     "startsWith", "endsWith", "includes", "indexOf", "lastIndexOf", "match", "search", "replace",
-    "replaceAll", "split",
+    "replaceAll", "split", "URL",
 ];
 
 pub(super) fn js_def_pats() -> &'static [Regex] {
@@ -101,9 +101,11 @@ pub(super) fn verb_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#"\(\s*["'](GET|POST|PUT|DELETE|PATCH)["']\s*,\s*$"#).unwrap())
 }
-pub(super) fn path_comparison() -> &'static Regex {
+pub(super) fn non_request_ref_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:===?|!==?)\s*$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?:===?|!==?|\broutePrefix\s*:|\breq\.url\s*=)\s*$").unwrap()
+    })
 }
 pub(super) fn absolute_url() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();

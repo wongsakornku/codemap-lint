@@ -34,17 +34,22 @@ pub(crate) enum Kind { Definition, Caller, Route, Text }
 #[serde(rename_all = "lowercase")]
 pub(crate) enum OutlineDetail { #[default] Structure, Signatures, Docs }
 
-#[derive(Clone, Debug, ValueEnum)]
-enum Command { Update, Mcp }
+#[derive(Clone, Debug, clap::Subcommand)]
+enum Command {
+    /// Print package-manager upgrade instructions
+    Update,
+    /// Start the local stdio MCP server
+    Mcp,
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "codemap-lint", version = VERSION, about = "Zero-build cross-layer wiring verifier for CI and AI coding agents")]
 pub struct Args {
-    #[arg(long, default_value = "", overrides_with = "root")]
+    #[arg(long, global = true, default_value = "", overrides_with = "root")]
     root: String,
-    #[arg(long, default_value = "", overrides_with = "config")]
+    #[arg(long, global = true, default_value = "", overrides_with = "config")]
     config: String,
-    #[arg(long)]
+    #[arg(long, global = true)]
     parse_cache: Option<PathBuf>,
     #[arg(long)]
     explain_config: bool,
@@ -122,9 +127,9 @@ pub struct Args {
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "PATH")]
     generate_baseline: Option<String>,
     /// Expose only the 5 core tools (check, diff, check_docs, find, trace) in mcp mode
-    #[arg(long)]
+    #[arg(long, global = true)]
     lean: bool,
-    #[arg(value_enum)]
+    #[command(subcommand)]
     command: Option<Command>,
 }
 

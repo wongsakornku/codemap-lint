@@ -256,12 +256,88 @@ fn resolve_trpc_module(rel: &str, specifier: &str, sources: &HashSet<String>) ->
     best.map(|(_, p)| p.to_string()).unwrap_or_default()
 }
 
+fn collapse_relative_dir(rel: &str, specifier: &str) -> String {
+    let base = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in specifier.trim_end_matches('/').split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn resolve_trpc_module_variants(
+    rel: &str,
+    specifier: &str,
+    sources: &HashSet<String>,
+) -> Vec<String> {
+    let direct = resolve_trpc_module(rel, specifier, sources);
+    if !direct.is_empty() {
+        return vec![direct];
+    }
+    let bases: Vec<String> = if let Some(rest) = specifier
+        .strip_prefix("~/")
+        .or_else(|| specifier.strip_prefix("@/"))
+    {
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() {
+            return Vec::new();
+        }
+        vec![format!("src/{rest}"), rest.to_string()]
+    } else if specifier.starts_with("./") || specifier.starts_with("../") {
+        let collapsed = collapse_relative_dir(rel, specifier);
+        if collapsed.is_empty() {
+            return Vec::new();
+        }
+        vec![collapsed]
+    } else {
+        return Vec::new();
+    };
+
+    let mut matches: Vec<(usize, &str)> = Vec::new();
+    for cand in sources {
+        if !JS_TS_EXTS.iter().any(|ext| cand.ends_with(ext)) {
+            continue;
+        }
+        let is_direct_child = bases.iter().any(|base| {
+            let suffix = format!("/{base}/");
+            let rest = if let Some(r) = cand.strip_prefix(&format!("{base}/")) {
+                Some(r)
+            } else {
+                cand.rfind(&suffix).map(|idx| &cand[idx + suffix.len()..])
+            };
+            rest.is_some_and(|file_part| !file_part.is_empty() && !file_part.contains('/'))
+        });
+        if is_direct_child {
+            matches.push((common_dir_prefix_len(rel, cand), cand.as_str()));
+        }
+    }
+    let Some(best_score) = matches.iter().map(|(s, _)| *s).max() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = matches
+        .into_iter()
+        .filter(|(s, _)| *s == best_score)
+        .map(|(_, c)| c.to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+type FileImports = HashMap<String, Vec<(String, String)>>;
+
 fn collect_js_imports(
     js: &JsSource,
     rel: &str,
     sources: &HashSet<String>,
-) -> HashMap<String, (String, String)> {
-    let mut out = HashMap::new();
+) -> FileImports {
+    let mut out: FileImports = HashMap::new();
     let n = js.tokens.len();
     let mut i = 0;
     while i < n {
@@ -330,10 +406,13 @@ fn collect_js_imports(
         if !names.is_empty() && js.text(pos) == "from" {
             let raw = js.text(pos + 1);
             let spec = raw.trim_matches(['"', '\'']);
-            let target = resolve_trpc_module(rel, spec, sources);
-            if !target.is_empty() {
+            let targets = resolve_trpc_module_variants(rel, spec, sources);
+            if !targets.is_empty() {
                 for (local, exported) in names {
-                    out.insert(local, (target.clone(), exported));
+                    let entry = out.entry(local).or_default();
+                    for target in &targets {
+                        entry.push((target.clone(), exported.clone()));
+                    }
                 }
             }
             i = pos + 2;
@@ -478,7 +557,7 @@ fn find_assigned_router_name(js: &JsSource, anchor_idx: usize, is_call: bool) ->
 
 struct ResolveTables<'a> {
     routers: &'a HashMap<(String, String), RouterDef>,
-    imports_by_file: &'a HashMap<String, HashMap<String, (String, String)>>,
+    imports_by_file: &'a HashMap<String, FileImports>,
     reexports_by_file: &'a HashMap<String, FileReexports>,
 }
 
@@ -506,10 +585,13 @@ fn resolve_exported_router(
             return Some(found);
         }
         if let Some(local) = reex.local.get(exported)
-            && let Some((target, orig)) = tables.imports_by_file.get(file).and_then(|imps| imps.get(local))
-            && let Some(found) = resolve_exported_router(target, orig, tables, seen, depth + 1)
+            && let Some(targets) = tables.imports_by_file.get(file).and_then(|imps| imps.get(local))
         {
-            return Some(found);
+            for (target, orig) in targets {
+                if let Some(found) = resolve_exported_router(target, orig, tables, seen, depth + 1) {
+                    return Some(found);
+                }
+            }
         }
         for target in &reex.star {
             if let Some(found) = resolve_exported_router(target, exported, tables, seen, depth + 1) {
@@ -520,18 +602,30 @@ fn resolve_exported_router(
     None
 }
 
-fn resolve_router_ref(
+fn resolve_router_refs(
     file: &str,
     ident: &str,
     tables: &ResolveTables<'_>,
-) -> Option<(String, String)> {
+) -> Vec<(String, String)> {
     let local_key = (file.to_string(), ident.to_string());
     if tables.routers.contains_key(&local_key) {
-        return Some(local_key);
+        return vec![local_key];
     }
-    let (target, exported) = tables.imports_by_file.get(file)?.get(ident)?;
-    let mut seen = HashSet::new();
-    resolve_exported_router(target, exported, tables, &mut seen, 0)
+    let Some(targets) = tables.imports_by_file.get(file).and_then(|m| m.get(ident)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen_out = HashSet::new();
+    for (target, exported) in targets {
+        let mut seen = HashSet::new();
+        if let Some(found) = resolve_exported_router(target, exported, tables, &mut seen, 0)
+            && seen_out.insert(found.clone())
+        {
+            out.push(found);
+        }
+    }
+    out.sort();
+    out
 }
 
 struct EmitCtx<'a> {
@@ -567,19 +661,65 @@ fn emit_router_entries(def: &RouterDef, prefix: &str, depth: usize, ctx: &mut Em
                 ctx.out.push(route);
             }
             RouterEntry::Ref { key, ident } => {
-                if let Some(tk) = resolve_router_ref(&def.file, ident, ctx.tables)
-                    && ctx.visiting.insert(tk.clone())
-                {
-                    ctx.emitted.insert(tk.clone());
-                    let next_prefix = if prefix.is_empty() {
-                        key.clone()
-                    } else {
-                        format!("{prefix}.{key}")
-                    };
-                    emit_router_entries(&ctx.tables.routers[&tk], &next_prefix, depth + 1, ctx);
-                    ctx.visiting.remove(&tk);
+                let next_prefix = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                for tk in resolve_router_refs(&def.file, ident, ctx.tables) {
+                    if ctx.visiting.insert(tk.clone()) {
+                        ctx.emitted.insert(tk.clone());
+                        emit_router_entries(&ctx.tables.routers[&tk], &next_prefix, depth + 1, ctx);
+                        ctx.visiting.remove(&tk);
+                    }
                 }
             }
+        }
+    }
+}
+
+fn extract_trpc_handler_endpoints(
+    js: &JsSource,
+    rel: &str,
+    svc: &str,
+    out: &mut Vec<RouteDef>,
+) {
+    for (i, token) in js.tokens.iter().enumerate() {
+        if token.text != "fetchRequestHandler" {
+            continue;
+        }
+        let call_open = js.call_opening(i + 1);
+        if call_open < 0 {
+            continue;
+        }
+        let open_brace = call_open as usize + 1;
+        if js.text(open_brace) != "{" {
+            continue;
+        }
+        for (start, end) in js.parts(open_brace) {
+            if start + 2 >= end {
+                continue;
+            }
+            let key = js.text(start).trim_matches(['"', '\'']);
+            if key != "endpoint" || js.text(start + 1) != ":" {
+                continue;
+            }
+            let raw = js.text(start + 2).trim_matches(['"', '\'']);
+            if !raw.starts_with('/') {
+                continue;
+            }
+            let line = js.tokens.get(start + 2).map(|t| t.line).unwrap_or(token.line);
+            let mut route = RouteDef::new(
+                "ANY",
+                raw.to_string(),
+                normalize_api_path(raw),
+                rel,
+                line,
+            );
+            route.service = svc.to_string();
+            route.handler = "fetchRequestHandler".to_string();
+            route.handler_line = line;
+            out.push(route);
         }
     }
 }
@@ -653,8 +793,7 @@ impl TrpcAdapter {
             let mut routers: HashMap<(String, String), RouterDef> = HashMap::new();
             let mut router_order: Vec<(String, String)> = Vec::new();
             let mut anon_routers: Vec<RouterDef> = Vec::new();
-            let mut imports_by_file: HashMap<String, HashMap<String, (String, String)>> =
-                HashMap::new();
+            let mut imports_by_file: HashMap<String, FileImports> = HashMap::new();
             let mut reexports_by_file: HashMap<String, FileReexports> = HashMap::new();
 
             cache.prepare_js(&router_files);
@@ -732,6 +871,7 @@ impl TrpcAdapter {
             let mut pending: Vec<String> = imports_by_file
                 .values()
                 .flat_map(|imps| imps.values())
+                .flat_map(|targets| targets.iter())
                 .filter(|(target, sym)| !routers.contains_key(&(target.clone(), sym.clone())))
                 .map(|(target, _)| target.clone())
                 .collect();
@@ -751,9 +891,11 @@ impl TrpcAdapter {
                 let reex = collect_js_reexports(&js, &rel, &sources);
                 if !reex.local.is_empty() && !imports_by_file.contains_key(&rel) {
                     let imps = collect_js_imports(&js, &rel, &sources);
-                    for (t, _) in imps.values() {
-                        if !scanned_barrels.contains(t) {
-                            pending.push(t.clone());
+                    for targets in imps.values() {
+                        for (t, _) in targets {
+                            if !scanned_barrels.contains(t) {
+                                pending.push(t.clone());
+                            }
                         }
                     }
                     if !imps.is_empty() {
@@ -785,10 +927,10 @@ impl TrpcAdapter {
             let mut mounted: HashSet<(String, String)> = HashSet::new();
             for def in routers.values().chain(anon_routers.iter()) {
                 for entry in &def.entries {
-                    if let RouterEntry::Ref { ident, .. } = entry
-                        && let Some(target) = resolve_router_ref(&def.file, ident, &tables)
-                    {
-                        mounted.insert(target);
+                    if let RouterEntry::Ref { ident, .. } = entry {
+                        for target in resolve_router_refs(&def.file, ident, &tables) {
+                            mounted.insert(target);
+                        }
                     }
                 }
             }
@@ -822,6 +964,22 @@ impl TrpcAdapter {
                 ctx.visiting.insert(key.clone());
                 ctx.emitted.insert(key.clone());
                 emit_router_entries(&routers[key], "", 0, &mut ctx);
+            }
+        }
+
+        // 1b. HTTP adapter endpoints (e.g. `fetchRequestHandler({ endpoint: '/api/trpc', ... })`)
+        let handler_files: Vec<String> = all_js_ts
+            .iter()
+            .filter(|fp| cache.text_ref(fp).contains("fetchRequestHandler"))
+            .cloned()
+            .collect();
+        if !handler_files.is_empty() {
+            cache.prepare_js(&handler_files);
+            for fp in &handler_files {
+                let rel = rel_path(fp, root);
+                let svc = route_service_for(&rel, config);
+                let js = cache.shared_js(fp);
+                extract_trpc_handler_endpoints(&js, &rel, &svc, &mut facts.routes);
             }
         }
 

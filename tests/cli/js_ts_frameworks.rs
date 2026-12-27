@@ -935,3 +935,204 @@ fn ts_outline_preserves_object_methods_and_js_urls_accept_unicode_spaces() {
     assert_eq!(body["fetches"][0]["raw"], "/api/users", "{body}");
     fs::remove_dir_all(root).unwrap();
 }
+
+
+#[test]
+fn trpc_directory_variant_import_prefixes_routes_and_rejects_unmapped() {
+    let tmp = tempfile_dir("trpc-dir-variants");
+    fs::create_dir_all(tmp.join("cli/template/extras/src/server/api/routers/post")).unwrap();
+    fs::write(
+        tmp.join("cli/template/extras/src/server/api/root.ts"),
+        "import { postRouter } from '~/server/api/routers/post';\n\
+         import { createTRPCRouter } from '~/server/api/trpc';\n\
+         export const appRouter = createTRPCRouter({\n\
+           post: postRouter,\n\
+         });\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("cli/template/extras/src/server/api/routers/post/base.ts"),
+        "import { createTRPCRouter, publicProcedure } from '~/server/api/trpc';\n\
+         export const postRouter = createTRPCRouter({\n\
+           hello: publicProcedure.query(() => ({ greeting: 'hi' })),\n\
+         });\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("cli/template/extras/src/server/api/routers/post/with-prisma.ts"),
+        "import { createTRPCRouter, publicProcedure } from '~/server/api/trpc';\n\
+         export const postRouter = createTRPCRouter({\n\
+           create: publicProcedure.mutation(() => ({ ok: true })),\n\
+         });\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("cli/template/extras/src/client.ts"),
+        "export const ok = (api: any) => api.post.hello.useQuery();\n\
+         export const ok2 = (api: any) => api.post.create.useMutation();\n",
+    )
+    .unwrap();
+
+    let find = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "/trpc/post.hello", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(find.status.success(), "{find:?}");
+    let find_body: serde_json::Value = serde_json::from_slice(&find.stdout).unwrap();
+    assert!(
+        find_body["routes"].as_array().unwrap().iter().any(|r| r["path"] == "/trpc/post.hello"),
+        "missing prefixed variant route: {find_body}"
+    );
+
+    let chk_ok = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(chk_ok.status.code(), Some(0), "{}", String::from_utf8_lossy(&chk_ok.stdout));
+
+    fs::write(
+        tmp.join("cli/template/extras/src/bad_client.ts"),
+        "export const bad = (api: any) => api.post.nonexistent.useQuery();\n",
+    )
+    .unwrap();
+    let chk_bad = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(chk_bad.status.code(), Some(1), "{}", String::from_utf8_lossy(&chk_bad.stdout));
+    let bad_body: serde_json::Value = serde_json::from_slice(&chk_bad.stdout).unwrap();
+    assert!(
+        bad_body["unmapped_fetches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["norm"] == "/trpc/post.nonexistent"),
+        "expected unmapped /trpc/post.nonexistent: {bad_body}"
+    );
+
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+
+#[test]
+fn trpc_fetch_request_handler_endpoint_avoids_false_positive() {
+    let tmp = tempfile_dir("trpc-handler-endpoint");
+    fs::create_dir_all(tmp.join("src/app/api/trpc/[trpc]")).unwrap();
+    fs::write(
+        tmp.join("src/app/api/trpc/[trpc]/route.ts"),
+        "import { fetchRequestHandler } from '@trpc/server/adapters/fetch';\n\
+         const handler = (req: Request) =>\n\
+           fetchRequestHandler({\n\
+             endpoint: '/api/trpc',\n\
+             req,\n\
+           });\n\
+         export { handler as GET, handler as POST };\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/trpc.ts"),
+        "import { httpBatchStreamLink } from '@trpc/client';\n\
+         export const link = httpBatchStreamLink({ url: getBaseUrl() + '/api/trpc' });\n",
+    )
+    .unwrap();
+
+    let chk = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(chk.status.code(), Some(0), "{}", String::from_utf8_lossy(&chk.stdout));
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+
+#[test]
+fn js_find_caller_matches_service_method_calls_not_plain_property_access() {
+    let tmp = tempfile_dir("js-service-caller");
+    fs::create_dir_all(tmp.join("src")).unwrap();
+    fs::write(
+        tmp.join("src/api.service.js"),
+        "export const ArticlesService = {\n\
+           query(type, params) { return ApiService.get('articles', params); },\n\
+           baseUrl: '/articles',\n\
+         };\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/home.js"),
+        "import { ArticlesService } from './api.service';\n\
+         export async function load() { return ArticlesService.query('all', {}); }\n\
+         export const maybe = () => ArticlesService?.query('feed', {});\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/meta.js"),
+        "import { ArticlesService } from './api.service';\n\
+         export const endpoint = ArticlesService.baseUrl;\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--find", "ArticlesService", "--kind", "caller", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let calls = body["js"]["calls"].as_array().unwrap();
+    assert!(
+        calls.iter().any(|c| c["file"] == "src/home.js" && c["line"] == 2),
+        "expected method call at src/home.js:2: {body}"
+    );
+    assert!(
+        calls.iter().any(|c| c["file"] == "src/home.js" && c["line"] == 3),
+        "expected optional-chain method call at src/home.js:3: {body}"
+    );
+    assert!(
+        !calls.iter().any(|c| c["file"] == "src/meta.js"),
+        "plain property access should not be reported as caller: {body}"
+    );
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+
+#[test]
+fn non_request_config_and_docs_refs_are_ignored_while_real_fetch_fails() {
+    let tmp = tempfile_dir("js-non-request-refs");
+    fs::create_dir_all(tmp.join("docs/.vitepress")).unwrap();
+    fs::create_dir_all(tmp.join("src")).unwrap();
+    fs::write(
+        tmp.join("src/swagger.ts"),
+        "await fastify.register(fastifySwaggerUi, {\n\
+           routePrefix: '/api/docs'\n\
+         });\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/auth.ts"),
+        "req.url = `/api/auth/mcp/authorize${qs ? `?${qs}` : ''}`;\n\
+         const authorizeUrl = new URL('/api/auth/mcp/authorize', authServerUrl);\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("docs/.vitepress/config.mts"),
+        "export default { nav: [{ text: 'API Reference', link: '/api/', activeMatch: '^/api/' }] };\n",
+    )
+    .unwrap();
+
+    let chk_ok = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(chk_ok.status.code(), Some(0), "{}", String::from_utf8_lossy(&chk_ok.stdout));
+
+    fs::write(tmp.join("src/real.ts"), "export const run = () => fetch('/api/missing');\n").unwrap();
+    let chk_bad = Command::new(bin())
+        .args(["--root", tmp.to_str().unwrap(), "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(chk_bad.status.code(), Some(1), "{}", String::from_utf8_lossy(&chk_bad.stdout));
+    let body: serde_json::Value = serde_json::from_slice(&chk_bad.stdout).unwrap();
+    let unmapped = body["unmapped_fetches"].as_array().unwrap();
+    assert_eq!(unmapped.len(), 1, "expected only real fetch: {body}");
+    assert_eq!(unmapped[0]["raw"], "/api/missing");
+    fs::remove_dir_all(tmp).unwrap();
+}

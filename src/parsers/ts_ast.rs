@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tree_sitter::{Node, ParseOptions, Parser, Tree};
@@ -9,21 +10,42 @@ use crate::parsers::java_spring::{
 
 const TS_PARSE_TIMEOUT: Duration = Duration::from_millis(100);
 
-fn parse_with_language(source: &str, lang: tree_sitter::Language) -> Option<Tree> {
-    let mut parser = Parser::new();
-    parser.set_language(&lang).ok()?;
-    let deadline = Instant::now() + TS_PARSE_TIMEOUT;
-    let mut progress = |_state: &tree_sitter::ParseState| Instant::now() >= deadline;
-    let options = ParseOptions::new().progress_callback(&mut progress);
-    let tree = parser.parse_with_options(
-        &mut |byte, _| source.as_bytes().get(byte..).unwrap_or(&[]),
-        None,
-        Some(options),
-    )?;
-    if tree.root_node().has_error() {
-        return None;
-    }
-    Some(tree)
+thread_local! {
+    static GO_PARSER: RefCell<Option<Parser>> = RefCell::new({
+        let mut p = Parser::new();
+        p.set_language(&tree_sitter_go::LANGUAGE.into()).ok().map(|()| p)
+    });
+    static JAVA_PARSER: RefCell<Option<Parser>> = RefCell::new({
+        let mut p = Parser::new();
+        p.set_language(&tree_sitter_java::LANGUAGE.into()).ok().map(|()| p)
+    });
+}
+
+fn parse_with_thread_local(
+    source: &str,
+    slot: &'static std::thread::LocalKey<RefCell<Option<Parser>>>,
+) -> Option<Tree> {
+    slot.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let parser = guard.as_mut()?;
+        parser.reset();
+        let deadline = Instant::now() + TS_PARSE_TIMEOUT;
+        let mut steps: u32 = 0;
+        let mut progress = |_state: &tree_sitter::ParseState| {
+            steps = steps.wrapping_add(1);
+            (steps & 0x3ff) == 0 && Instant::now() >= deadline
+        };
+        let options = ParseOptions::new().progress_callback(&mut progress);
+        let tree = parser.parse_with_options(
+            &mut |byte, _| source.as_bytes().get(byte..).unwrap_or(&[]),
+            None,
+            Some(options),
+        )?;
+        if tree.root_node().has_error() {
+            return None;
+        }
+        Some(tree)
+    })
 }
 
 fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
@@ -66,7 +88,7 @@ fn extract_go_receiver_type(node: Node<'_>, source: &str) -> String {
 /// AST-backed Go outline using `tree-sitter-go`. Returns `None` on syntax errors so
 /// callers can fall back to the tolerant `GoSource` scanner.
 pub fn outline_go_ast(source: &str) -> Option<Vec<OutlineItem>> {
-    let tree = parse_with_language(source, tree_sitter_go::LANGUAGE.into())?;
+    let tree = parse_with_thread_local(source, &GO_PARSER)?;
     let root = tree.root_node();
     let mut out = Vec::new();
     let mut cursor = root.walk();
@@ -371,7 +393,7 @@ pub fn outline_java_ast(
     lines: &[String],
     mapping_imports: Option<&HashMap<String, String>>,
 ) -> Option<Vec<OutlineItem>> {
-    let tree = parse_with_language(source, tree_sitter_java::LANGUAGE.into())?;
+    let tree = parse_with_thread_local(source, &JAVA_PARSER)?;
     let mut members = Vec::new();
     let mut stack = Vec::new();
     walk_java_node(

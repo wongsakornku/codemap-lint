@@ -579,8 +579,14 @@ pub(crate) fn extract_api_calls_pure(
             let mut origin_dynamic = false;
             let mut via = via.to_string();
             if via == "ref" {
-                if lit_start != usize::MAX && path_comparison().is_match(&line[..lit_start.min(line.len())]) {
-                    via = "path_ref".into();
+                if lit_start != usize::MAX {
+                    let prefix = &line[..lit_start.min(line.len())];
+                    if non_request_ref_prefix().is_match(prefix)
+                        || ((rel.contains(".vitepress/") || line.contains("activeMatch"))
+                            && prefix.trim_end().ends_with("link:"))
+                    {
+                        via = "path_ref".into();
+                    }
                 }
                 if (line.contains("//") || line.contains("${")) && lit_start != usize::MAX
                     && let Some(literal) = str_pat.captures(&line[lit_start..]) {
@@ -796,8 +802,14 @@ pub(super) fn extract_api_calls(
             let mut origin_dynamic = false;
             let mut via = via.to_string();
             if via == "ref" {
-                if lit_start != usize::MAX && path_comparison().is_match(&line[..lit_start.min(line.len())]) {
-                    via = "path_ref".into();
+                if lit_start != usize::MAX {
+                    let prefix = &line[..lit_start.min(line.len())];
+                    if non_request_ref_prefix().is_match(prefix)
+                        || ((rel.contains(".vitepress/") || line.contains("activeMatch"))
+                            && prefix.trim_end().ends_with("link:"))
+                    {
+                        via = "path_ref".into();
+                    }
                 }
                 if (line.contains("//") || line.contains("${")) && lit_start != usize::MAX
                     && let Some(literal) = str_pat.captures(&line[lit_start..]) {

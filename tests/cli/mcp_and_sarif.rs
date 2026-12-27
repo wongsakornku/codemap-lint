@@ -540,3 +540,14 @@ fn mcp_lean_exposes_five_core_tools_and_rejects_flag_without_mcp() {
     let _ = child.wait();
     fs::remove_dir_all(tmp).unwrap();
 }
+
+
+#[test]
+fn mcp_help_prints_subcommand_help_not_root_cli_help() {
+    let out = Command::new(bin()).args(["mcp", "--help"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--lean"), "expected --lean in mcp help: {stdout}");
+    assert!(stdout.contains("--root"), "expected --root in mcp help: {stdout}");
+    assert!(!stdout.contains("--check-docs"), "unexpected root flag in mcp help: {stdout}");
+}
