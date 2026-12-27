@@ -4,7 +4,7 @@
 
 `codemap-lint` (`v0.2.1`) is a Rust (Edition 2024) cross-layer code map and wiring linter distributed on PyPI as prebuilt native wheels via `maturin` (`bindings = "bin"`), with a thin Python shim (`python/code_map/`) so `python -m code_map` delegates to the native `codemap-lint` binary. It keeps zero Python runtime dependencies (`dependencies = []`).
 
-- CLI & entry point: `src/main.rs`, `src/cli.rs`
+- CLI & entry point: `src/main.rs`, `src/interface/cli.rs`
 - Engine: `src/engine/`
 - Python shim: `python/code_map/__init__.py`, `python/code_map/__main__.py`
 - Integration tests & bench: `tests/cli/`, `tests/lang_versions.rs` (`tests/fixtures/lang_versions/`), `tests/parser_invariants.rs`, `tests/language_contracts.rs`, `scripts/benchmark.py`
@@ -13,26 +13,20 @@
 ## Module Map
 
 - `src/main.rs`: Minimal entry point delegating to `codemap_lint::cli::main()`.
-- `src/cli.rs`: Argument parsing (`clap` derive) and command dispatch.
-- `src/mcp.rs`: Local `stdio` MCP server (`codemap-lint mcp`) exposing CLI tools over JSON-RPC.
+- `src/interface/`: Entry interfaces — `cli.rs` (argument parsing via `clap` derive and command dispatch) and `mcp.rs` (local `stdio` MCP server exposing CLI tools over JSON-RPC).
 - `src/engine/`: Core `CodeMapEngine` (with typed `FactMode`) split into `mod.rs` (discovery/fact collection/shared helpers), `outline.rs`, `check.rs`, and `find.rs`.
-- `src/languages.rs`: Canonical `LanguageId` enum with exhaustive dispatch helpers for language identification, discovery classification, outline routing, and SQL extraction.
-- `src/discovery.rs`: Workspace file discovery (using exhaustive `LanguageId::from_path` dispatch in `classify_file`) and nested git repo detection.
-- `src/config.rs` / `src/constants.rs` / `src/models.rs`: Configuration loading, shared constants (`VERSION`), and core data models (`DiscoveredFiles`, fully typed `LayerFacts` with no raw `Value` fields, `ProjectConfig`, `ConfidenceLevel`, and `DiagnosticSeverity`).
-- `src/cache.rs`: File parse cache (`.codemap-cache/`).
+- `src/base/`: Foundational modules — `languages.rs` (canonical `LanguageId` enum with exhaustive dispatch helpers), `discovery.rs` (workspace file discovery and nested git repo detection), `config.rs`, `constants.rs` (`VERSION`), `models.rs` (`DiscoveredFiles`, fully typed `LayerFacts` with no raw `Value` fields, `ProjectConfig`, `ConfidenceLevel`, `DiagnosticSeverity`), `cache.rs` (`.codemap-cache/`), and `profile.rs` (opt-in stage profiling via `CODEMAP_PROFILE=1`).
 - `src/parsers/`: Language and format parsers (`python`, `py_ast`, `javascript/` split into `mod.rs`/`api_calls.rs`/`clients.rs`/`env.rs`/`symbols.rs`, `js_source`, `typescript`, `oxc_ts`, `vue_sfc`, `go_lang`, `rust_lang` with `syn` AST outlining, `java_spring/` split into `mod.rs`/`config.rs`/`members.rs`/`maven.rs`/`symbols.rs`, `ts_ast` with `tree-sitter` Go/Java AST outlining, `html_templates`, `css`, `env_shell`, `sql`, `robot`, `common`).
 - `src/frameworks/`: Framework adapters registered via `mod.rs` (`FrameworkAdapter` trait + `ALL_ADAPTERS`) extracting routes/wiring (`fastapi`, `flask`, `django`, `nextjs`, `node_web`, `tanstack`, `sveltekit`, `trpc`, `mcp`, `vite`, `go_web`, `rust_web`, `spring`, `custom_rules` with `default_route_rules.toml`, `common`).
-- `src/compatibility.rs`: Manifest version compatibility guards (`VER001`) and silent-miss route diagnostics (`ROUTE001`).
-- `src/checkers.rs`: Cross-layer wiring checks, config/env checks, and doc checks.
-- `src/graph.rs` / `src/hotspots.rs` / `src/diff_scope.rs`: Call graph tracing, git change hotspots, and `--diff` scoping.
-- `src/formatters.rs` / `src/sarif.rs`: Text/JSON output formatting, SARIF output formatting, and baseline TOML generation.
-- `src/profile.rs`: Opt-in stage profiling (`CODEMAP_PROFILE=1`, prints timing breakdown to `stderr`).
+- `src/analysis/`: Checking and graph analysis — `compatibility.rs` (`VER001`, `ROUTE001`), `checkers.rs` (cross-layer wiring, config/env, and doc checks), `graph.rs` (call graph tracing), `hotspots.rs` (git change hotspots), and `diff_scope.rs` (`--diff` scoping).
+- `src/output/`: `formatters.rs` (text/JSON output formatting and baseline TOML generation) and `sarif.rs` (SARIF output formatting).
+- `src/lib.rs`: Organizes the 7 top-level folders (`base`, `parsers`, `frameworks`, `analysis`, `engine`, `output`, `interface`) and re-exports module names at crate root so `crate::*` / `codemap_lint::*` paths stay stable.
 
 ## Shared Helpers & Constants
 
 Reuse existing shared helpers instead of duplicating them in individual modules:
 
-- `src/constants.rs`: Global constants (`VERSION`, file extensions, `HTTP_VERBS`, report keys).
+- `src/base/constants.rs`: Global constants (`VERSION`, file extensions, `HTTP_VERBS`, report keys).
 - `src/frameworks/common.rs`: Path and route helpers (`file_name`, `posix_dirname`, `normalize_api_path`, `join_url_prefix`, `join_route_path`, `route_service_for`, `MethodSet`, `MethodRouteMatcher`, `GenericRouteMatcher`, `RouteMatcher`).
 - `src/parsers/common.rs`: Outline/text/result helpers and query options (`SymbolQuery`, `cap_outline_text`, `collapse_ws`, `enclosing_fn`, `exact_text_pattern`, `sub_limit`, `cap_results`).
 - `src/parsers/javascript/`: Shared JS/TS extraction option structs (`ApiScanOptions`, `JsExtractContext`) used by `extract_api_calls_*`, `extract_js_facts`, and `extract_ts_facts`.
@@ -89,4 +83,4 @@ python3 scripts/benchmark.py --runs 5 --json
 - Run `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets` before finishing changes, and `scripts/benchmark.py` when editing hot parsers or matchers.
 - When changing tokenization, parse caching, or `LayerFacts`, test cold, warm, edited, and corrupt `--parse-cache` entries.
 - When changing language parsers or framework adapters, keep `tests/lang_versions.rs` (`tests/fixtures/lang_versions/`), `tests/parser_invariants.rs`, and `tests/language_contracts.rs` green.
-- When adding a new language, add it to `LanguageId` in `src/languages.rs` and avoid `_ =>` wildcards in `LanguageId` matches so the compiler flags every dispatch site.
+- When adding a new language, add it to `LanguageId` in `src/base/languages.rs` and avoid `_ =>` wildcards in `LanguageId` matches so the compiler flags every dispatch site.

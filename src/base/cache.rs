@@ -53,7 +53,7 @@ fn decode_utf8(bytes: Vec<u8>) -> String {
 fn cached_js_with_key(dir: &Path, path_key: &str, source: &str) -> JsSource {
     let entry = dir.join(format!("js-{path_key}.json"));
     static PARSER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        hash_hex(include_bytes!("parsers/js_source.rs"))
+        hash_hex(include_bytes!("../parsers/js_source.rs"))
     });
     let key = ("js-rs-3", VERSION, PARSER.as_str(), hash_hex(source.as_bytes()));
     type Entry<'a> = ((&'a str, &'a str, &'a str, String), Vec<(String, usize, usize)>, Vec<(usize, usize)>);
@@ -101,7 +101,7 @@ fn cached_js_with_key(dir: &Path, path_key: &str, source: &str) -> JsSource {
 fn cached_rust_with_key(dir: &Path, path_key: &str, source: &str) -> RustSource {
     let entry = dir.join(format!("rust-{path_key}.json"));
     static PARSER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        hash_hex(include_bytes!("parsers/rust_lang.rs"))
+        hash_hex(include_bytes!("../parsers/rust_lang.rs"))
     });
     let key = ("rust-rs-2", VERSION, PARSER.as_str(), hash_hex(source.as_bytes()));
     type Entry<'a> = (
@@ -146,7 +146,7 @@ const OXC_PARSER_VERSION: &str = "oxc-summary-rs-1";
 fn cached_oxc_with_key(dir: &Path, path_key: &str, source: &str, fp: &str) -> Option<OxcFileSummary> {
     let entry = dir.join(format!("oxc-{path_key}.json"));
     static PARSER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        hash_hex(include_bytes!("parsers/oxc_ts.rs"))
+        hash_hex(include_bytes!("../parsers/oxc_ts.rs"))
     });
     let ext = fp.rsplit('.').next().unwrap_or("");
     let key = (OXC_PARSER_VERSION, VERSION, PARSER.as_str(), ext, hash_hex(source.as_bytes()));
@@ -531,17 +531,17 @@ impl FileCache {
         };
         static PY_PARSER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             let mut hasher = blake3::Hasher::new();
-            hasher.update(include_bytes!("parsers/python.rs"));
+            hasher.update(include_bytes!("../parsers/python.rs"));
             hasher.update(b"\0");
-            hasher.update(include_bytes!("parsers/py_ast.rs"));
+            hasher.update(include_bytes!("../parsers/py_ast.rs"));
             hasher.update(b"\0");
-            hasher.update(include_bytes!("frameworks/fastapi.rs"));
+            hasher.update(include_bytes!("../frameworks/fastapi.rs"));
             hasher.update(b"\0");
-            hasher.update(include_bytes!("frameworks/common.rs"));
+            hasher.update(include_bytes!("../frameworks/common.rs"));
             hasher.update(b"\0");
-            hasher.update(include_bytes!("frameworks/flask.rs"));
+            hasher.update(include_bytes!("../frameworks/flask.rs"));
             hasher.update(b"\0");
-            hasher.update(include_bytes!("frameworks/django.rs"));
+            hasher.update(include_bytes!("../frameworks/django.rs"));
             hasher.update(b"\0");
             hasher.update(include_bytes!("models.rs"));
             hasher.finalize().to_hex().to_string()
