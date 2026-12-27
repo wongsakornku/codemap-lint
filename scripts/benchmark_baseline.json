@@ -1,0 +1,7 @@
+{
+  "routes": 1500,
+  "requests": 1500,
+  "live_check_median_ms": 23.47,
+  "warm_check_median_ms": 18.93,
+  "warm_find_median_ms": 16.42
+}

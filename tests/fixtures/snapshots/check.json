@@ -1,0 +1,22 @@
+{
+  "coverage": {
+    "checked_requests": 2,
+    "matched_paths": 1,
+    "route_paths": 1,
+    "unresolved_origins": 0
+  },
+  "undeclared_env_reads": [
+    "MISSING_SECRET"
+  ],
+  "unmapped_fetches": [
+    {
+      "confidence": "high",
+      "file": "frontend/api.ts",
+      "line": 3,
+      "method": "GET",
+      "norm": "/api/ghost",
+      "raw": "/api/ghost",
+      "via": "call"
+    }
+  ]
+}

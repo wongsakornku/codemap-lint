@@ -18,8 +18,8 @@
    - If you add a reusable disk parse-cache payload, test cold, warm, edited, and corrupt entries.
 
 3. **Wire dispatch in `CodeMapEngine` and call graph**
-   - Dispatch the new extension slice in [engine.rs](../src/engine.rs) (`outline_file`, `find_many_with_paths`, `extract_sql`, and `check`).
-   - For framework routing, add an adapter module under `src/frameworks/` and register it in [src/frameworks/mod.rs](../src/frameworks/mod.rs) and `CodeMapEngine`.
+   - Add a variant to `LanguageId` in [src/languages.rs](../src/languages.rs) without using `_ =>` wildcards in `LanguageId` matches — the compiler will flag every dispatch site in [src/discovery.rs](../src/discovery.rs) and [src/engine/](../src/engine/) (`collect_facts`, `outline_file`, `find_inner`, and SQL extraction).
+   - For framework routing, add an adapter module under `src/frameworks/` and register it in [src/frameworks/mod.rs](../src/frameworks/mod.rs) and `CodeMapEngine::collect_facts`.
    - If the language participates in `--trace`, wire its definitions and calls in [graph.rs](../src/graph.rs).
 
 4. **Preserve scan honesty (`scan_coverage`)**

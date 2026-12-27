@@ -1,0 +1,47 @@
+{
+  "chains": [
+    {
+      "children": [
+        {
+          "depth": 1,
+          "edge": "handles",
+          "file": "backend/app.py",
+          "kind": "py_fn",
+          "label": "list_items",
+          "line": 10,
+          "node": "py:backend/app.py:list_items"
+        }
+      ],
+      "depth": 0,
+      "file": "backend/app.py",
+      "kind": "route",
+      "label": "GET /api/items",
+      "line": 9,
+      "node": "route:GET /api/items"
+    }
+  ],
+  "direction": "both",
+  "max_depth": 2,
+  "start": "/api/items",
+  "upstream_chains": [
+    {
+      "children": [
+        {
+          "depth": 1,
+          "edge": "fetches",
+          "file": "frontend/api.ts",
+          "kind": "js_fn",
+          "label": "loadItems",
+          "line": 1,
+          "node": "js:frontend/api.ts:loadItems"
+        }
+      ],
+      "depth": 0,
+      "file": "backend/app.py",
+      "kind": "route",
+      "label": "GET /api/items",
+      "line": 9,
+      "node": "route:GET /api/items"
+    }
+  ]
+}

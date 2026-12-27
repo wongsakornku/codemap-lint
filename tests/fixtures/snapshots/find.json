@@ -1,0 +1,51 @@
+{
+  "fetches": [
+    {
+      "confidence": "high",
+      "file": "frontend/api.ts",
+      "fn": "loadItems",
+      "line": 2,
+      "method": "GET",
+      "norm": "/api/items",
+      "raw": "/api/items",
+      "route_trace": {
+        "candidates": [
+          {
+            "file": "backend/app.py",
+            "handler": "list_items",
+            "handler_line": 10,
+            "line": 9,
+            "match": "normalized",
+            "method": "GET",
+            "norm": "/api/items",
+            "path": "/api/items"
+          }
+        ],
+        "status": "matched"
+      },
+      "via": "call"
+    }
+  ],
+  "python": {
+    "dict_keys": [
+      {
+        "file": "backend/app.py",
+        "line": 9,
+        "name": "/api/items"
+      }
+    ]
+  },
+  "query": "/api/items",
+  "routes": [
+    {
+      "file": "backend/app.py",
+      "handler": "list_items",
+      "handler_line": 10,
+      "line": 9,
+      "match": "literal",
+      "method": "GET",
+      "norm": "/api/items",
+      "path": "/api/items"
+    }
+  ]
+}

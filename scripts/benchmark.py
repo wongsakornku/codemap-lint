@@ -61,6 +61,11 @@ def main() -> int:
     ap.add_argument("--bin", dest="binary", default="", help="Path to codemap-lint executable")
     ap.add_argument("--runs", type=int, default=5, help="Number of warm timing runs (default: 5)")
     ap.add_argument("--max-check-ms", type=float, default=0.0, help="Fail if warm median --check exceeds threshold (ms)")
+    ap.add_argument("--max-live-check-ms", type=float, default=0.0, help="Fail if live median --check exceeds threshold (ms)")
+    ap.add_argument("--max-find-ms", type=float, default=0.0, help="Fail if warm median --find exceeds threshold (ms)")
+    ap.add_argument("--baseline", default="", help="Path to baseline JSON file for relative regression checks")
+    ap.add_argument("--multiplier", type=float, default=2.5, help="Allowed slowdown factor vs --baseline (default: 2.5)")
+    ap.add_argument("--write-baseline", default="", help="Write measured baseline JSON to this path")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON metrics")
     args = ap.parse_args()
 
@@ -100,6 +105,17 @@ def main() -> int:
         "warm_find_median_ms": round(statistics.median(warm_find), 2),
         "find_median_ms": round(statistics.median(warm_find), 2),
     }
+    if args.write_baseline:
+        baseline_payload = {
+            "routes": payload["routes"],
+            "requests": payload["requests"],
+            "live_check_median_ms": payload["live_check_median_ms"],
+            "warm_check_median_ms": payload["warm_check_median_ms"],
+            "warm_find_median_ms": payload["warm_find_median_ms"],
+        }
+        baseline_path = Path(args.write_baseline)
+        baseline_path.parent.mkdir(parents=True, exist_ok=True)
+        baseline_path.write_text(json.dumps(baseline_payload, indent=2) + "\n", encoding="utf-8")
     if args.as_json:
         print(json.dumps(payload, indent=2))
     else:
@@ -110,11 +126,26 @@ def main() -> int:
             f"warm_check_median={payload['warm_check_median_ms']} ms | "
             f"warm_find_median={payload['warm_find_median_ms']} ms"
         )
+    failures: list[str] = []
     if args.max_check_ms > 0 and payload["warm_check_median_ms"] > args.max_check_ms:
-        print(
-            f"REGRESSION: warm_check_median_ms {payload['warm_check_median_ms']} > {args.max_check_ms}",
-            file=sys.stderr,
-        )
+        failures.append(f"warm_check_median_ms {payload['warm_check_median_ms']} > {args.max_check_ms}")
+    if args.max_live_check_ms > 0 and payload["live_check_median_ms"] > args.max_live_check_ms:
+        failures.append(f"live_check_median_ms {payload['live_check_median_ms']} > {args.max_live_check_ms}")
+    if args.max_find_ms > 0 and payload["warm_find_median_ms"] > args.max_find_ms:
+        failures.append(f"warm_find_median_ms {payload['warm_find_median_ms']} > {args.max_find_ms}")
+    if args.baseline:
+        baseline_data = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        for metric in ("live_check_median_ms", "warm_check_median_ms", "warm_find_median_ms"):
+            base_val = float(baseline_data[metric])
+            budget = round(base_val * args.multiplier, 2)
+            actual = float(payload[metric])
+            if actual > budget:
+                failures.append(
+                    f"{metric} {actual} > {budget} (baseline {base_val} * {args.multiplier})"
+                )
+    if failures:
+        for msg in failures:
+            print(f"REGRESSION: {msg}", file=sys.stderr)
         return 1
     return 0
 

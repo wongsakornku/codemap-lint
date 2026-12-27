@@ -1,0 +1,22 @@
+{
+  "file": "backend/app.py",
+  "items": [
+    {
+      "kind": "const",
+      "lines": "6",
+      "name": "TOKEN"
+    },
+    {
+      "kind": "const",
+      "lines": "7",
+      "name": "SECRET"
+    },
+    {
+      "kind": "fn",
+      "lines": "10-11",
+      "name": "list_items",
+      "route": "GET /api/items"
+    }
+  ],
+  "total_lines": 11
+}

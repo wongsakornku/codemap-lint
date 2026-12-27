@@ -23,6 +23,9 @@ jobs:
           cargo run --release --locked -- --check
           cargo run --release --locked -- --check-docs
 
+      - name: Run performance regression benchmark
+        run: python3 scripts/benchmark.py --runs 5 --baseline scripts/benchmark_baseline.json --multiplier 5.0
+
   rust-cross-platform:
     strategy:
       fail-fast: false
