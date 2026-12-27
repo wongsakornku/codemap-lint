@@ -263,12 +263,12 @@ fn parse_lower_bound_version(spec: &str) -> Option<(u32, u32)> {
         }
         return lowest;
     }
-    // Maven/Gradle version range (e.g. "[4.0.0, 5.0.0)" -> 4.0, "(4.0.0, 5.0.0]" -> 4.1).
+    // Maven/Gradle version range (e.g. "[4.0.0, 5.0.0)" -> 4.0, "(4.0.0, 5.0.0]" -> 4.0).
+    // Exclusive lower bound "(4.0.0" still allows patch releases like 4.0.1, so keep (major, minor).
     if (trimmed.starts_with('[') || trimmed.starts_with('('))
         && (trimmed.ends_with(']') || trimmed.ends_with(')'))
         && trimmed.contains(',')
     {
-        let exclusive = trimmed.starts_with('(');
         let lower = trimmed[1..].split(',').next()?.trim();
         if lower.is_empty() || lower.contains("${") {
             return None;
@@ -280,7 +280,7 @@ fn parse_lower_bound_version(spec: &str) -> Option<(u32, u32)> {
         let caps = version_pair_re().captures(rest)?;
         let major: u32 = caps.get(1)?.as_str().parse().ok()?;
         let minor: u32 = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-        return Some(if exclusive { (major, minor.saturating_add(1)) } else { (major, minor) });
+        return Some((major, minor));
     }
     // npm hyphen range (e.g. "14.0.0 - 17.0.0" -> 14.0).
     if let Some((left, _)) = trimmed.split_once(" - ") {
@@ -1068,7 +1068,7 @@ mod tests {
     fn parse_lower_bound_handles_hyphen_maven_or_and_placeholders() {
         assert_eq!(parse_lower_bound_version("14.0.0 - 17.0.0"), Some((14, 0)));
         assert_eq!(parse_lower_bound_version("[4.0.0, 5.0.0)"), Some((4, 0)));
-        assert_eq!(parse_lower_bound_version("(4.0.0, 5.0.0]"), Some((4, 1)));
+        assert_eq!(parse_lower_bound_version("(4.0.0, 5.0.0]"), Some((4, 0)));
         assert_eq!(parse_lower_bound_version("${springBoot5Version}"), None);
         assert_eq!(parse_lower_bound_version("^18.0.0 || *"), None);
         assert_eq!(parse_lower_bound_version("^18.0.0 || ^16.2.0"), Some((16, 2)));

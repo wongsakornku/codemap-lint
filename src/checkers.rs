@@ -57,7 +57,7 @@ fn python_request_in_scope(
     route_heads: &HashSet<String>,
     prefixes: &[String],
 ) -> bool {
-    if prefixes.iter().any(|pref| path == pref.trim_end_matches('/') || path.starts_with(pref)) {
+    if prefixes.iter().any(|pref| matches_prefix(path, pref.trim_end_matches('/'))) {
         return true;
     }
     if route_methods.contains_key(path) {
@@ -205,7 +205,9 @@ pub fn check_wiring(facts: &LayerFacts, config: &ProjectConfig, min_confidence: 
             continue;
         }
         if f.file.ends_with(".py") {
-            if !python_request_in_scope(&f.norm, &route_methods, &route_heads, &config.api_prefixes) {
+            if !python_request_in_scope(&f.norm, &route_methods, &route_heads, &config.api_prefixes)
+                && route_matcher.match_path(&f.norm).is_none()
+            {
                 continue;
             }
             if route_matcher.match_path(&f.norm).is_none() {
@@ -605,7 +607,7 @@ static DOC_CAMEL_CASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z][A-Z
 static DOC_PASCAL_CASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][a-z]+[A-Z]\w*$").unwrap());
 
 fn line_has_external_abs_path(line: &str, root: &std::path::Path, abs_cache: &mut HashMap<String, bool>) -> bool {
-    let root_text = root.to_string_lossy();
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     for caps in DOC_ABS_PATH.captures_iter(line) {
         let raw = &caps[1];
         let is_ext = if let Some(&cached) = abs_cache.get(raw) {
@@ -614,7 +616,7 @@ fn line_has_external_abs_path(line: &str, root: &std::path::Path, abs_cache: &mu
             let p = std::path::Path::new(raw);
             let ext = if p.exists() {
                 let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-                !resolved.to_string_lossy().starts_with(root_text.as_ref())
+                !resolved.starts_with(&canon_root)
             } else {
                 false
             };

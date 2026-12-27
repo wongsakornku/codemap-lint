@@ -659,6 +659,7 @@ impl NodeModule {
             } else {
                 start + 1
             };
+            let mut dynamic_base = false;
             while self.js.words_are(tail, tail + 3, &[".", "basePath", "("])
                 && self.js.closes.contains_key(&(tail + 2))
             {
@@ -667,16 +668,22 @@ impl NodeModule {
                     && let Some(path) = span_literal(&self.js, *first)
                     && let Some(val) = path.literal(false)
                 {
-                    if joined_prefix.is_empty() {
-                        joined_prefix = val;
-                        base_tok = Some(path.clone());
-                    } else {
-                        joined_prefix = join_url_prefix(&joined_prefix, &val);
-                        base_tok = Some(Token {
-                            text: format!("\"{joined_prefix}\""),
-                            ..path.clone()
-                        });
+                    if !dynamic_base {
+                        if joined_prefix.is_empty() {
+                            joined_prefix = val;
+                            base_tok = Some(path.clone());
+                        } else {
+                            joined_prefix = join_url_prefix(&joined_prefix, &val);
+                            base_tok = Some(Token {
+                                text: format!("\"{joined_prefix}\""),
+                                ..path.clone()
+                            });
+                        }
                     }
+                } else {
+                    dynamic_base = true;
+                    joined_prefix.clear();
+                    base_tok = None;
                 }
                 tail = self.js.closes[&(tail + 2)] + 1;
             }
@@ -1688,6 +1695,8 @@ const server = new FastMCP({ name: "demo" });
 const app = server.getApp().basePath("/v1").basePath("/internal");
 const api = app.basePath("/users");
 api.get("/list", async (c) => c.json([]));
+const dyn = app.basePath(prefixVar);
+dyn.get("/items", async (c) => c.json([]));
 "#,
         )
         .unwrap();
@@ -1697,6 +1706,11 @@ api.get("/list", async (c) => c.json([]));
         assert!(
             bp_facts.routes.iter().any(|r| r.method == "GET" && r.path == "/v1/internal/users/list"),
             "{:?}",
+            bp_facts.routes
+        );
+        assert!(
+            !bp_facts.routes.iter().any(|r| r.path == "/v1/internal/items"),
+            "dynamic basePath must not reuse parent literal prefix: {:?}",
             bp_facts.routes
         );
 

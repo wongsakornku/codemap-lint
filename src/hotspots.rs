@@ -209,9 +209,6 @@ pub fn git_change_counts(root: &Path, since_days: u32) -> HashMap<String, usize>
         if time.seconds < cutoff {
             continue;
         }
-        if commit.parent_ids().count() > 1 {
-            continue;
-        }
         let Ok(new_tree) = commit.tree() else { continue };
         let old_tree = commit
             .parent_ids()
@@ -443,5 +440,43 @@ mod tests {
         let target = merged.iter().find(|c| c.file == "target.py").unwrap();
         assert_eq!(target.status, "M");
         assert_eq!(target.old_file, None);
+    }
+
+    #[test]
+    fn git_change_counts_includes_no_ff_merge_commit_once() {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("codemap-hotspots-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-b", "main"]);
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        run(&["add", "base.txt"]);
+        run(&["commit", "-m", "init"]);
+        run(&["checkout", "-b", "feat"]);
+        std::fs::write(dir.join("merged.txt"), "v1\n").unwrap();
+        run(&["add", "merged.txt"]);
+        run(&["commit", "-m", "feat 1"]);
+        std::fs::write(dir.join("merged.txt"), "v2\n").unwrap();
+        run(&["add", "merged.txt"]);
+        run(&["commit", "-m", "feat 2"]);
+        run(&["checkout", "main"]);
+        run(&["merge", "--no-ff", "feat", "-m", "merge feat"]);
+
+        let counts = git_change_counts(&dir, 30);
+        assert_eq!(counts.get("merged.txt").copied(), Some(1), "{counts:?}");
+        assert_eq!(counts.get("base.txt").copied(), Some(1), "{counts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

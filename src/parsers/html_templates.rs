@@ -53,10 +53,6 @@ fn inline_style_block_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?is)<style\b[^>]*>(?P<body>[\s\S]*?)</style\s*>").unwrap())
 }
-fn inline_script_block_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<script\b(?P<attrs>[^>]*)>(?P<body>[\s\S]*?)</script\s*>").unwrap())
-}
 fn external_script_attr_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)\bsrc\s*=").unwrap())
@@ -192,8 +188,7 @@ pub fn extract_html_style_lines(src: &str) -> Vec<String> {
     mask_html_blocks(src, inline_style_block_re(), None)
 }
 
-fn skip_non_js_script(caps: &regex::Captures<'_>) -> bool {
-    let attrs = caps.name("attrs").map(|m| m.as_str()).unwrap_or("");
+fn skip_non_js_script_attrs(attrs: &str) -> bool {
     if external_script_attr_re().is_match(attrs) {
         return true;
     }
@@ -209,7 +204,47 @@ fn skip_non_js_script(caps: &regex::Captures<'_>) -> bool {
 
 /// Return line-aligned inline JS/TS `<script>` bodies (skipping external `src=` and non-JS `type=`).
 pub fn extract_html_script_lines(src: &str) -> Vec<String> {
-    mask_html_blocks(src, inline_script_block_re(), Some(&skip_non_js_script))
+    let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
+    let masked = html_comment_block_re().replace_all(&normalized, |caps: &regex::Captures| {
+        caps[0].chars().map(|c| if c == '\n' { '\n' } else { ' ' }).collect::<String>()
+    });
+    let raw_lines: Vec<&str> = masked.split('\n').collect();
+    let mut out = vec![String::new(); raw_lines.len()];
+    let mut has_content = false;
+    let mut offset = 0usize;
+    let mut line_index = 0usize;
+    let mut cursor = 0usize;
+    while let Some(open) = crate::parsers::vue_sfc::script_open().captures_at(&masked, cursor) {
+        let full = open.get(0).unwrap();
+        let attrs = open.name("attrs").map(|m| m.as_str()).unwrap_or("");
+        let body_start = full.end();
+        let Some((body_end, close_end)) = crate::parsers::vue_sfc::find_script_close(&masked, body_start) else {
+            break;
+        };
+        cursor = close_end;
+        if skip_non_js_script_attrs(attrs) {
+            continue;
+        }
+        let body = &masked[body_start..body_end];
+        if body.trim().is_empty() {
+            continue;
+        }
+        line_index += masked[offset..body_start].bytes().filter(|b| *b == b'\n').count();
+        offset = body_start;
+        let line_start = masked[..body_start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let mut column = masked[line_start..body_start].chars().count();
+        for (idx_off, part) in body.split('\n').enumerate() {
+            let idx = line_index + idx_off;
+            if !part.is_empty() && idx < out.len() {
+                overlay_at_char_col(&mut out[idx], column, part);
+                if !part.trim().is_empty() {
+                    has_content = true;
+                }
+            }
+            column = 0;
+        }
+    }
+    if has_content { out } else { Vec::new() }
 }
 
 fn html_unescape(value: &str) -> String {

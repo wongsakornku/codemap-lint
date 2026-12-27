@@ -21,7 +21,7 @@ fn token_re() -> &'static Regex {
 
 fn regex_literal_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"/[^/*\n](?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\\[\n])*/[A-Za-z]*"#).unwrap())
+    RE.get_or_init(|| Regex::new(r#"/(?:\\[^\n]|[^/*\\\n])(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\\[\n])*/[A-Za-z]*"#).unwrap())
 }
 
 pub const JS_CONTROL: &[&str] = &[
@@ -56,6 +56,35 @@ pub fn regex_literal_end(src: &str, start: usize, previous: &str) -> usize {
         .filter(|m| m.start() == 0)
         .map(|m| start + m.end())
         .unwrap_or(start)
+}
+
+/// Update `prev_tok` for JS regex-literal disambiguation and return how many bytes to advance (`2` for `=>`, else `1`).
+pub(crate) fn update_prev_tok(bytes: &[u8], i: usize, prev_tok: &mut String) -> usize {
+    let b = bytes[i];
+    if b.is_ascii_whitespace() {
+        return 1;
+    }
+    if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+        prev_tok.clear();
+        prev_tok.push_str("=>");
+        return 2;
+    }
+    if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+        let mut s = i;
+        while s > 0 && (bytes[s - 1].is_ascii_alphanumeric() || bytes[s - 1] == b'_' || bytes[s - 1] == b'$') {
+            s -= 1;
+        }
+        prev_tok.clear();
+        if let Ok(word) = std::str::from_utf8(&bytes[s..=i]) {
+            prev_tok.push_str(word);
+        }
+        return 1;
+    }
+    prev_tok.clear();
+    if b.is_ascii() {
+        prev_tok.push(b as char);
+    }
+    1
 }
 
 #[derive(Clone, Debug)]

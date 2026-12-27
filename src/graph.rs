@@ -234,6 +234,20 @@ fn walk_py_scope(
                 walk_py_scope(module, &s.orelse, rel, cls_stack, state);
                 walk_py_scope(module, &s.finalbody, rel, cls_stack, state);
             }
+            Stmt::TryStar(s) => {
+                walk_py_scope(module, &s.body, rel, cls_stack, state);
+                for h in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(h) = h;
+                    walk_py_scope(module, &h.body, rel, cls_stack, state);
+                }
+                walk_py_scope(module, &s.orelse, rel, cls_stack, state);
+                walk_py_scope(module, &s.finalbody, rel, cls_stack, state);
+            }
+            Stmt::Match(s) => {
+                for case in &s.cases {
+                    walk_py_scope(module, &case.body, rel, cls_stack, state);
+                }
+            }
             _ => {}
         }
     }

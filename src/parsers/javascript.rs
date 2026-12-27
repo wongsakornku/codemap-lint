@@ -73,11 +73,11 @@ fn concat_expr() -> &'static Regex {
 }
 fn fetch_method_val() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"\bmethod\s*:\s*["']([A-Za-z]+)["']"#).unwrap())
+    RE.get_or_init(|| Regex::new(r#"^["']?method["']?\s*:\s*["']([A-Za-z]+)["']"#).unwrap())
 }
 fn fetch_method_key() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\bmethod\s*:").unwrap())
+    RE.get_or_init(|| Regex::new(r#"^["']?method["']?\s*:"#).unwrap())
 }
 fn verb_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -577,13 +577,24 @@ fn infer_fetch_method(lines: &[String], idx: usize, col: usize) -> Option<String
     let mut end_byte = first.len();
     let mut depth = 0i32;
     let mut in_str: Option<u8> = None;
+    let mut in_block = false;
     let mut found_end = false;
+    let mut prev_tok = String::new();
     'outer: for (offset, line_slice) in lines[idx..max_idx].iter().enumerate() {
         let slice = if offset == 0 { &first[paren..] } else { line_slice.as_str() };
         let bytes = slice.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             let b = bytes[i];
+            if in_block {
+                if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    in_block = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
             if let Some(q) = in_str {
                 if b == b'\\' && i + 1 < bytes.len() {
                     i += 2;
@@ -591,11 +602,31 @@ fn infer_fetch_method(lines: &[String], idx: usize, col: usize) -> Option<String
                 }
                 if b == q {
                     in_str = None;
+                    prev_tok.clear();
+                    prev_tok.push(q as char);
                 }
+            } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                break;
+            } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                in_block = true;
+                i += 2;
+                continue;
+            } else if b == b'/' {
+                let re_end = crate::parsers::js_source::regex_literal_end(slice, i, &prev_tok);
+                if re_end > i {
+                    i = re_end;
+                    prev_tok.clear();
+                    prev_tok.push(')');
+                    continue;
+                }
+                prev_tok.clear();
+                prev_tok.push('/');
             } else if b == b'\'' || b == b'"' || b == b'`' {
                 in_str = Some(b);
             } else if b == b'(' {
                 depth += 1;
+                prev_tok.clear();
+                prev_tok.push('(');
             } else if b == b')' {
                 depth -= 1;
                 if depth == 0 {
@@ -604,6 +635,11 @@ fn infer_fetch_method(lines: &[String], idx: usize, col: usize) -> Option<String
                     found_end = true;
                     break 'outer;
                 }
+                prev_tok.clear();
+                prev_tok.push(')');
+            } else if !b.is_ascii_whitespace() {
+                i += crate::parsers::js_source::update_prev_tok(bytes, i, &mut prev_tok);
+                continue;
             }
             i += 1;
         }
@@ -643,11 +679,8 @@ fn infer_fetch_method(lines: &[String], idx: usize, col: usize) -> Option<String
             }
             std::borrow::Cow::Owned(buf)
         };
-        if let Some(m) = fetch_method_val().captures(&call_src) {
-            return Some(m[1].to_ascii_uppercase());
-        }
-        if fetch_method_key().is_match(&call_src) {
-            return None;
+        if let Some(opts) = top_level_fetch_options_method(&call_src) {
+            return opts;
         }
     }
     let callee = first[..paren].trim_end();
@@ -658,6 +691,173 @@ fn infer_fetch_method(lines: &[String], idx: usize, col: usize) -> Option<String
     }
     if matches!(verb.as_str(), "post" | "put" | "patch" | "delete") {
         return Some(verb.to_ascii_uppercase());
+    }
+    None
+}
+
+fn top_level_fetch_options_method(call_src: &str) -> Option<Option<String>> {
+    let mut masked = String::with_capacity(call_src.len());
+    let mut block = false;
+    for (i, line) in call_src.lines().enumerate() {
+        if i > 0 {
+            masked.push('\n');
+        }
+        let (clean, next_block) = strip_js_comments(line, block);
+        masked.push_str(&clean);
+        block = next_block;
+    }
+    let open_paren = masked.find('(')?;
+    let rest = &masked[open_paren + 1..];
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut paren_depth = 0i32;
+    let mut brace_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut in_str: Option<u8> = None;
+    let mut prev_tok = String::new();
+    let mut arg_index = 0usize;
+    let mut opts0_start: Option<usize> = None;
+    let mut opts0: Option<(usize, usize)> = None;
+    let mut opts1_start: Option<usize> = None;
+    let mut opts1: Option<(usize, usize)> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+                prev_tok.clear();
+                prev_tok.push(q as char);
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' {
+            let re_end = crate::parsers::js_source::regex_literal_end(rest, i, &prev_tok);
+            if re_end > i {
+                i = re_end;
+                prev_tok.clear();
+                prev_tok.push(')');
+                continue;
+            }
+        }
+        match b {
+            b'\'' | b'"' | b'`' => {
+                in_str = Some(b);
+                i += 1;
+                continue;
+            }
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth -= 1,
+            b'{' => {
+                if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 {
+                    if arg_index == 0 && opts0_start.is_none() {
+                        opts0_start = Some(i + 1);
+                    } else if arg_index == 1 && opts1_start.is_none() {
+                        opts1_start = Some(i + 1);
+                    }
+                }
+                brace_depth += 1;
+            }
+            b'}' => {
+                brace_depth -= 1;
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    if let Some(s) = opts0_start && opts0.is_none() {
+                        opts0 = Some((s, i));
+                    } else if let Some(s) = opts1_start && opts1.is_none() {
+                        opts1 = Some((s, i));
+                        break;
+                    }
+                }
+            }
+            b',' if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 => arg_index += 1,
+            _ => {}
+        }
+        i += crate::parsers::js_source::update_prev_tok(bytes, i, &mut prev_tok);
+    }
+    let (start, end) = match (opts1, opts1_start, opts0, opts0_start) {
+        (Some(span), _, _, _) => span,
+        (None, Some(s), _, _) => (s, rest.len()),
+        (None, None, Some(span), _) => span,
+        (None, None, None, Some(s)) => (s, rest.len()),
+        _ => return None,
+    };
+    let body = &rest[start..end];
+    let bb = body.as_bytes();
+    let mut j = 0;
+    let mut d_paren = 0i32;
+    let mut d_brace = 0i32;
+    let mut d_bracket = 0i32;
+    let mut in_s: Option<u8> = None;
+    let mut p_tok = String::new();
+    let mut seg_start = 0usize;
+    while j <= bb.len() {
+        let at_end = j == bb.len();
+        let b = if at_end { b',' } else { bb[j] };
+        if !at_end {
+            if let Some(q) = in_s {
+                if b == b'\\' && j + 1 < bb.len() {
+                    j += 2;
+                    continue;
+                }
+                if b == q {
+                    in_s = None;
+                    p_tok.clear();
+                    p_tok.push(q as char);
+                }
+                j += 1;
+                continue;
+            }
+            if b == b'/' {
+                let re_end = crate::parsers::js_source::regex_literal_end(body, j, &p_tok);
+                if re_end > j {
+                    j = re_end;
+                    p_tok.clear();
+                    p_tok.push(')');
+                    continue;
+                }
+            }
+            match b {
+                b'\'' | b'"' | b'`' => {
+                    in_s = Some(b);
+                    j += 1;
+                    continue;
+                }
+                b'(' => d_paren += 1,
+                b')' => d_paren -= 1,
+                b'{' => d_brace += 1,
+                b'}' => d_brace -= 1,
+                b'[' => d_bracket += 1,
+                b']' => d_bracket -= 1,
+                _ => {}
+            }
+            if !(b == b',' && d_paren == 0 && d_brace == 0 && d_bracket == 0) {
+                j += crate::parsers::js_source::update_prev_tok(bb, j, &mut p_tok);
+                continue;
+            }
+        }
+        if b == b',' && d_paren == 0 && d_brace == 0 && d_bracket == 0 {
+            let prop = body[seg_start..j].trim();
+            if let Some(m) = fetch_method_val().captures(prop) {
+                return Some(Some(m[1].to_ascii_uppercase()));
+            }
+            if fetch_method_key().is_match(prop) {
+                return Some(None);
+            }
+            seg_start = j + 1;
+            p_tok.clear();
+        }
+        j += 1;
     }
     None
 }
@@ -2210,5 +2410,55 @@ mod tests {
         .map(String::from)
         .collect();
         assert_eq!(super::infer_fetch_method(&lines, 0, 0).as_deref(), Some("POST"));
+    }
+
+    #[test]
+    fn infer_fetch_method_ignores_comment_paren_and_nested_body_method() {
+        let with_comment: Vec<String> = [
+            "fetch('/api/x', { // close)",
+            "  method: 'POST',",
+            "});",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(super::infer_fetch_method(&with_comment, 0, 0).as_deref(), Some("POST"));
+
+        let nested_body: Vec<String> = [
+            "fetch('/api/x', {",
+            "  body: JSON.stringify({ method: 'PUT' }),",
+            "});",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(super::infer_fetch_method(&nested_body, 0, 0).as_deref(), Some("GET"));
+
+        let commented_method: Vec<String> = [
+            "fetch('/api/x', { /* method: 'DELETE' */ });",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(super::infer_fetch_method(&commented_method, 0, 0).as_deref(), Some("GET"));
+
+        let single_arg_opts: Vec<String> = [
+            "axios({ url: '/api/x', method: 'DELETE' });",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(super::infer_fetch_method(&single_arg_opts, 0, 0).as_deref(), Some("DELETE"));
+
+        let regex_quote_before_method: Vec<String> = [
+            "fetch('/api/x', {",
+            "  body: s.replace(/'/g, ''),",
+            "  method: 'PATCH',",
+            "});",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(super::infer_fetch_method(&regex_quote_before_method, 0, 0).as_deref(), Some("PATCH"));
     }
 }
