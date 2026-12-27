@@ -23,6 +23,18 @@ jobs:
           cargo run --release --locked -- --check
           cargo run --release --locked -- --check-docs
 
+  rust-cross-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Rust tests
+        run: cargo test --locked
+
   python-lint:
     runs-on: ubuntu-latest
     steps:
