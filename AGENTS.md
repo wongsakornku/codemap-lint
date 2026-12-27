@@ -48,6 +48,16 @@ Reuse existing shared helpers instead of duplicating them in individual modules:
 - **Keep output small:** prefer `--kind definition`, `--kind caller`, `--kind route`, or `--trace` over `--find ... --all`. Use `--limit N`, `-q`, or `jq` on `--json`, and run `--sql`, `--find`, `--trace`, and `--check` separately (`--sql` overrides the others).
 - **Large repeated scans:** pass `--parse-cache DIR` in a private local directory to reuse parsed facts.
 
+## Using Jev MCP (Optional)
+
+If the `jev` MCP server is available, use it as a structured judgment gate — not as a substitute for `codemap-lint`, tests, or prose code review:
+
+- **Use `jev_verify` / `jev_gate`** before closing non-trivial or multi-file tasks to verify completion claims and PR/commit summaries against real evidence (`git diff`, test logs, `codemap-lint --check` output).
+- **Use `jev_decide`** for bounded choices with 2–6 alternatives, explicit priorities, and testable per-requirement checks; respect `none`, `ask_user`, and `investigate` escape hatches instead of re-calling to force a choice.
+- **Use `jev_find`** only for semantic matching over short natural-language descriptions (up to 250 candidates); note returned `id` values may sanitize `/` to `_`.
+- **Use `jev_review`** only as a quick risk gate (`auto | review | escalate`, `test_gap`, `blast_radius`) with full diffs including `#[cfg(test)]` hunks — it emits probabilities/scores only, never line-by-line explanations.
+- **Do not use `jev`** for exact route/symbol/caller lookups (use `rg` or `codemap-lint`), deep bug diagnosis or prose reviews (inspect code directly or use a reviewer subagent), or proving correctness (run the Verification commands below).
+
 ## Verification
 
 ```bash
