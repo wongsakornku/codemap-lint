@@ -515,20 +515,24 @@ impl GoWebFile {
             if self.go.closes.contains_key(&opening) && self.go.text(opening) == "(" && constructors(&framework).contains(&member.as_str()) {
                 if framework == "huma" && member == "NewGroup" {
                     let args = self.go.parts(opening);
-                    if let Some(&(parent_start, _)) = args.first()
-                        && let (Some(Binding::Router(parent)), _) = self.value(parent_start)
+                    let mut prefix = String::new();
+                    let mut parent_router = None;
+                    if let Some(&(parent_start, parent_end)) = args.first()
+                        && let (Some(Binding::Router(parent)), stop) = self.value(parent_start)
+                        && parent.framework == "huma"
+                        && stop == parent_end
                     {
-                        let prefix = args
-                            .get(1)
-                            .and_then(|&(s, e)| self.go.string(s, e))
-                            .map(|p| join_url_prefix(&parent.prefix, &p))
-                            .unwrap_or_else(|| parent.prefix.clone());
+                        prefix = parent.prefix.clone();
+                        parent_router = Some(parent);
+                    }
+                    for &(s, e) in args.iter().skip(1) {
+                        if let Some(p) = self.go.string(s, e) {
+                            prefix = join_url_prefix(&prefix, &p);
+                        }
+                    }
+                    if let Some(parent) = parent_router {
                         value = Some(Binding::Router(Router { prefix, ..parent }));
                     } else {
-                        let prefix = args
-                            .get(1)
-                            .and_then(|&(s, e)| self.go.string(s, e))
-                            .unwrap_or_default();
                         let mut router = self.new_router(index, "huma");
                         router.prefix = prefix;
                         value = Some(Binding::Router(router));
@@ -693,28 +697,62 @@ impl GoWebFile {
                 }
                 if let Some(router) = router && self.go.text(i + 1) == "." {
                     self.call(router, i + 2, self.go.tokens[i].line);
-                } else if is_huma_import
-                    && self.go.text(i + 1) == "."
-                    && self.go.text(i + 3) == "("
-                    && self.go.closes.contains_key(&(i + 3))
-                {
+                } else if is_huma_import && self.go.text(i + 1) == "." {
                     let member = self.go.text(i + 2).to_string();
-                    if matches!(member.as_str(), "Get" | "Post" | "Put" | "Patch" | "Delete" | "Head" | "Options") {
-                        let args = self.go.parts(i + 3);
-                        if args.len() >= 2
-                            && let Some(raw_path) = self.go.string(args[1].0, args[1].1)
-                        {
-                            let (owner, prefix) = match self.value(args[0].0).0 {
-                                Some(Binding::Router(r)) => (r.owner, r.prefix),
-                                _ => (self.new_router(i, "huma").owner, String::new()),
-                            };
-                            let handler = if args.len() > 2 { self.handler(&args, 1) } else { String::new() };
-                            self.routes.entry(owner).or_default().push(Endpoint {
-                                method: member.to_uppercase(),
-                                path: with_prefix(&prefix, &raw_path),
-                                line: self.go.tokens[i].line,
-                                handler,
-                            });
+                    let mut open = i + 3;
+                    if self.go.text(open) == "["
+                        && let Some(&close) = self.go.closes.get(&open)
+                    {
+                        open = close + 1;
+                    }
+                    if self.go.text(open) == "(" && self.go.closes.contains_key(&open) {
+                        let args = self.go.parts(open);
+                        if matches!(member.as_str(), "Get" | "Post" | "Put" | "Patch" | "Delete" | "Head" | "Options") {
+                            if args.len() >= 2
+                                && let Some(raw_path) = self.go.string(args[1].0, args[1].1)
+                            {
+                                let (owner, prefix) = match self.value(args[0].0) {
+                                    (Some(Binding::Router(r)), stop) if stop == args[0].1 => (r.owner, r.prefix),
+                                    _ => (self.new_router(i, "huma").owner, String::new()),
+                                };
+                                let handler = if args.len() > 2 { self.handler(&args, 1) } else { String::new() };
+                                self.routes.entry(owner).or_default().push(Endpoint {
+                                    method: member.to_uppercase(),
+                                    path: with_prefix(&prefix, &raw_path),
+                                    line: self.go.tokens[i].line,
+                                    handler,
+                                });
+                            }
+                        } else if member == "Register" && args.len() >= 2 {
+                            let (op_start, op_end) = args[1];
+                            if let Some(brace) = (op_start..op_end)
+                                .find(|&idx| self.go.text(idx) == "{" && self.go.closes.contains_key(&idx))
+                            {
+                                let mut method = String::new();
+                                let mut raw_path = String::new();
+                                for (s, e) in self.go.parts(brace) {
+                                    if e > s + 2 && self.go.text(s + 1) == ":" {
+                                        match self.go.text(s) {
+                                            "Method" => method = self.method_name((s + 2, e)),
+                                            "Path" => raw_path = self.go.string(s + 2, e).unwrap_or_default(),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if !method.is_empty() && !raw_path.is_empty() {
+                                    let (owner, prefix) = match self.value(args[0].0) {
+                                        (Some(Binding::Router(r)), stop) if stop == args[0].1 => (r.owner, r.prefix),
+                                        _ => (self.new_router(i, "huma").owner, String::new()),
+                                    };
+                                    let handler = if args.len() > 2 { self.handler(&args, 1) } else { String::new() };
+                                    self.routes.entry(owner).or_default().push(Endpoint {
+                                        method,
+                                        path: with_prefix(&prefix, &raw_path),
+                                        line: self.go.tokens[i].line,
+                                        handler,
+                                    });
+                                }
+                            }
                         }
                     }
                 } else if !self.routers.is_empty() && let Some((function, opening)) = callee {
@@ -1163,6 +1201,9 @@ func Register(app any) {
 	huma.Get(group, "/books/{id}", getBookByID)
 	nested := huma.NewGroup(group, "/admin")
 	huma.Post(nested, "/reset", resetBooks)
+	variadic := huma.NewGroup(api, "/v2", "/catalog")
+	huma.Get[any, any](variadic, "/items/{id}", getItem)
+	huma.Register(group, huma.Operation{Method: "POST", Path: "/sync"}, syncBooks)
 }
 "#,
         )
@@ -1175,6 +1216,8 @@ func Register(app any) {
         assert!(routes.contains(&("GET", "/v1/books")), "{routes:?}");
         assert!(routes.contains(&("GET", "/v1/books/{id}")), "{routes:?}");
         assert!(routes.contains(&("POST", "/v1/admin/reset")), "{routes:?}");
+        assert!(routes.contains(&("GET", "/v2/catalog/items/{id}")), "{routes:?}");
+        assert!(routes.contains(&("POST", "/v1/sync")), "{routes:?}");
         assert!(!routes.contains(&("GET", "/books")), "{routes:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }

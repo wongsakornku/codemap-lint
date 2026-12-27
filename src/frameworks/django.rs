@@ -347,6 +347,7 @@ impl DjangoAdapter {
                 let svc = route_service_for(&rel, config);
                 let Some(module) = cache.parse_ast(fp) else { continue };
                 let fastapi_owners = constructor_receivers(&module.suite, &["FastAPI", "APIRouter", "Flask", "Blueprint"]);
+                let ninja_owners = constructor_receivers(&module.suite, &["NinjaAPI", "Router"]);
                 for stmt in iter_func_defs(&module.suite) {
                     let (name, lineno, decorators) = match stmt {
                         Stmt::FunctionDef(f) => (ident(&f.name).to_string(), module.line_of(f.range), f.decorator_list.as_slice()),
@@ -367,9 +368,14 @@ impl DjangoAdapter {
                             continue;
                         }
                         let Some(raw_path) = call.args.first().and_then(const_str) else { continue };
+                        let is_ninja_owner = ninja_owners.contains(&owner)
+                            || scoped_prefixes.contains_key(&(rel.clone(), owner.clone()));
+                        if !is_ninja_owner && !raw_path.starts_with('/') {
+                            continue;
+                        }
                         let prefixes = scoped_prefixes
                             .get(&(rel.clone(), owner.clone()))
-                            .or_else(|| fallback_prefixes.get(&owner))
+                            .or_else(|| is_ninja_owner.then(|| fallback_prefixes.get(&owner)).flatten())
                             .cloned()
                             .unwrap_or_else(|| vec![String::new()]);
                         for pref in prefixes {

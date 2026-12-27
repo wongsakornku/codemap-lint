@@ -104,9 +104,18 @@ fn koa_receiver_positions(js: &JsSource, module: &str) -> HashSet<(usize, usize)
             continue;
         }
         let constructor = assign + 1 + usize::from(js.text(assign + 1) == "new");
+        let mut after_ctor = constructor + 1;
+        if js.text(after_ctor) == "<" {
+            let mut depth = 1i32;
+            while depth != 0 && !matches!(js.text(after_ctor + 1), "" | ";") {
+                after_ctor += 1;
+                depth += (js.text(after_ctor) == "<") as i32 - (js.text(after_ctor) == ">") as i32;
+            }
+            after_ctor += 1;
+        }
         if constructors.contains(js.text(constructor))
-            && (js.text(constructor + 1) == "("
-                || js.words_are(constructor + 1, constructor + 4, &[".", "default", "("]))
+            && (js.text(after_ctor) == "("
+                || js.words_are(after_ctor, after_ctor + 3, &[".", "default", "("]))
         {
             receivers.insert(js.text(index + 1));
         }

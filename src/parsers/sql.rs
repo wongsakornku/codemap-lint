@@ -602,9 +602,7 @@ pub fn extract_sql_from_sql_file(rel: &str, lines: &[String]) -> Vec<SqlSnippet>
             continue;
         }
         if in_single {
-            if b == b'\\' && next.is_some() {
-                i += 2;
-            } else if b == b'\'' {
+            if b == b'\'' {
                 if next == Some(b'\'') {
                     i += 2;
                 } else {
@@ -617,9 +615,7 @@ pub fn extract_sql_from_sql_file(rel: &str, lines: &[String]) -> Vec<SqlSnippet>
             continue;
         }
         if in_double {
-            if b == b'\\' && next.is_some() {
-                i += 2;
-            } else if b == b'"' {
+            if b == b'"' {
                 if next == Some(b'"') {
                     i += 2;
                 } else {

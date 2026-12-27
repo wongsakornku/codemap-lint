@@ -43,7 +43,7 @@ fn ts_const() -> &'static Regex {
 }
 fn ts_export_const() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*export\s+const\s+([A-Za-z_$][\w$]*)\b(?:\s*:\s*[^=]+)?\s*=").unwrap())
+    RE.get_or_init(|| Regex::new(r"^\s*export\s+const\s+([A-Za-z_$][\w$]*)\b(?:\s*:\s*[^=]+)?\s*=\s*\{").unwrap())
 }
 fn ts_method() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -290,7 +290,7 @@ pub fn outline_ts_react_for_path(lines: &[String], route_path: &str, path: &str)
                         matched_kind = "fn".into();
                     }
                 } else if brace_depth == 0
-                    && let Some(m) = ts_const().captures(&code_line) {
+                    && let Some(m) = ts_const().captures(&code_line).or_else(|| ts_export_const().captures(&code_line)) {
                         items.push(OutlineItem::new("const", m[1].to_string(), idx + 1, idx + 1));
                     }
             }
@@ -417,6 +417,8 @@ mod tests {
     fn ts_def_matches_exported_const_with_type_annotation() {
         assert_eq!(ts_def("export const authOptions: NextAuthOptions = {"), "authOptions");
         assert_eq!(ts_def("export const siteConfig: SiteConfig = {"), "siteConfig");
+        assert_eq!(ts_def("export const count = 0;"), "");
+        assert_eq!(ts_def("export const label = \"Save\";"), "");
         assert_eq!(ts_def("const localObj = { a: 1 };"), "");
     }
 }

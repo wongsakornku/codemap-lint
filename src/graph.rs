@@ -629,8 +629,10 @@ fn register_js_file(
         name_to_nodes.entry(it.name.clone()).or_default().push(nid.clone());
         file_defs.entry(rel.to_string()).or_default().insert(it.name.clone(), nid.clone());
         let start = it.start_line.max(1);
-        let end = it.end_line.max(start).min(lines.len());
-        file_spans.entry(rel.to_string()).or_default().push((start, end, nid));
+        if start <= lines.len() {
+            let end = it.end_line.min(lines.len()).max(start);
+            file_spans.entry(rel.to_string()).or_default().push((start, end, nid));
+        }
     }
     if file_spans.contains_key(rel) {
         let collect_tokens = |source: &JsSource, pending: &mut Vec<(String, String, usize)>| {
@@ -756,7 +758,7 @@ struct SpanIndex {
 impl SpanIndex {
     fn new(raw: &[(usize, usize, String)]) -> Self {
         let mut spans = raw.to_vec();
-        spans.sort_unstable_by_key(|(start, end, _)| (*start, *end - *start));
+        spans.sort_unstable_by_key(|(start, end, _)| (*start, end.saturating_sub(*start)));
         let mut prefix_max_end = Vec::with_capacity(spans.len());
         let mut cur_max = 0usize;
         for &(_, end, _) in &spans {
@@ -1391,4 +1393,16 @@ pub fn shortest_path(graph: &CallGraph, start_id: &str, end_id: &str, max_depth:
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_index_handles_inverted_span_without_panicking() {
+        let idx = SpanIndex::new(&[(10, 5, "a".into()), (2, 4, "b".into())]);
+        assert_eq!(idx.enclosing(3).as_deref(), Some("b"));
+        assert_eq!(idx.enclosing(7), None);
+    }
 }

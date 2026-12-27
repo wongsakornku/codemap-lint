@@ -800,10 +800,14 @@ fn leaf_key_forms(prefix: &str, parts: &[String]) -> HashSet<String> {
 }
 
 pub fn configuration_property_keys(lines: &[String]) -> HashSet<String> {
+    configuration_property_keys_lang(lines, false)
+}
+
+pub fn configuration_property_keys_lang(lines: &[String], is_kotlin: bool) -> HashSet<String> {
     if !lines.iter().any(|l| l.contains("ConfigurationProperties")) {
         return HashSet::new();
     }
-    let (code_lines, bracket_lines) = jvm_source_lines(lines);
+    let (code_lines, bracket_lines) = jvm_source_lines_lang(lines, is_kotlin);
     let code = code_lines.join("\n");
     let brackets = bracket_lines.join("\n");
     let types = collect_config_types(&code, &brackets);
@@ -826,7 +830,11 @@ pub fn configuration_property_keys(lines: &[String]) -> HashSet<String> {
 }
 
 pub fn conditional_property_reads(lines: &[String]) -> Vec<(usize, String)> {
-    let (code_lines, masks) = jvm_source_lines(lines);
+    conditional_property_reads_lang(lines, false)
+}
+
+pub fn conditional_property_reads_lang(lines: &[String], is_kotlin: bool) -> Vec<(usize, String)> {
+    let (code_lines, masks) = jvm_source_lines_lang(lines, is_kotlin);
     let code = code_lines.join("\n");
     let masked = masks.join("\n");
     let newlines: Vec<usize> = code.match_indices('\n').map(|(i, _)| i).collect();
@@ -970,10 +978,13 @@ pub fn extract_spring_mapping_specs(ann_text: &str, default_method: Option<&str>
             vec![SpringPath::Literal(String::new())]
         } else {
             let mut value = named_attr_split_re().splitn(value, 2).next().unwrap_or(value).trim().to_string();
-            if (value.starts_with('{') || value.starts_with('['))
-                && value.len() >= 2 {
-                    value = value[1..value.len() - 1].to_string();
-                }
+            if let Some(inner) = value
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .or_else(|| value.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+            {
+                value = inner.to_string();
+            }
             let mut paths = Vec::new();
             for token in path_token_re().find_iter(&value) {
                 let tok = token.as_str().trim();
@@ -2046,7 +2057,7 @@ pub fn find_java_symbols(
 }
 
 pub fn webclient_calls(lines: &[String], rel: &str) -> Vec<Value> {
-    let (code_lines, masks) = jvm_source_lines(lines);
+    let (code_lines, masks) = jvm_source_lines_lang(lines, rel.ends_with(".kt"));
     let code = code_lines.join("\n");
     let mask = masks.join("\n");
     let mut bases: HashMap<String, HashSet<String>> = HashMap::new();
@@ -2215,13 +2226,14 @@ pub fn extract_java_facts(
         if has_webclient {
             facts.webclient.extend(webclient_calls(&lines, &rel));
         }
+        let is_kotlin = rel.ends_with(".kt");
         if has_cfg_props {
-            for key in configuration_property_keys(&lines) {
+            for key in configuration_property_keys_lang(&lines, is_kotlin) {
                 facts.config_used_keys.insert(key);
             }
         }
         if has_cond_prop {
-            for (lineno, key) in conditional_property_reads(&lines) {
+            for (lineno, key) in conditional_property_reads_lang(&lines, is_kotlin) {
                 facts.config_used_keys.insert(key.clone());
                 facts.config_reads.entry(key).or_default().push(json!({
                     "file": rel, "line": lineno, "via": "@ConditionalOnProperty",
@@ -2375,5 +2387,12 @@ mod tests {
             ann_members.iter().any(|m| m.name == "TbController.ok"),
             "expected TbController.ok in {ann_members:?}"
         );
+    }
+
+    #[test]
+    fn unclosed_utf8_mapping_array_does_not_panic() {
+        let specs = extract_spring_mapping_specs(r#"@GetMapping({"/café")"#, None);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].0, "GET");
     }
 }

@@ -199,7 +199,7 @@ pub fn git_change_counts(root: &Path, since_days: u32) -> HashMap<String, usize>
         .unwrap_or(0);
     let cutoff = now_secs.saturating_sub(i64::from(since_days) * 86_400);
 
-    let Ok(walk) = repo.rev_walk([head_id.detach()]).all() else {
+    let Ok(walk) = repo.rev_walk([head_id.detach()]).first_parent_only().all() else {
         return counts;
     };
 
@@ -207,6 +207,9 @@ pub fn git_change_counts(root: &Path, since_days: u32) -> HashMap<String, usize>
         let Ok(commit) = info.object() else { continue };
         let Ok(time) = commit.time() else { continue };
         if time.seconds < cutoff {
+            continue;
+        }
+        if commit.parent_ids().count() > 1 {
             continue;
         }
         let Ok(new_tree) = commit.tree() else { continue };
@@ -258,12 +261,14 @@ fn merge_changed_files(raw_entries: Vec<ChangedFile>) -> Vec<ChangedFile> {
                 }
             }
             Some(existing)
-                if existing.status == "D" && matches!(entry.status.as_str(), "A" | "M") =>
+                if existing.status == "D" && matches!(entry.status.as_str(), "A" | "M" | "R") =>
             {
                 existing.status = "M".to_string();
+                existing.old_file = None;
             }
             Some(existing) if entry.status == "D" => {
                 existing.status = "D".to_string();
+                existing.old_file = None;
             }
             Some(_) => {}
             None => {
@@ -417,5 +422,26 @@ mod tests {
                 ("recreated.py", "M"),
             ]
         );
+    }
+
+    #[test]
+    fn merge_changed_files_handles_delete_then_rename_and_clears_old_file() {
+        let merged = merge_changed_files(vec![
+            cf("target.py", "D"),
+            ChangedFile {
+                file: "target.py".to_string(),
+                status: "R".to_string(),
+                old_file: Some("other.py".to_string()),
+            },
+            ChangedFile {
+                file: "stale.py".to_string(),
+                status: "R".to_string(),
+                old_file: Some("prev.py".to_string()),
+            },
+            cf("stale.py", "M"),
+        ]);
+        let target = merged.iter().find(|c| c.file == "target.py").unwrap();
+        assert_eq!(target.status, "M");
+        assert_eq!(target.old_file, None);
     }
 }

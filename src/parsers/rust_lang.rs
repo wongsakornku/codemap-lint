@@ -228,7 +228,7 @@ fn scan_char_literal_end(source: &str, start_quote: usize) -> Option<usize> {
         return None;
     }
     if bytes[j] == b'\\' {
-        let mut k = j + 1;
+        let mut k = j;
         while k < n && bytes[k] != b'\n' && bytes[k] != b'\'' {
             if bytes[k] == b'\\' && k + 1 < n {
                 k += 1;
@@ -1211,4 +1211,20 @@ pub fn extract_rust_facts(rust_files: &[String], root: &Path, cache: &mut FileCa
         }
     }
     facts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_char_literal_handles_escaped_single_quote() {
+        let src = "let t = ('\\'', 'a'); let b = b'\\''; fn after() {}";
+        let q1 = src.find('\'').unwrap();
+        assert_eq!(&src[q1..scan_char_literal_end(src, q1).unwrap()], "'\\''");
+        let qb = src.find("b'").unwrap() + 1;
+        assert_eq!(&src[qb..scan_char_literal_end(src, qb).unwrap()], "'\\''");
+        let tokens: Vec<String> = RustSource::new(src).tokens.into_iter().map(|t| t.text).collect();
+        assert!(tokens.contains(&"after".to_string()), "{tokens:?}");
+    }
 }

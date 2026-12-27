@@ -932,6 +932,16 @@ fn unwrap_ts_expr<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
     }
 }
 
+fn is_callable_wrapper_callee(callee: &Expression<'_>) -> bool {
+    match unwrap_ts_expr(callee) {
+        Expression::Identifier(id) => matches!(id.name.as_str(), "memo" | "forwardRef"),
+        Expression::StaticMemberExpression(m) => {
+            matches!(m.property.name.as_str(), "memo" | "forwardRef")
+        }
+        _ => false,
+    }
+}
+
 fn extract_callable_body_stmts<'a>(expr: &'a Expression<'a>) -> Option<&'a [Statement<'a>]> {
     match unwrap_ts_expr(expr) {
         Expression::ArrowFunctionExpression(arrow) => {
@@ -942,7 +952,7 @@ fn extract_callable_body_stmts<'a>(expr: &'a Expression<'a>) -> Option<&'a [Stat
             }
         }
         Expression::FunctionExpression(f) => f.body.as_deref().map(|b| b.statements.as_slice()),
-        Expression::CallExpression(call) => {
+        Expression::CallExpression(call) if is_callable_wrapper_callee(&call.callee) => {
             let arg_expr = call.arguments.first()?.as_expression()?;
             extract_callable_body_stmts(arg_expr)
         }
@@ -959,6 +969,7 @@ fn is_callable_expr(expr: &Expression<'_>) -> bool {
         return true;
     }
     if let Expression::CallExpression(call) = inner
+        && is_callable_wrapper_callee(&call.callee)
         && let Some(first) = call.arguments.first()
         && let Some(arg_expr) = first.as_expression()
     {
@@ -1329,5 +1340,18 @@ export { bad1, bad2, bad3, bad4, ok, t, s, Api };
         assert!(names.contains(&"siteConfig"), "{names:?}");
         assert!(names.contains(&"MAX_RETRIES"), "{names:?}");
         assert!(!names.contains(&"localObj"), "{names:?}");
+    }
+
+    #[test]
+    fn array_map_callback_is_not_classified_as_callable_fn() {
+        let lines = vec![
+            "export const ids = users.map((u) => u.id);".to_string(),
+            "export const Card = React.memo(() => null);".to_string(),
+        ];
+        let items = outline_ts_with_oxc_path(&lines, "", "view.tsx").expect("valid tsx");
+        let ids = items.iter().find(|i| i.name == "ids").expect("ids outlined");
+        assert_eq!(ids.kind, "const");
+        let card = items.iter().find(|i| i.name == "Card").expect("Card outlined");
+        assert_eq!(card.kind, "component");
     }
 }

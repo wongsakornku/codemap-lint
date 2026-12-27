@@ -633,22 +633,58 @@ impl NodeModule {
             }
             after += 1;
         }
-        if self.fastmcp_servers.contains(&receiver)
+        let is_fastmcp_get_app = self.fastmcp_servers.contains(&receiver)
             && self.js.words_are(start + 1, start + 4, &[".", "getApp", "("])
-            && self.js.closes.contains_key(&(start + 3))
-        {
+            && self.js.closes.contains_key(&(start + 3));
+        let is_hono_base_path = self.receivers.get(&receiver).map(String::as_str) == Some("hono")
+            && self.js.words_are(start + 1, start + 4, &[".", "basePath", "("])
+            && self.js.closes.contains_key(&(start + 3));
+        if is_fastmcp_get_app || is_hono_base_path {
             self.receivers.insert(name.to_string(), "hono".to_string());
-            let tail = self.js.closes[&(start + 3)] + 1;
-            if self.js.text(tail) == "." {
-                self.chains.insert(tail, name.to_string());
-            }
-            if self.js.words_are(tail, tail + 3, &[".", "basePath", "("]) {
+            let mut joined_prefix = if is_hono_base_path {
+                self.base_paths
+                    .get(&receiver)
+                    .and_then(|t| t.literal(false))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mut base_tok: Option<Token> = if is_hono_base_path {
+                self.base_paths.get(&receiver).cloned()
+            } else {
+                None
+            };
+            let mut tail = if is_fastmcp_get_app {
+                self.js.closes[&(start + 3)] + 1
+            } else {
+                start + 1
+            };
+            while self.js.words_are(tail, tail + 3, &[".", "basePath", "("])
+                && self.js.closes.contains_key(&(tail + 2))
+            {
                 let args = self.js.parts(tail + 2);
                 if let Some(first) = args.first()
                     && let Some(path) = span_literal(&self.js, *first)
+                    && let Some(val) = path.literal(false)
                 {
-                    self.base_paths.insert(name.to_string(), path.clone());
+                    if joined_prefix.is_empty() {
+                        joined_prefix = val;
+                        base_tok = Some(path.clone());
+                    } else {
+                        joined_prefix = join_url_prefix(&joined_prefix, &val);
+                        base_tok = Some(Token {
+                            text: format!("\"{joined_prefix}\""),
+                            ..path.clone()
+                        });
+                    }
                 }
+                tail = self.js.closes[&(tail + 2)] + 1;
+            }
+            if let Some(tok) = base_tok {
+                self.base_paths.insert(name.to_string(), tok);
+            }
+            if self.js.text(tail) == "." {
+                self.chains.insert(tail, name.to_string());
             }
             return true;
         }
@@ -1230,7 +1266,7 @@ impl NodeWebAdapter {
                         && (oxc.imports.iter().any(|m| PACKAGES.contains(&m.as_str()))
                             || (oxc.imports.iter().any(|m| is_fastmcp_module(m))
                                 && cache.text_ref(fp).contains("getApp")
-                                && has_fastmcp_get_app(&cache.shared_js(fp), true)));
+                                && has_framework_import(&cache.shared_js(fp))));
                     let raw_hit = check_raw
                         && oxc.has_create_server_call
                         && oxc.imports.iter().any(|m| RAW_HTTP_MODULES.contains(&m.as_str()));
@@ -1643,6 +1679,38 @@ app.get("/health", async (c) => c.json({ ok: true }));
             "{:?}",
             rel_facts.routes
         );
+
+        let bp_fp = dir.join("basepath.ts");
+        std::fs::write(
+            &bp_fp,
+            r#"import { FastMCP } from "fastmcp";
+const server = new FastMCP({ name: "demo" });
+const app = server.getApp().basePath("/v1").basePath("/internal");
+const api = app.basePath("/users");
+api.get("/list", async (c) => c.json([]));
+"#,
+        )
+        .unwrap();
+        let mut bp_files = DiscoveredFiles::default();
+        bp_files.ts_files.push(bp_fp.to_string_lossy().into_owned());
+        let bp_facts = NodeWebAdapter.extract_facts(&bp_files, &dir, &mut cache, &ProjectConfig::default());
+        assert!(
+            bp_facts.routes.iter().any(|r| r.method == "GET" && r.path == "/v1/internal/users/list"),
+            "{:?}",
+            bp_facts.routes
+        );
+
+        let false_rel_fp = dir.join("helper.ts");
+        std::fs::write(
+            &false_rel_fp,
+            r#"import { helper } from "../FastMCP.js";
+const app = helper.getApp();
+"#,
+        )
+        .unwrap();
+        let mut false_rel_files = DiscoveredFiles::default();
+        false_rel_files.ts_files.push(false_rel_fp.to_string_lossy().into_owned());
+        assert!(!NodeWebAdapter.detect(&false_rel_files, &mut cache));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

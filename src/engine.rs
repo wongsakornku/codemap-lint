@@ -1430,8 +1430,8 @@ impl CodeMapEngine {
                 }
                 let lines = self.cache.read_lines(&abs.to_string_lossy());
                 let top_end = lines.len().min(40);
-                let win_start = line.saturating_sub(16);
-                let win_end = (line + 15).min(lines.len());
+                let win_end = line.saturating_add(15).min(lines.len());
+                let win_start = line.saturating_sub(16).min(win_end);
                 let has_auth_hint = lines[..top_end]
                     .iter()
                     .chain(lines[win_start..win_end].iter())
@@ -1522,7 +1522,7 @@ impl CodeMapEngine {
                         .flatten()
                         .filter(|e| {
                             let name = e.file_name().to_string_lossy().to_string();
-                            (name.starts_with("js-") || name.starts_with("py-") || name.starts_with("rust-")) && name.ends_with(".json")
+                            (name.starts_with("js-") || name.starts_with("py-") || name.starts_with("rust-") || name.starts_with("oxc-")) && name.ends_with(".json")
                         })
                         .count()
                 }).unwrap_or(0)
@@ -2828,7 +2828,7 @@ fn clean_doc_line(raw: &str) -> String {
 }
 
 fn extract_cstyle_doc(lines: &[String], start_line: usize) -> String {
-    if start_line < 2 {
+    if start_line < 2 || start_line - 2 >= lines.len() {
         return String::new();
     }
     let mut idx = (start_line - 2) as isize;
@@ -2915,4 +2915,16 @@ fn apply_outline_detail(items: Vec<OutlineItem>, lines: &[String], detail: &str,
         out.push(it);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_cstyle_doc_past_eof_returns_empty() {
+        let lines = vec!["// doc".to_string(), "fn a() {}".to_string()];
+        assert_eq!(extract_cstyle_doc(&lines, 10), "");
+        assert_eq!(extract_cstyle_doc(&lines, 2), "doc");
+    }
 }

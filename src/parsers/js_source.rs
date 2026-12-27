@@ -33,7 +33,10 @@ pub const JS_SKIP_PREFIXES: &[&str] = &[
     "await ", "else ", "else{", "case ",
 ];
 
-const REGEX_KEYWORDS: &[&str] = &["return", "throw", "case", "yield", "await", "typeof", "void", "delete"];
+const REGEX_KEYWORDS: &[&str] = &[
+    "return", "throw", "case", "yield", "await", "typeof", "void", "delete",
+    "else", "in", "of", "instanceof", "do", "new",
+];
 const REGEX_PREFIX_CHARS: &str = "([{:;,=!?&|+-*%^~";
 
 pub fn is_identifier(text: &str) -> bool {
@@ -74,10 +77,10 @@ impl Token {
         }
         let first = bytes[0] as char;
         if first == '\'' || first == '"' || (first == '`' && (template || !self.text.contains("${"))) {
-            if self.text.len() >= 2 {
+            if self.text.len() >= 2 && bytes[self.text.len() - 1] == bytes[0] {
                 return Some(&self.text[1..self.text.len() - 1]);
             }
-            return Some("");
+            return None;
         }
         None
     }
@@ -313,7 +316,13 @@ impl JsSource {
             }
         }
         if self.text(start) == "{" && start < end {
-            for (first, last) in self.parts(start) {
+            for (mut first, last) in self.parts(start) {
+                if self.text(first) == "type"
+                    && first + 1 < last
+                    && self.text(first + 1) != alias
+                {
+                    first += 1;
+                }
                 let member = self.text(first).to_string();
                 let local = if self.text(first + 1) == alias {
                     self.text(first + 2).to_string()

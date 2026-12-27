@@ -747,7 +747,7 @@ pub(crate) fn format_compact_check(
         return format!("SKIPPED ({elapsed_ms}ms, multi-repo root; use --root <repo>)");
     }
     let errors = compact_check_errors(res);
-    let info = if strict { compact_strict_info(res) } else { Vec::new() };
+    let info = if strict && !errors_only { compact_strict_info(res) } else { Vec::new() };
     let count = errors.len() + info.len();
     let coverage = if res.get("scan_coverage").is_some() && !errors_only { ", partial scan" } else { "" };
     if count == 0 {
@@ -756,9 +756,7 @@ pub(crate) fn format_compact_check(
     let plural = if count == 1 { "" } else { "s" };
     let mut lines = vec![format!("FAIL ({count} issue{plural}, {elapsed_ms}ms{coverage})")];
     lines.extend(errors);
-    if !errors_only {
-        lines.extend(info);
-    }
+    lines.extend(info);
     join_compact_lines(&lines)
 }
 
@@ -1524,4 +1522,21 @@ pub fn format_sql(res: &Value, _limit: usize) -> String {
         lines.push("Next: codemap-lint --check · codemap-lint --find <table_or_symbol>".into());
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compact_check_errors_only_excludes_strict_info_count() {
+        let res = json!({
+            "unused_env_example": ["FOO"]
+        });
+        let strict_out = format_compact_check(&res, 1, 5, true, false);
+        assert!(strict_out.starts_with("FAIL (1 issue"), "{strict_out}");
+        let errors_only_out = format_compact_check(&res, 1, 5, true, true);
+        assert!(errors_only_out.starts_with("OK (1 files, 0 issues"), "{errors_only_out}");
+    }
 }

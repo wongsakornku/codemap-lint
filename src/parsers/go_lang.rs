@@ -648,8 +648,20 @@ pub fn extract_go_facts(go_files: &[String], root: &Path, cache: &mut FileCache)
             let Some(body) = go.function_body(parameters) else {
                 continue;
             };
-            for (number, (start, end)) in go.parts(parameters).into_iter().enumerate() {
-                if end == start + 2 && go.text(start + 1) == "string"
+            let param_parts = go.parts(parameters);
+            let mut param_types: Vec<&str> = vec![""; param_parts.len()];
+            let mut trailing_type = "";
+            for (idx, &(start, end)) in param_parts.iter().enumerate().rev() {
+                if end == start + 1 {
+                    param_types[idx] = trailing_type;
+                } else {
+                    trailing_type = go.text(start + 1);
+                    param_types[idx] = trailing_type;
+                }
+            }
+            for (number, (start, end)) in param_parts.into_iter().enumerate() {
+                if end > start
+                    && param_types[number] == "string"
                     && forwarded.iter().any(|&(index, key)| body < index && index < decl.end && key == go.text(start))
                 {
                     let directory = Path::new(fp).parent().unwrap_or(Path::new(""));

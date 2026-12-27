@@ -113,13 +113,28 @@ fn collect_check_results(res: &Value, key: &str, level: &str, out: &mut Vec<Valu
                         item.get("target_server").and_then(Value::as_str).unwrap_or("")
                     ),
                     "duplicate_routes" => format!("Duplicate route: {}", format_request_label(item)),
-                    "unresolved_routes" => format!(
-                        "Unresolved route: {}",
-                        item.get("raw")
+                    "unresolved_routes" => {
+                        let detail = item
+                            .get("raw")
                             .or_else(|| item.get("path"))
                             .and_then(Value::as_str)
-                            .unwrap_or("")
-                    ),
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                let func = item.get("fn").and_then(Value::as_str).unwrap_or("");
+                                let exprs = item
+                                    .get("expressions")
+                                    .and_then(Value::as_array)
+                                    .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                                    .unwrap_or_default();
+                                match (func.is_empty(), exprs.is_empty()) {
+                                    (false, false) => format!("{func} ({exprs})"),
+                                    (false, true) => func.to_string(),
+                                    (true, false) => exprs,
+                                    (true, true) => String::new(),
+                                }
+                            });
+                        format!("Unresolved route: {detail}")
+                    }
                     "unresolved_api_origins" | "unresolved_api_wrappers" => format!(
                         "{}: {}",
                         format_request_label(item),
@@ -355,5 +370,20 @@ mod tests {
         assert_eq!(escaped, r#""a\u0000b\u0007c\bd\fe\u001bf\u007fg""#);
         let parsed: toml::Value = toml::from_str(&format!("v = {escaped}")).expect("valid TOML");
         assert_eq!(parsed["v"].as_str(), Some(input));
+    }
+
+    #[test]
+    fn sarif_unresolved_routes_falls_back_to_fn_and_expressions() {
+        let res = serde_json::json!({
+            "unresolved_routes": [{
+                "file": "app.py",
+                "line": 10,
+                "fn": "register",
+                "expressions": ["prefix + '/x'"]
+            }]
+        });
+        let sarif: serde_json::Value = serde_json::from_str(&super::format_sarif_check(&res)).expect("valid sarif");
+        let msg = sarif["runs"][0]["results"][0]["message"]["text"].as_str().unwrap_or("");
+        assert_eq!(msg, "Unresolved route: register (prefix + '/x')");
     }
 }

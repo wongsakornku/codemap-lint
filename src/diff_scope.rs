@@ -1,7 +1,7 @@
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::cache::FileCache;
@@ -22,6 +22,16 @@ use crate::parsers::vue_sfc::vue_script_lines;
 pub(crate) struct DiffScope {
     git_ref: String,
     pub(crate) entries: Vec<ChangedFile>,
+}
+
+fn join_rel(root: &Path, rel: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for part in rel.split('/') {
+        if !part.is_empty() && part != "." {
+            path.push(part);
+        }
+    }
+    path
 }
 
 impl DiffScope {
@@ -85,7 +95,7 @@ impl DiffScope {
                 rel,
                 engine.config.max_file_bytes,
             ) {
-                texts.insert(engine.root.join(rel).to_string_lossy().into_owned(), text);
+                texts.insert(join_rel(&engine.root, rel).to_string_lossy().into_owned(), text);
             }
         }
         if texts.is_empty() {
@@ -97,7 +107,7 @@ impl DiffScope {
             .entries
             .iter()
             .filter(|entry| matches!(entry.status.as_str(), "A" | "C" | "R"))
-            .map(|entry| engine.root.join(&entry.file).to_string_lossy().into_owned())
+            .map(|entry| join_rel(&engine.root, &entry.file).to_string_lossy().into_owned())
             .filter(|path| !texts.contains_key(path))
             .collect();
         let mut historic =
@@ -530,12 +540,12 @@ pub(crate) fn scope_check(
         .settings
         .sources
         .iter()
-        .map(|path| engine.root.join(path))
+        .map(|path| join_rel(&engine.root, path))
         .collect();
     let mut words = HashSet::new();
     let mut settings = HashSet::new();
     for rel in &changed {
-        let path = engine.root.join(rel);
+        let path = join_rel(&engine.root, rel);
         let fp = path.to_string_lossy();
         let historical = texts.get(fp.as_ref()).map_or("", String::as_str);
         let current = if discovered_paths.contains(fp.as_ref()) {
@@ -580,7 +590,7 @@ pub(crate) fn scope_check(
     let mut doc_files = engine.config.docs.files.clone();
     let mut changed_docs: Vec<_> = changed
         .iter()
-        .filter(|rel| rel.ends_with(".md") && engine.root.join(rel).is_file())
+        .filter(|rel| rel.ends_with(".md") && join_rel(&engine.root, rel).is_file())
         .map(|rel| (*rel).to_owned())
         .collect();
     changed_docs.sort();
@@ -618,4 +628,17 @@ pub(crate) fn scope_check(
         }
     });
     result["doc_issues"] = docs["missing"].take();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_rel_builds_native_path_from_posix_rel() {
+        let root = Path::new("repo");
+        let joined = join_rel(root, "src/sub/app.py");
+        assert_eq!(joined, root.join("src").join("sub").join("app.py"));
+        assert_eq!(join_rel(root, "./src/app.py"), root.join("src").join("app.py"));
+    }
 }

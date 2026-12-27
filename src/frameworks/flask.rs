@@ -177,6 +177,7 @@ impl FlaskAdapter {
             let bps = file_bps.get(&rel).cloned().unwrap_or_default();
             let (imports, _) = collect_py_imports(&module.suite, &rel, &module_to_rel);
             let fastapi_owners = constructor_receivers(&module.suite, &["FastAPI", "APIRouter"]);
+            let flask_owners = constructor_receivers(&module.suite, &["Flask", "Blueprint"]);
             for stmt in iter_func_defs(&module.suite) {
                 let (name, lineno, decorators) = match stmt {
                     Stmt::FunctionDef(f) => (ident(&f.name).to_string(), module.line_of(f.range), f.decorator_list.as_slice()),
@@ -206,7 +207,12 @@ impl FlaskAdapter {
                     } else {
                         ("", "")
                     };
-                    let prefixes = if !bp_rel.is_empty()
+                    let is_known_bp = !bp_rel.is_empty()
+                        && file_bps.get(bp_rel).and_then(|b| b.get(bp_sym)).is_some();
+                    if !is_known_bp && !flask_owners.contains(&owner) && !raw_path.starts_with('/') {
+                        continue;
+                    }
+                    let prefixes = if is_known_bp
                         && let Some(bp_pref) = file_bps.get(bp_rel).and_then(|b| b.get(bp_sym))
                     {
                         reg_prefixes

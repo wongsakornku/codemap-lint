@@ -243,6 +243,19 @@ fn extract_routes_in_range(rs: &RustSource, start: usize, stop: usize) -> Vec<(S
     let mut out = Vec::new();
     let mut i = start;
     while i < stop {
+        if rs.text(i) == "." && i + 2 < stop && rs.text(i + 1) == "nest" && rs.text(i + 2) == "(" {
+            let call_open = i + 2;
+            let args = rs.parts(call_open);
+            if args.len() >= 2
+                && let Some(prefix) = rs.string(args[0].0, args[0].1)
+            {
+                for (method, sub_path, handler, line) in extract_routes_in_range(rs, args[1].0, args[1].1) {
+                    out.push((method, join_route_paths(&prefix, &sub_path), handler, line));
+                }
+            }
+            i = rs.closes.get(&call_open).copied().unwrap_or(call_open) + 1;
+            continue;
+        }
         if rs.text(i) == "." && i + 2 < stop && rs.text(i + 1) == "route" && rs.text(i + 2) == "(" {
             let call_open = i + 2;
             let args = rs.parts(call_open);

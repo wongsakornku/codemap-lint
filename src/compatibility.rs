@@ -254,11 +254,37 @@ fn parse_lower_bound_version(spec: &str) -> Option<(u32, u32)> {
         return None;
     }
     // For OR ranges (e.g. "^17.0.0 || ^15.0.0"), take the lowest alternative bound.
+    // If any branch is unconstrained (e.g. "*" or "latest"), return None.
     if trimmed.contains("||") {
-        return trimmed
-            .split("||")
-            .filter_map(parse_lower_bound_version)
-            .min();
+        let mut lowest: Option<(u32, u32)> = None;
+        for branch in trimmed.split("||") {
+            let v = parse_lower_bound_version(branch)?;
+            lowest = Some(lowest.map_or(v, |cur| cur.min(v)));
+        }
+        return lowest;
+    }
+    // Maven/Gradle version range (e.g. "[4.0.0, 5.0.0)" -> 4.0, "(4.0.0, 5.0.0]" -> 4.1).
+    if (trimmed.starts_with('[') || trimmed.starts_with('('))
+        && (trimmed.ends_with(']') || trimmed.ends_with(')'))
+        && trimmed.contains(',')
+    {
+        let exclusive = trimmed.starts_with('(');
+        let lower = trimmed[1..].split(',').next()?.trim();
+        if lower.is_empty() || lower.contains("${") {
+            return None;
+        }
+        let rest = lower.trim_start_matches('v');
+        if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let caps = version_pair_re().captures(rest)?;
+        let major: u32 = caps.get(1)?.as_str().parse().ok()?;
+        let minor: u32 = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        return Some(if exclusive { (major, minor.saturating_add(1)) } else { (major, minor) });
+    }
+    // npm hyphen range (e.g. "14.0.0 - 17.0.0" -> 14.0).
+    if let Some((left, _)) = trimmed.split_once(" - ") {
+        return parse_lower_bound_version(left);
     }
     // Evaluate comma/space-separated constraints (e.g. ">=3.11,<3.15" -> 3.11).
     let mut best: Option<(u32, u32)> = None;
@@ -278,6 +304,9 @@ fn parse_lower_bound_version(spec: &str) -> Option<(u32, u32)> {
                 continue;
             }
             let rest = version.trim_start_matches('v');
+            if rest.contains("${") || !rest.starts_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
             if let Some(caps) = version_pair_re().captures(rest) {
                 let major: u32 = caps.get(1)?.as_str().parse().ok()?;
                 let minor: u32 = caps
@@ -1033,5 +1062,15 @@ mod tests {
             &mut diags,
         );
         assert_eq!(hints.len(), 1);
+    }
+
+    #[test]
+    fn parse_lower_bound_handles_hyphen_maven_or_and_placeholders() {
+        assert_eq!(parse_lower_bound_version("14.0.0 - 17.0.0"), Some((14, 0)));
+        assert_eq!(parse_lower_bound_version("[4.0.0, 5.0.0)"), Some((4, 0)));
+        assert_eq!(parse_lower_bound_version("(4.0.0, 5.0.0]"), Some((4, 1)));
+        assert_eq!(parse_lower_bound_version("${springBoot5Version}"), None);
+        assert_eq!(parse_lower_bound_version("^18.0.0 || *"), None);
+        assert_eq!(parse_lower_bound_version("^18.0.0 || ^16.2.0"), Some((16, 2)));
     }
 }
