@@ -93,7 +93,7 @@ def build_platform_package(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="0.2.0", help="Package version")
+    parser.add_argument("--version", default="0.2.1", help="Package version")
     parser.add_argument(
         "--artifacts-dir",
         type=Path,

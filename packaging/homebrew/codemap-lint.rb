@@ -1,7 +1,7 @@
 class CodemapLint < Formula
   desc "Zero-build cross-layer wiring verifier for CI and AI coding agents"
   homepage "https://github.com/wongsakornku/codemap-lint"
-  version "0.2.0"
+  version "0.2.1"
   license "MIT"
 
   on_macos do

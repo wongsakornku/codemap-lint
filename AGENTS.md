@@ -2,7 +2,7 @@
 
 ## Project
 
-`codemap-lint` (`v0.2.0`) is a Rust (Edition 2024) cross-layer code map and wiring linter distributed on PyPI as prebuilt native wheels via `maturin` (`bindings = "bin"`), with a thin Python shim (`python/code_map/`) so `python -m code_map` delegates to the native `codemap-lint` binary. It keeps zero Python runtime dependencies (`dependencies = []`).
+`codemap-lint` (`v0.2.1`) is a Rust (Edition 2024) cross-layer code map and wiring linter distributed on PyPI as prebuilt native wheels via `maturin` (`bindings = "bin"`), with a thin Python shim (`python/code_map/`) so `python -m code_map` delegates to the native `codemap-lint` binary. It keeps zero Python runtime dependencies (`dependencies = []`).
 
 - CLI & entry point: `src/main.rs`, `src/cli.rs`
 - Engine: `src/engine.rs`
@@ -59,6 +59,14 @@ If the `jev` MCP server is available, use it as a structured judgment gate — n
 - **Do not use `jev`** for exact route/symbol/caller lookups (use `rg` or `codemap-lint`), deep bug diagnosis or prose reviews (inspect code directly or use a reviewer subagent), or proving correctness (run the Verification commands below).
 
 ## Verification
+
+### Required before every commit
+
+- Enable the tracked pre-commit hook in each clone with `git config --local core.hooksPath .githooks`. Each `git commit` runs `scripts/research_regression.py` against the staged tree and stops if the suite fails.
+- Keep the four research checkouts under `../Research/codemap` or set `CODEMAP_RESEARCH_ROOT` to their parent directory. The checkout paths, upstream repositories, and pinned commits are listed in `scripts/research_regression.py`. The suite reads those commits from Git and leaves the checkouts untouched.
+- Run `python3 scripts/research_regression.py` to check the working tree before staging. Check the expected JSON fields for each scenario. When fixing a confirmed regression, add a focused CLI test that reproduces it, including any case that must be rejected.
+
+### Project checks
 
 ```bash
 cargo fmt --check

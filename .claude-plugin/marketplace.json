@@ -8,7 +8,7 @@
     {
       "name": "codemap-lint",
       "source": "./",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "description": "Zero-build cross-layer wiring verifier for CI and AI coding agents (PostToolUse CLI hook + skill + lean MCP)."
     }
   ]

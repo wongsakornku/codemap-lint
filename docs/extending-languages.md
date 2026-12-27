@@ -1,6 +1,6 @@
 # Extending `codemap-lint` with New Languages & Frameworks
 
-`codemap-lint` (`v0.2.0`) is implemented in Rust (Edition 2024) and packaged for PyPI with `maturin` (`bindings = "bin"`), keeping **zero Python runtime dependencies** (`dependencies = []`). It separates parsing from contract checking across a 3-layer pipeline:
+`codemap-lint` (`v0.2.1`) is implemented in Rust (Edition 2024) and packaged for PyPI with `maturin` (`bindings = "bin"`), keeping **zero Python runtime dependencies** (`dependencies = []`). It separates parsing from contract checking across a 3-layer pipeline:
 
 1. **Discovery & Parsers** (`src/discovery.rs`, `src/parsers/`) classify files into `DiscoveredFiles` and extract outlines, SQL literals, and symbols using `FileCache`.
 2. **Framework Adapters** (`src/frameworks/`) emit normalized facts into `LayerFacts` (`RouteDef`, `ApiCall`, `dom_defs`, `dom_refs`, `event_refs`, `handler_defs`, `env_reads`, `env_decls`, etc.).

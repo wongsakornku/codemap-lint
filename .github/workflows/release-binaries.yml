@@ -95,7 +95,7 @@ jobs:
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.ref_name }}" artifacts/* --clobber
+        run: gh release upload "${{ github.ref_name }}" artifacts/* --repo "${{ github.repository }}" --clobber
 
   update-homebrew-tap:
     needs: [publish-release]
