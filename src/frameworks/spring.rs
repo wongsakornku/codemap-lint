@@ -1,3 +1,5 @@
+use ast_grep_core::matcher::KindMatcher;
+use ast_grep_core::tree_sitter::LanguageExt;
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -5,6 +7,7 @@ use std::sync::OnceLock;
 
 use crate::cache::FileCache;
 use crate::discovery::rel_path;
+use crate::frameworks::ast_grep::AstGrepLanguage;
 use crate::frameworks::common::{normalize_api_path, route_service_for};
 use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef, UnresolvedRoute};
 use crate::parsers::java_spring::{
@@ -156,9 +159,11 @@ fn dsl_nest_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#"(?:"([^"\n]+)"|\bpath\(\s*"([^"]+)"\s*\))\s*\.nest\s*\{"#).unwrap())
 }
-fn java_nest_re() -> &'static Regex {
+fn kotlin_call_nest_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"\bnest\s*\(\s*(?:RequestPredicates\.)?path\(\s*"([^"]+)"\s*\)"#).unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r#"\bnest\s*\(\s*(?:RequestPredicates\.)?path\(\s*"([^"]+)"\s*\)"#).unwrap()
+    })
 }
 fn builder_path_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -221,6 +226,77 @@ struct Event {
     open_pos: usize,
 }
 
+fn java_nest_events(code: &str, events: &mut Vec<Event>) {
+    if !code.contains("nest") || !code.contains("path") {
+        return;
+    }
+
+    static CALL: OnceLock<KindMatcher> = OnceLock::new();
+    let language = AstGrepLanguage(tree_sitter_java::LANGUAGE.into());
+    let matcher = CALL.get_or_init(|| {
+        KindMatcher::try_new("method_invocation", language.clone())
+            .expect("valid Java method invocation kind")
+    });
+    let ast = language.ast_grep(code);
+    for call in ast.root().find_all(matcher) {
+        if call.field("name").is_none_or(|name| name.text() != "nest") {
+            continue;
+        }
+        let Some(arguments) = call.field("arguments") else {
+            continue;
+        };
+        let mut args = arguments.children().filter(|node| node.is_named());
+        let (Some(mut predicate), Some(_)) = (args.next(), args.next()) else {
+            continue;
+        };
+        while predicate.kind() == "method_invocation"
+            && predicate
+                .field("name")
+                .is_some_and(|name| name.text() == "and")
+        {
+            let Some(left) = predicate.field("object") else {
+                break;
+            };
+            predicate = left;
+        }
+        if predicate.kind() != "method_invocation"
+            || predicate
+                .field("name")
+                .is_none_or(|name| name.text() != "path")
+            || predicate.field("object").is_some_and(|object| {
+                let qualifier = object.field("field").unwrap_or(object);
+                qualifier.text() != "RequestPredicates"
+            })
+        {
+            continue;
+        }
+        let Some(path_args) = predicate.field("arguments") else {
+            continue;
+        };
+        let mut path_args = path_args.children().filter(|node| node.is_named());
+        let (Some(literal), None) = (path_args.next(), path_args.next()) else {
+            continue;
+        };
+        let text = literal.text();
+        let Some(prefix) = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+            continue;
+        };
+        if literal.kind() != "string_literal" || prefix.is_empty() || text.starts_with("\"\"\"") {
+            continue;
+        }
+        let open_pos = arguments.range().start;
+        events.push(Event {
+            pos: open_pos,
+            kind: EventKind::OpenParen,
+            a: prefix.to_owned(),
+            b: String::new(),
+            c: String::new(),
+            d: String::new(),
+            open_pos,
+        });
+    }
+}
+
 pub fn extract_webflux_functional_routes(lines: &[String]) -> Vec<(usize, String, String, String, String)> {
     extract_webflux_functional_routes_lang(lines, false)
 }
@@ -263,18 +339,25 @@ fn extract_webflux_functional_routes_lang(
             open_pos: whole.end() - 1,
         });
     }
-    for m in java_nest_re().captures_iter(&code) {
-        let whole = m.get(0).unwrap();
-        let open = code[whole.start()..].find('(').map(|i| whole.start() + i).unwrap_or(whole.start());
-        events.push(Event {
-            pos: whole.start(),
-            kind: EventKind::OpenParen,
-            a: m[1].to_string(),
-            b: String::new(),
-            c: String::new(),
-            d: String::new(),
-            open_pos: open,
-        });
+    if is_kotlin {
+        for m in kotlin_call_nest_re().captures_iter(&code) {
+            let whole = m.get(0).unwrap();
+            let open = whole
+                .as_str()
+                .find('(')
+                .map_or(whole.start(), |offset| whole.start() + offset);
+            events.push(Event {
+                pos: whole.start(),
+                kind: EventKind::OpenParen,
+                a: m[1].to_string(),
+                b: String::new(),
+                c: String::new(),
+                d: String::new(),
+                open_pos: open,
+            });
+        }
+    } else {
+        java_nest_events(&code, &mut events);
     }
     for m in builder_path_re().captures_iter(&code) {
         let whole = m.get(0).unwrap();

@@ -40,6 +40,10 @@ fn token_re() -> &'static Regex {
     })
 }
 
+fn is_comment_token(text: &str) -> bool {
+    text.starts_with("//") || text.starts_with("/*")
+}
+
 fn ident_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[^\W\d]\w*$").unwrap())
@@ -162,6 +166,13 @@ pub struct GoSource {
 }
 
 impl GoSource {
+    pub(crate) fn token_offsets(source: &str) -> impl Iterator<Item = usize> + '_ {
+        token_re()
+            .find_iter(source)
+            .filter(|token| !is_comment_token(token.as_str()))
+            .map(|token| token.start())
+    }
+
     pub fn new(source: &str) -> Self {
         let mut tokens = Vec::new();
         let mut closes = HashMap::new();
@@ -173,7 +184,7 @@ impl GoSource {
             line += source[offset..start].bytes().filter(|b| *b == b'\n').count();
             offset = start;
             let value = mat.as_str();
-            if value.starts_with("//") || value.starts_with("/*") {
+            if is_comment_token(value) {
                 continue;
             }
             let index = tokens.len();

@@ -4,8 +4,10 @@ use crate::cache::FileCache;
 use crate::constants::{has_ext, JS_TS_EXTS, JVM_EXTS};
 use crate::models::{DiscoveredFiles, LayerFacts, ProjectConfig};
 
+mod ast_grep;
 pub mod common;
 pub mod custom_rules;
+mod js_route_rules;
 pub mod django;
 pub mod fastapi;
 pub mod flask;

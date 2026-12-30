@@ -907,6 +907,76 @@ legacy.get('/api/legacy', handle);
 
 
 #[test]
+fn built_in_js_route_rules_follow_call_structure_and_router_bindings() {
+    let root = tempfile_dir("structured-js-routes");
+    fs::write(
+        root.join("koa.ts"),
+        r#"import Router from '@koa/router';
+import axios from 'axios';
+const router = new Router();
+router
+    .post(
+        '/api/koa-multiline', handle
+    );
+const registered = router.put('/api/koa-assigned', handle);
+function setup() { router.delete('/api/koa-inline', handle); }
+router.all(`/api/koa-static-template`, handle);
+router.get('/api/koa-concat/' + name, handle);
+axios.get('/api/koa-client', { timeout: 1000 });
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("elysia.ts"),
+        r#"import { Elysia as Server } from 'elysia';
+import axios from 'axios';
+const app = new Server()
+    .get('/api/elysia-chain', wrap(handle));
+app.post(/* path */ '/api/elysia-variable', handle);
+/* app.get('/api/elysia-comment', handle); */
+const text = "app.get('/api/elysia-string', handle)";
+axios.get('/api/elysia-client', { timeout: 1000 });
+app.get(`/api/elysia-dynamic/${name}`, handle);
+app.get('/api/elysia-concat/' + name, handle);
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .args(["--find", "/api/", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let routes: std::collections::BTreeSet<_> = body["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| {
+            (
+                route["method"].as_str().unwrap(),
+                route["path"].as_str().unwrap(),
+                route["line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        routes,
+        std::collections::BTreeSet::from([
+            ("ANY", "/api/koa-static-template", 10),
+            ("DELETE", "/api/koa-inline", 9),
+            ("GET", "/api/elysia-chain", 4),
+            ("POST", "/api/elysia-variable", 5),
+            ("POST", "/api/koa-multiline", 6),
+            ("PUT", "/api/koa-assigned", 8),
+        ]),
+        "{body}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn ts_outline_preserves_object_methods_and_js_urls_accept_unicode_spaces() {
     let root = tempfile_dir("ts-object-methods");
     fs::write(root.join("client.ts"), "export const client = {\n  fetchUsers() { return [] },\n  saveUser: (id: string) => id,\n};\nfetch('/api/'\u{00a0}+\u{feff}'users');\n").unwrap();

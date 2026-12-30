@@ -68,6 +68,115 @@ func main() {
 
 
 #[test]
+fn gin_inline_group_chains_resolve_routes_on_bound_routers() {
+    let root = tempfile_dir("gin-inline-group-chains");
+    fs::write(
+        root.join("routes.go"),
+        r#"package routes
+import "github.com/gin-gonic/gin"
+func configure(r *gin.Engine) {
+    r.Group("/api", wrap(middleware)).
+        Group(`/v1`).
+        GET("/items/:id", authorize, handlers.Show)
+    r.Group("/api").Handle("POST", "/items", handlers.Create)
+    r.GET("/api/health", handlers.Health)
+    client.Group("/api").GET("/client", handlers.Show)
+    r.Group(dynamicPrefix).GET("/api/dynamic", handlers.Show)
+    // r.Group("/api").GET("/comment", handlers.Show)
+}
+"#,
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .args(["--find", "/api", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let routes: std::collections::BTreeSet<_> = body["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| {
+            (
+                route["method"].as_str().unwrap(),
+                route["path"].as_str().unwrap(),
+                route["line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        routes,
+        std::collections::BTreeSet::from([
+            ("GET", "/api/health", 8),
+            ("GET", "/api/v1/items/:id", 4),
+            ("POST", "/api/items", 7),
+        ]),
+        "{body}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn chi_inline_route_chains_keep_callback_and_mounted_prefixes() {
+    let root = tempfile_dir("chi-inline-route-chains");
+    fs::write(
+        root.join("routes.go"),
+        r#"package routes
+import "github.com/go-chi/chi/v5"
+func configure(r chi.Router) {
+    r.Route("/api", func(api chi.Router) {
+        api.With(auth).Group(func(group chi.Router) {
+            group.Get("/inside", show)
+        }).Route("/v1", func(v1 chi.Router) {
+            v1.Post("/inside", create)
+        }).Get("/items", show)
+    }).With(auth).Get("/outside", show)
+    r.With(auth).With(log).Get("/api-plain", show)
+    r.Route(runtimePrefix, func(_ chi.Router) {}).Get("/api-unresolved", show)
+    client.Group(nil).Get("/api-client", show)
+    mounted := r.Route("/api-assigned", func(_ chi.Router) {})
+    mounted.Get("/items", show)
+}
+"#,
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .args(["--find", "/api", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let routes: std::collections::BTreeSet<_> = body["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| {
+            (
+                route["method"].as_str().unwrap(),
+                route["path"].as_str().unwrap(),
+                route["line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        routes,
+        std::collections::BTreeSet::from([
+            ("GET", "/api-plain", 11),
+            ("GET", "/api-assigned/items", 15),
+            ("GET", "/api/inside", 6),
+            ("GET", "/api/outside", 4),
+            ("GET", "/api/v1/items", 5),
+            ("POST", "/api/v1/inside", 8),
+        ]),
+        "{body}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn rust_language_support_end_to_end() {
     let tmp = tempfile_dir("rust-lang-e2e");
     fs::create_dir_all(tmp.join("src")).unwrap();
@@ -547,6 +656,61 @@ class WindowsController {
     fs::remove_dir_all(root).unwrap();
 }
 
+
+#[test]
+fn spring_webflux_java_nest_uses_literal_path_predicates_and_keeps_scope() {
+    let root = tempfile_dir("spring-webflux-nest");
+    fs::write(
+        root.join("Routes.java"),
+        r#"import static org.springframework.web.reactive.function.server.RequestPredicates.*;
+import static org.springframework.web.reactive.function.server.RouterFunctions.*;
+import org.springframework.web.reactive.function.server.RequestPredicates;
+import org.springframework.web.reactive.function.server.RouterFunction;
+
+class Routes {
+    RouterFunction<?> routes() {
+        return nest(path("/api"), route(GET("/health"), this::handle)
+            .and(nest(RequestPredicates.path /* กลุ่ม */ (
+                "/users").and(accept(APPLICATION_JSON)),
+                route(GET("/{id}"), this::handle)
+                    .andRoute(POST(""), this::handle))))
+            .andRoute(GET("/api-outside"), this::handle);
+    }
+}
+"#,
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .current_dir(&root)
+        .args(["--find", "/api", "--kind", "route", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let routes: std::collections::BTreeSet<_> = body["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| {
+            (
+                route["method"].as_str().unwrap(),
+                route["path"].as_str().unwrap(),
+                route["line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        routes,
+        std::collections::BTreeSet::from([
+            ("GET", "/api/health", 8),
+            ("GET", "/api/users/{id}", 11),
+            ("GET", "/api-outside", 13),
+            ("POST", "/api/users", 12),
+        ]),
+        "{body}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
 
 #[test]
 fn spring_exchange_requires_a_server_binding_for_wiring() {

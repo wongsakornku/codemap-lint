@@ -1,3 +1,5 @@
+use ast_grep_core::matcher::KindMatcher;
+use ast_grep_core::tree_sitter::LanguageExt;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -6,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 use crate::cache::FileCache;
 use crate::constants::HTTP_VERBS;
 use crate::discovery::rel_path;
+use crate::frameworks::ast_grep::AstGrepLanguage;
 use crate::frameworks::common::{join_url_prefix, normalize_api_path, posix_dirname, route_service_for};
 use crate::models::{DiscoveredFiles, GoCall, LayerFacts, Location, ProjectConfig, RouteDef};
 use crate::parsers::go_lang::{is_go_identifier, GoSource};
@@ -68,6 +71,86 @@ fn router_types(framework: &str) -> &'static [&'static str] {
 
 fn is_http_verb(method: &str) -> bool {
     HTTP_VERBS.contains(&method) || method == "CONNECT" || method == "TRACE"
+}
+
+fn inline_route_methods(source: &str, go: &GoSource, has_chi: bool) -> HashMap<usize, usize> {
+    // The token scan already handles stand-alone calls and assignments.
+    if !(source.contains("Group") || has_chi && source.contains("Route"))
+        || !go.tokens.iter().enumerate().any(|(i, token)| {
+            (token.text == "Group" || has_chi && token.text == "Route")
+                && go.text_before(i, 1) == "."
+                && go
+                    .closes
+                    .get(&(i + 1))
+                    .is_some_and(|close| go.text(close + 1) == ".")
+        })
+    {
+        return HashMap::new();
+    }
+
+    static CALL: OnceLock<KindMatcher> = OnceLock::new();
+    let language = AstGrepLanguage(tree_sitter_go::LANGUAGE.into());
+    let matcher = CALL.get_or_init(|| {
+        KindMatcher::try_new("call_expression", language.clone()).expect("valid Go call kind")
+    });
+    let ast = language.ast_grep(source);
+    let calls: Vec<_> = ast
+        .root()
+        .find_all(matcher)
+        .filter_map(|call| {
+            let callee = call.field("function")?;
+            let method = callee.field("field")?;
+            let name = method.text();
+            let route_method = is_http_verb(&name)
+                || matches!(name.as_ref(), "Any" | "Handle")
+                || has_chi
+                    && (is_http_verb(&name.to_ascii_uppercase())
+                        || matches!(
+                            name.as_ref(),
+                            "HandleFunc" | "Method" | "MethodFunc" | "Group" | "Route" | "Mount"
+                        ));
+            if !route_method {
+                return None;
+            }
+            let mut receiver = callee.field("operand")?;
+            if receiver.kind() != "call_expression" {
+                return None;
+            }
+            let mut has_scope = false;
+            while receiver.kind() == "call_expression" {
+                let step = receiver.field("function")?;
+                match step.field("field")?.text().as_ref() {
+                    "Group" => has_scope = true,
+                    "Route" if has_chi => has_scope = true,
+                    "With" if has_chi => {}
+                    _ => return None,
+                }
+                receiver = step.field("operand")?;
+            }
+            (has_scope && receiver.kind() == "identifier")
+                .then(|| (receiver.range().start, method.range().start))
+        })
+        .collect();
+    if calls.is_empty() {
+        return HashMap::new();
+    }
+    let wanted: HashSet<_> = calls
+        .iter()
+        .flat_map(|&(receiver, method)| [receiver, method])
+        .collect();
+    let positions: HashMap<_, _> = GoSource::token_offsets(source)
+        .enumerate()
+        .filter_map(|(index, offset)| wanted.contains(&offset).then_some((offset, index)))
+        .collect();
+    let mut methods = HashMap::new();
+    for (receiver, method) in calls {
+        if let (Some(&receiver), Some(&method)) = (positions.get(&receiver), positions.get(&method)) {
+            // A scope-setting call can itself be the receiver of a later call.
+            let last = methods.entry(receiver).or_insert(method);
+            *last = (*last).max(method);
+        }
+    }
+    methods
 }
 
 fn title_case(upper: &str) -> String {
@@ -495,6 +578,10 @@ impl GoWebFile {
     }
 
     fn value(&mut self, start: usize) -> (Option<Binding>, usize) {
+        self.value_before(start, usize::MAX)
+    }
+
+    fn value_before(&mut self, start: usize, stop: usize) -> (Option<Binding>, usize) {
         let index = start + usize::from(self.go.text(start) == "&");
         let word = self.go.text(index).to_string();
         if !is_go_identifier(&word) {
@@ -553,7 +640,11 @@ impl GoWebFile {
             next_index = self.go.closes[&next_index] + 1;
         }
 
-        while value.is_some() && self.go.text(next_index) == "." && self.go.text(next_index + 2) == "(" {
+        while next_index < stop
+            && value.is_some()
+            && self.go.text(next_index) == "."
+            && self.go.text(next_index + 2) == "("
+        {
             let method = self.go.text(next_index + 1).to_string();
             let opening = next_index + 2;
             if !self.go.closes.contains_key(&opening) {
@@ -565,6 +656,12 @@ impl GoWebFile {
                         &GoFunction { package: resource.package, name: format!("{}.{}", resource.name, method) },
                         next_index,
                     );
+                }
+                Some(Binding::Router(router))
+                    if router.framework == "chi" && matches!(method.as_str(), "Group" | "Route") =>
+                {
+                    let args = self.go.parts(opening);
+                    value = self.chi_scope(router, &method, &args).map(Binding::Router);
                 }
                 Some(Binding::Router(router)) if method == "Group" => {
                     let args = self.go.parts(opening);
@@ -624,7 +721,12 @@ impl GoWebFile {
         }
     }
 
-    fn collect(&mut self, returns: Arc<HashMap<GoFunction, ReturnKind>>, fields: Option<Arc<FieldTypes>>) {
+    fn collect(
+        &mut self,
+        returns: Arc<HashMap<GoFunction, ReturnKind>>,
+        fields: Option<Arc<FieldTypes>>,
+        inline_methods: &HashMap<usize, usize>,
+    ) {
         self.returns = returns;
         self.fields = fields;
         let n = self.go.tokens.len();
@@ -696,7 +798,19 @@ impl GoWebFile {
                     router = Some(self.new_router(i, "http"));
                 }
                 if let Some(router) = router && self.go.text(i + 1) == "." {
-                    self.call(router, i + 2, self.go.tokens[i].line);
+                    let line = self.go.tokens[i].line;
+                    if matches!(router.framework.as_str(), "gin" | "chi")
+                        && let Some(&method) = inline_methods.get(&i)
+                    {
+                        let selector = method - 1;
+                        if let (Some(Binding::Router(group)), end) = self.value_before(i, selector)
+                            && end == selector
+                        {
+                            self.call(group, method, line);
+                        }
+                    } else {
+                        self.call(router, i + 2, line);
+                    }
                 } else if is_huma_import && self.go.text(i + 1) == "." {
                     let member = self.go.text(i + 2).to_string();
                     let mut open = i + 3;
@@ -777,6 +891,32 @@ impl GoWebFile {
         String::new()
     }
 
+    fn chi_scope(
+        &mut self,
+        mut router: Router,
+        method: &str,
+        args: &[(usize, usize)],
+    ) -> Option<Router> {
+        let callback = if method == "Route" {
+            let &(start, end) = args.first()?;
+            router.prefix = join_url_prefix(&router.prefix, &self.go.string(start, end)?);
+            args.get(1)?
+        } else {
+            args.first()?
+        };
+        let (start, _) = *callback;
+        if self.go.text(start) == "func"
+            && let Some((parameters, body)) = self.signature(start)
+        {
+            let receiver = self.go.text(parameters + 1).to_string();
+            self.parameters.insert(
+                body,
+                HashMap::from([(receiver, Some(Binding::Router(router.clone())))]),
+            );
+        }
+        Some(router)
+    }
+
     fn call(&mut self, router: Router, method_index: usize, line: usize) {
         let method = self.go.text(method_index).to_string();
         let opening = method_index + 1;
@@ -800,24 +940,7 @@ impl GoWebFile {
         }
         let framework = router.framework.clone();
         if framework == "chi" && (method == "Route" || method == "Group") {
-            let path = if method == "Route" { self.go.string(args[0].0, args[0].1) } else { Some(String::new()) };
-            let handler_index = if method == "Route" { 1 } else { 0 };
-            if path.is_some() && args.len() > handler_index {
-                let func = args[handler_index].0;
-                if self.go.text(func) == "func"
-                    && let Some((parameters, body)) = self.signature(func) {
-                        let callback_receiver = self.go.text(parameters + 1).to_string();
-                        let mut bindings = HashMap::new();
-                        bindings.insert(
-                            callback_receiver,
-                            Some(Binding::Router(Router {
-                                prefix: join_url_prefix(&router.prefix, path.as_deref().unwrap_or("")),
-                                ..router.clone()
-                            })),
-                        );
-                        self.parameters.insert(body, bindings);
-                    }
-            }
+            self.chi_scope(router, &method, &args);
             return;
         }
 
@@ -1056,12 +1179,20 @@ impl GoWebAdapter {
             .filter(|(_, kind)| matches!(kind, ReturnKind::Framework(_)))
             .filter_map(|(func, _)| func.name.rsplit('.').next())
             .collect();
-        for module in &mut modules {
+        let frameworks = || modules.iter().flat_map(|module| module.imports.values());
+        let has_gin = frameworks().any(|framework| framework == "gin");
+        let has_chi = frameworks().any(|framework| framework == "chi");
+        for (fp, module) in files.go_files.iter().zip(&mut modules) {
             if !trace && module.imports.is_empty() && (factory_names.is_empty()
                 || !module.go.tokens.iter().any(|t| factory_names.contains(t.text.as_str()))) {
                 continue;
             }
-            module.collect(returns.clone(), fields.clone());
+            let inline_methods = if has_gin || has_chi {
+                inline_route_methods(cache.text_ref(fp), &module.go, has_chi)
+            } else {
+                HashMap::new()
+            };
+            module.collect(returns.clone(), fields.clone(), &inline_methods);
             facts.go_calls.append(&mut module.calls);
             owners.extend(module.routers.keys().cloned());
             routes.extend(module.routes.clone());

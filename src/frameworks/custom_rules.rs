@@ -1,6 +1,4 @@
 use regex::Regex;
-use serde::Deserialize;
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -8,47 +6,19 @@ use crate::cache::FileCache;
 use crate::discovery::rel_path;
 use crate::frameworks::common::{join_route_path, normalize_api_path, route_service_for};
 use crate::models::{ConfidenceLevel, DiscoveredFiles, LayerFacts, ProjectConfig, RouteDef, RouteRule};
-use crate::parsers::js_source::{JsSource, is_identifier};
-
-const DEFAULT_RULES_TOML: &str = include_str!("default_route_rules.toml");
-
-#[derive(Deserialize)]
-struct RulePack {
-    #[serde(default)]
-    route_rules: Vec<RouteRule>,
-}
+use crate::frameworks::js_route_rules;
 
 struct CompiledRule {
     rule: RouteRule,
     regex: Regex,
-    koa_module: Option<&'static str>,
 }
 
-fn default_compiled_rules() -> &'static [CompiledRule] {
-    static RULES: OnceLock<Vec<CompiledRule>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        let pack: RulePack = toml::from_str(DEFAULT_RULES_TOML).unwrap_or(RulePack {
-            route_rules: Vec::new(),
-        });
-        compile_rules(&pack.route_rules, true)
-    })
-}
-
-fn compile_rules(rules: &[RouteRule], builtin: bool) -> Vec<CompiledRule> {
+fn compile_rules(rules: &[RouteRule]) -> Vec<CompiledRule> {
     rules
         .iter()
-        .filter_map(|r| {
-            let regex = Regex::new(&r.pattern).ok()?;
-            let koa_module = match (builtin, r.name.as_str()) {
-                (true, "koa-router") => Some("@koa/router"),
-                (true, "koa-router-legacy") => Some("koa-router"),
-                _ => None,
-            };
-            Some(CompiledRule {
-                rule: r.clone(),
-                regex,
-                koa_module,
-            })
+        .filter_map(|rule| {
+            let regex = Regex::new(&rule.pattern).ok()?;
+            Some(CompiledRule { rule: rule.clone(), regex })
         })
         .collect()
 }
@@ -78,58 +48,6 @@ fn quoted_methods_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"["']([A-Za-z]+)["']"#).unwrap())
 }
 
-fn koa_receiver_positions(js: &JsSource, module: &str) -> HashSet<(usize, usize)> {
-    let constructors: HashSet<_> = js
-        .bindings(false)
-        .into_iter()
-        .filter(|binding| binding.module == module)
-        .map(|binding| binding.local)
-        .collect();
-    let mut receivers = HashSet::new();
-    for (index, token) in js.tokens.iter().enumerate() {
-        if !matches!(token.text.as_str(), "const" | "let" | "var")
-            || !is_identifier(js.text(index + 1))
-        {
-            continue;
-        }
-        let mut assign = index + 2;
-        if js.text(assign) == ":" {
-            while js.tokens.get(assign).is_some_and(|t| t.line == token.line)
-                && !matches!(js.text(assign), "=" | ";")
-            {
-                assign += 1;
-            }
-        }
-        if js.text(assign) != "=" {
-            continue;
-        }
-        let constructor = assign + 1 + usize::from(js.text(assign + 1) == "new");
-        let mut after_ctor = constructor + 1;
-        if js.text(after_ctor) == "<" {
-            let mut depth = 1i32;
-            while depth != 0 && !matches!(js.text(after_ctor + 1), "" | ";") {
-                after_ctor += 1;
-                depth += (js.text(after_ctor) == "<") as i32 - (js.text(after_ctor) == ">") as i32;
-            }
-            after_ctor += 1;
-        }
-        if constructors.contains(js.text(constructor))
-            && (js.text(after_ctor) == "("
-                || js.words_are(after_ctor, after_ctor + 3, &[".", "default", "("]))
-        {
-            receivers.insert(js.text(index + 1));
-        }
-    }
-    js.tokens
-        .iter()
-        .enumerate()
-        .filter(|(index, token)| {
-            receivers.contains(token.text.as_str()) && js.text(index + 1) == "."
-        })
-        .map(|(_, token)| (token.line, token.column))
-        .collect()
-}
-
 fn scan_file_with_rules(
     text: &str,
     rel: &str,
@@ -137,27 +55,15 @@ fn scan_file_with_rules(
     rules: &[&CompiledRule],
     out: &mut Vec<RouteDef>,
 ) {
+    if rules.is_empty() {
+        return;
+    }
     let newlines: Vec<usize> = text.match_indices('\n').map(|(i, _)| i).collect();
-    let mut js = None;
     for compiled in rules {
         if !compiled.rule.hint.is_empty() && !text.contains(&compiled.rule.hint) {
             continue;
         }
-        let koa_positions = compiled.koa_module.map(|module| {
-            koa_receiver_positions(js.get_or_insert_with(|| JsSource::new(text)), module)
-        });
-        if koa_positions.as_ref().is_some_and(HashSet::is_empty) {
-            continue;
-        }
         for caps in compiled.regex.captures_iter(text) {
-            if let Some(positions) = &koa_positions {
-                let Some(receiver) = caps.name("receiver") else { continue };
-                let line_index = newlines.partition_point(|&offset| offset < receiver.start());
-                let line_start = if line_index == 0 { 0 } else { newlines[line_index - 1] + 1 };
-                if !positions.contains(&(line_index + 1, receiver.start() - line_start)) {
-                    continue;
-                }
-            }
             let Some(path_m) = caps.name("path") else {
                 continue;
             };
@@ -234,20 +140,22 @@ impl CustomRulesAdapter {
         config: &ProjectConfig,
     ) -> LayerFacts {
         let mut facts = LayerFacts::default();
-        let user_compiled = compile_rules(&config.route_rules, false);
-        let defaults = default_compiled_rules();
+        let user_compiled = compile_rules(&config.route_rules);
         for fp in candidate_files(files) {
-            let matching: Vec<&CompiledRule> = defaults
+            let language = js_route_rules::language(fp);
+            let matching: Vec<&CompiledRule> = user_compiled
                 .iter()
-                .chain(user_compiled.iter())
                 .filter(|c| file_matches_rule(fp, &c.rule))
                 .collect();
-            if matching.is_empty() {
+            if language.is_none() && matching.is_empty() {
                 continue;
             }
             let text = cache.text_ref(fp);
             let rel = rel_path(fp, root);
             let svc = route_service_for(&rel, config);
+            if let Some(lang) = language {
+                js_route_rules::scan(lang, text, &rel, &svc, &mut facts.routes);
+            }
             scan_file_with_rules(text, &rel, &svc, &matching, &mut facts.routes);
         }
         facts
@@ -259,18 +167,24 @@ fn has_route_match<'a>(
     cache: &mut FileCache,
     rules: &[RouteRule],
 ) -> bool {
-    let configured = compile_rules(rules, false);
+    let configured = compile_rules(rules);
     paths.any(|fp| {
-        let relevant: Vec<_> = default_compiled_rules()
+        let language = js_route_rules::language(fp);
+        let relevant: Vec<_> = configured
             .iter()
-            .chain(&configured)
             .filter(|rule| file_matches_rule(fp, &rule.rule))
             .collect();
-        if relevant.is_empty() {
+        if language.is_none() && relevant.is_empty() {
             return false;
         }
         let mut routes = Vec::new();
-        scan_file_with_rules(cache.text_ref(fp), "", "", &relevant, &mut routes);
+        let text = cache.text_ref(fp);
+        if let Some(lang) = language {
+            js_route_rules::scan(lang, text, "", "", &mut routes);
+        }
+        if routes.is_empty() {
+            scan_file_with_rules(text, "", "", &relevant, &mut routes);
+        }
         !routes.is_empty()
     })
 }
@@ -280,17 +194,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_rules_parse_and_have_path_group() {
-        let pack: RulePack = toml::from_str(DEFAULT_RULES_TOML).expect("valid default_route_rules.toml");
-        assert!(!pack.route_rules.is_empty());
-        for rule in &pack.route_rules {
-            let re = Regex::new(&rule.pattern).unwrap_or_else(|e| panic!("{}: {e}", rule.name));
-            assert!(re.capture_names().any(|n| n == Some("path")), "missing (?P<path>...) in {}", rule.name);
-        }
-    }
-
-    #[test]
-    fn gorilla_mux_multi_method_and_elysia_hint_case() {
+    fn gorilla_mux_multi_method() {
         let custom = compile_rules(
             &[RouteRule {
                 name: "multi-method".to_string(),
@@ -300,7 +204,6 @@ mod tests {
                 prefix: String::new(),
                 hint: "mux".to_string(),
             }],
-            false,
         );
         let go_rules: Vec<&CompiledRule> = custom.iter().collect();
         let mut routes = Vec::new();
@@ -313,17 +216,5 @@ mod tests {
         );
         let methods: Vec<&str> = routes.iter().map(|r| r.method.as_str()).collect();
         assert_eq!(methods, vec!["GET", "POST"]);
-
-        let defaults = default_compiled_rules();
-        let elysia_rules: Vec<&CompiledRule> = defaults.iter().filter(|c| c.rule.name == "elysia").collect();
-        let mut phantom = Vec::new();
-        scan_file_with_rules(
-            "// migrate to elysia later\naxios.get('/api/users')\n",
-            "client.ts",
-            "",
-            &elysia_rules,
-            &mut phantom,
-        );
-        assert!(phantom.is_empty(), "{phantom:?}");
     }
 }
