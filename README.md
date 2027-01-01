@@ -9,44 +9,52 @@
 
 **Catch broken frontend↔backend wiring before it ships.**
 
-A zero-build, millisecond Rust verifier for polyglot REST, HTMX, templates, env vars, and `AGENTS.md` — built for CI pipelines and AI coding agent hooks.
+A zero-build, millisecond Rust verifier for polyglot REST, HTMX, templates, env vars, and `AGENTS.md` — built for CI gates and AI coding agent hooks.
+
+- **Millisecond speed:** Single native Rust binary, zero project build, no precomputed index required.
+- **Catches what LSPs miss:** String-based links across languages (`HTML/HTMX ↔ Python/Go/Java/Node/Rust`), env keys, and stale docs.
+- **Agent-first output:** Compact by default (`OK` / single-line `[TAG]`) to keep context windows lean, with `--full` when you need detail.
+
+---
 
 ## Quick Start
 
-Run `codemap-lint` from your repo root with zero config, no project build, and no precomputed index:
+Run from your repo root with zero config:
 
 ```bash
-# Homebrew (macOS / Linux — also installs short command: cmlint)
+# Homebrew (macOS / Linux — also installs short alias: cmlint)
 brew install wongsakornku/tap/codemap-lint
 
-# Python / uv (published on PyPI — zero Python runtime dependencies)
+# Python / uv (zero runtime dependencies)
 uvx codemap-lint --check
 
-# Also available via pip / pipx
-python -m pip install codemap-lint
+# pip / pipx
+pip install codemap-lint
 # or: pipx install codemap-lint
 ```
 
-Ecosystem-native distribution channels (`npx`, `cargo binstall`, standalone release binaries, and the official GitHub Action) are tracked in the release pipeline and docs. `codemap-lint` itself is a single native Rust binary with zero runtime dependencies and includes a built-in stdio MCP server (`codemap-lint mcp`). See [Installation Notes](docs/cli-reference.md#installation-notes) for local builds from source.
+Includes a built-in stdio MCP server (`codemap-lint mcp`). For source builds and upcoming `npx` / `cargo binstall` / GitHub Action channels, see [Installation Notes](docs/cli-reference.md#installation-notes).
 
-## Did my change break any wiring?
+## What It Catches
 
-### 1. Catch 404s and HTTP method mismatches (`--check`)
+### 1. 404s & HTTP method mismatches (`--check`)
 
-FastAPI registers `POST /api/orders`. The button in *templates/orders.html* sends `GET`.
+FastAPI registers `POST /api/orders`, while `templates/orders.html` sends `GET`:
 
 ```html
 <button hx-get="/api/orders">Create order</button>
 ```
 
-`codemap-lint --check -q` reports the call site below and exits with status 1.
+```bash
+codemap-lint --check -q
+```
 
 ```text
 FAIL (1 issue, 22ms)
 [HTML->API] templates/orders.html:1 GET /api/orders (allowed: POST)
 ```
 
-Change the button to `hx-post` and rerun the check. The example now exits with status 0.
+Switch `hx-get` to `hx-post` and rerun — exits with status 0:
 
 ```text
 OK (2 files, 0 issues, 21ms)
@@ -55,7 +63,7 @@ OK (2 files, 0 issues, 21ms)
 <details>
 <summary>Reproduce the example</summary>
 
-In an empty directory, save the HTML above as *templates/orders.html* and the Python below as *app.py*. Run the check from that directory. The linter reads both files directly, so you can try this without installing FastAPI or starting a server.
+Save the HTML above as `templates/orders.html` and the Python below as `app.py` in an empty directory, then run `codemap-lint --check -q`. No FastAPI installation or running server needed.
 
 ```python
 from fastapi import FastAPI
@@ -70,15 +78,15 @@ def create_order():
 
 </details>
 
-### 2. Gate Pull Requests on cross-layer drift (`--diff --strict`)
+### 2. Cross-layer PR drift (`--diff --strict`)
 
-Start with the working FastAPI + HTMX example above. In the next commit, change the route from `POST` to `GET` while the button still sends `POST`.
+Change the route in `app.py` from `POST` to `GET` without updating the template:
 
 ```bash
 codemap-lint --diff HEAD~1 --strict
 ```
 
-The diff report shows the changed route and the affected template, even though only the Python file changed.
+Even though only the Python file changed, `codemap-lint` flags the broken caller in HTML and exits `1`:
 
 ```text
 [changed_files]
@@ -90,28 +98,26 @@ The diff report shows the changed route and the affected template, even though o
 Coverage: complete
 ```
 
-`--strict` exits with status 1 for this wiring error. In CI, pass the PR base ref to check the PR's changes.
+### 3. Stale `AGENTS.md` / `CLAUDE.md` references (`--check-docs`)
 
-### 3. Catch stale `AGENTS.md` / `CLAUDE.md` references (`--check-docs`)
-
-Verify that file paths, symbols, routes, and DOM IDs cited in your agent instructions and documentation still exist in the codebase.
+Verify that file paths, symbols, routes, and DOM IDs cited in your agent instructions still exist:
 
 ```bash
 codemap-lint --check-docs
 ```
 
-## AI Coding Agent Hooks & CI
+## AI Agent Hooks & CI
 
 ### AI Agent Post-Edit Hook
 
-Prefer a deterministic CLI hook (zero MCP schema overhead) over heavy MCP tool lists. Copy this snippet into `AGENTS.md` or `CLAUDE.md`:
+Prefer a deterministic CLI hook (zero MCP schema overhead) over heavy tool lists. Add this to `AGENTS.md` or `CLAUDE.md`:
 
 ```markdown
 After editing API routes, configuration, frontend requests, or UI hooks, run `codemap-lint --diff HEAD --check -q`.
 If scan coverage is partial or no routes were detected, verify the affected wiring in source or tests.
 ```
 
-See [AI Agent Templates](docs/agent-templates.md) for navigation and documentation check snippets.
+More snippets in [AI Agent Templates](docs/agent-templates.md).
 
 ### GitHub Actions (CI)
 
@@ -123,9 +129,9 @@ See [AI Agent Templates](docs/agent-templates.md) for navigation and documentati
     uvx codemap-lint --check-docs
 ```
 
-## Code Navigation (`--find`, `--trace`, `--outline`)
+## Fast Navigation (`--find`, `--trace`, `--outline`)
 
-When you need to locate a route definition or follow a cross-layer call chain without booting the app:
+Locate a route or trace a backend-only call chain without booting the app:
 
 ```bash
 codemap-lint --find /api/orders --kind route
@@ -135,8 +141,6 @@ codemap-lint --find /api/orders --kind route
 [routes]
   POST /api/orders -> app.py:6 (create_order) [match: literal]
 ```
-
-Follow a backend-only Go endpoint from route registration through handler, service, and store:
 
 ```bash
 codemap-lint --trace /api/orders --depth 3
@@ -151,53 +155,54 @@ codemap-lint --trace /api/orders --depth 3
         OrderStore.FindAll via calls -> store.go:5
 ```
 
-## When to use it
+## When to Use It
 
 `codemap-lint` shines in **server-rendered, hypermedia, and polyglot REST** repos where string-based wiring slips past compilers and LSPs — FastAPI/Django/Flask + HTMX/Jinja2/JS, Go + templ/HTMX, Spring Boot + Thymeleaf, and Node/Next.js/Rust services without end-to-end codegen.
 
-If your project is a pure TypeScript monorepo with end-to-end tRPC, GraphQL, or OpenAPI codegen, your type system already covers most API request/route checks. `codemap-lint` is not a replacement for compile-time schemas, though it can still catch drift outside that contract (raw `fetch` calls, webhooks, env/config reads, and stale agent instructions).
+If you're in a pure TypeScript monorepo with end-to-end tRPC, GraphQL, or OpenAPI codegen, your type system already covers most API checks. Even there, `codemap-lint` still catches drift outside the schema (raw `fetch` calls, webhooks, env/config reads, and stale agent instructions).
 
-## Supported Ecosystems & Secondary Capabilities
+## Supported Ecosystems
 
-- **Python:** FastAPI, Flask, Django, Django Ninja, HTML/Jinja2, Vanilla JS, and Python 3.12+ AST syntax (`type` aliases, `match`, `except*`)
-- **Go:** Gin, Echo, Chi, Fiber, Gorilla Mux (subrouters, multiline closures, fluent builders), Huma, Go 1.22+ `net/http`, `templ`/HTML templates
-- **Java / Kotlin:** Spring Boot, Spring WebFlux, Spring HTTP interfaces (`@HttpExchange` / `@GetExchange`), Thymeleaf, JSP, `@Value` / `@ConfigurationProperties`, Java records/text blocks, and Kotlin raw strings
-- **Node.js & Frontend:** Express, Fastify, Hono, Koa, Elysia, Vite middleware/proxy, TanStack Start, SvelteKit, tRPC, Next.js App & Pages APIs, Vue inline `<script>`, and `oxc_parser`-backed JS/TS outlines, env reads, and adapter detection
-- **Rust:** Axum, Actix-web, and Rocket routes, outlines, symbol search, call-graph traces, env var reads, and inline SQL
-- **HTMX / HTML / CSS:** Root-relative request checks in HTML, Go templates, and `templ`; `#id` indexing/outlines; inline `<script>` call-graph traces
-- **Config & Env:** `.env.example`, `application.properties`, `application.yml`, non-minified `.json`, `*.sh`
-- **Secondary capabilities:** SQL statement inventory (`--sql`), Robot Framework test/keyword outlines & RequestsLibrary route links, MCP tool/resource extraction, declarative custom `route_rules` in `.codemap.toml`, manifest compatibility checks (`--doctor`), and built-in stdio MCP server (`codemap-lint mcp`)
+| Layer | Frameworks & Formats |
+| --- | --- |
+| **Python** | FastAPI, Flask, Django, Django Ninja, Jinja2, Vanilla JS, Python 3.12+ AST (`type`, `match`, `except*`) |
+| **Go** | Gin, Echo, Chi, Fiber, Gorilla Mux, Huma, Go 1.22+ `net/http`, `templ`/HTML templates |
+| **Java / Kotlin** | Spring Boot, WebFlux, `@HttpExchange`/`@GetExchange`, Thymeleaf, JSP, `@Value`/`@ConfigurationProperties`, records/text blocks |
+| **Node / Frontend** | Express, Fastify, Hono, Koa, Elysia, Vite proxy, TanStack Start, SvelteKit, tRPC, Next.js App/Pages, Vue inline `<script>`, `oxc_parser` JS/TS outlines |
+| **Rust** | Axum, Actix-web, Rocket routes, outlines, call-graph traces, env reads, inline SQL |
+| **HTML / HTMX / CSS** | Root-relative requests in HTML/Go templates/`templ`, `#id` & class selector outlines, inline `<script>` traces |
+| **Config & Env** | `.env.example`, `application.properties`, `application.yml`, non-minified `.json`, `*.sh` |
 
-See [Supported Stacks](docs/supported-stacks.md) for framework-specific behavior and examples.
+Also included: SQL inventory (`--sql`), Robot Framework outlines & RequestsLibrary links, MCP tool/resource extraction, custom `route_rules` in `.codemap.toml`, `--doctor` compatibility checks, and stdio MCP server (`codemap-lint mcp`). See [Supported Stacks](docs/supported-stacks.md) for details.
 
 ## Key Commands
 
-| Command | Use it to |
+| Command | Purpose |
 | --- | --- |
 | `--check` | Verify frontend↔backend routes, HTTP methods, DOM IDs, handlers, and env/config reads. |
-| `--diff HEAD~1 --strict` | Map git changes to affected routes and callers, and fail on scoped wiring errors. |
+| `--diff HEAD~1 --strict` | Map git changes to affected routes/callers and fail on scoped wiring errors. |
 | `--check-docs` | Find stale references in `AGENTS.md`, `CLAUDE.md`, and project docs. |
-| `--find /api/orders` | Find route definitions and references across layers (optional repeatable `--path <dir>` scoping). |
-| `--trace /api/orders --direction both` | Follow static connections around an endpoint. |
-| `--outline <path>` | See structural signatures and cross-layer hooks before opening a file or directory. |
+| `--find /api/orders` | Locate routes, symbols, callers, and `[css_selectors]` across layers (supports repeatable `--path <dir>`, reports hidden hits when `--kind` filters). |
+| `--trace /api/orders --direction both` | Follow static call chains around an endpoint (excludes unrelated `obj.method()` receivers in JS/TS and Python). |
+| `--outline <path>` | Inspect signatures with `:line` ranges, CSS selectors, and cross-layer hooks (auto-summarizes large directories). |
 | `--sql orders` | Inventory matching SQL in migrations and source strings. |
-| `mcp` | Run the built-in stdio MCP server exposing analysis tools over JSON-RPC. |
+| `mcp` | Run the built-in stdio MCP server over JSON-RPC. |
 
-Add `--full` to `--outline` for line ranges or to `--check` for coverage and informational findings. See the [CLI Reference](docs/cli-reference.md) for flags, JSON output, coverage, and benchmarks.
+Pass `--full` to `--outline` (full directory details) or `--check` (coverage & info findings). See [CLI Reference](docs/cli-reference.md) for all flags, JSON output, and benchmarks.
 
 ## Configuration
 
-`codemap-lint` works with zero config by auto-discovering your repo layout while respecting `.gitignore` (plus standard caches, `vendor/`, build outputs, worktrees, and minified bundles). For multi-service boundaries, `[external_api]`, HTTP wrappers, custom `route_rules`, or CI baselines, add `.codemap.toml` or `[tool.codemap]` in `pyproject.toml`—see [Configuration Reference](docs/configuration.md).
+Works with zero config while respecting `.gitignore` (plus standard caches, `vendor/`, build outputs, worktrees, and minified bundles). Scan commands refuse unsafe roots (`/`, home, users root) and multi-repo parent directories unless a project marker (`.git`, `.codemap.toml`, `pyproject.toml`) is present, with an unmarked-root safety cap (`CODEMAP_MAX_DISCOVER_FILES`, default `80000`). For multi-service boundaries, `[external_api]`, HTTP wrappers, custom `route_rules`, or CI baselines, add `.codemap.toml` or `[tool.codemap]` in `pyproject.toml`.
 
 ## Documentation
 
-- [CLI Reference](docs/cli-reference.md) — Flags, JSON output, `--parse-cache`, installation notes, and benchmarks
+- [CLI Reference](docs/cli-reference.md) — Flags, JSON output, `--parse-cache`, installation notes, benchmarks
 - [Supported Stacks](docs/supported-stacks.md) — Framework-specific extraction and wiring rules
-- [Configuration Reference](docs/configuration.md) — `.codemap.toml`, `[external_api]`, wrappers, and baselines
+- [Configuration Reference](docs/configuration.md) — `.codemap.toml`, `[external_api]`, wrappers, baselines
 - [AI Agent Templates](docs/agent-templates.md) — Snippets for `AGENTS.md` / `CLAUDE.md` / `.cursorrules`
-- [MCP Server Guide](docs/mcp.md) — Lean 5-tool and full 9-tool stdio MCP server setup for Claude Code, Cursor, Codex, and Antigravity
-- [CI & Stack Integrations](docs/integrations.md) — GitHub Actions (SARIF & PR summary) and starter templates for FastAPI/Django+HTMX, Go+templ+HTMX, and Spring Boot+Thymeleaf
-- [Benchmarks & OSS Audit](docs/benchmarks.md) — Reproducible latency, RSS, MCP schema footprint, catch-rate fixtures, and OSS audit scripts
+- [MCP Server Guide](docs/mcp.md) — Lean 5-tool & full 9-tool stdio MCP setup (Claude Code, Cursor, Codex, Antigravity)
+- [CI & Stack Integrations](docs/integrations.md) — GitHub Actions (SARIF & PR summary) and starter templates
+- [Benchmarks & OSS Audit](docs/benchmarks.md) — Latency, RSS, MCP schema footprint, catch-rate fixtures
 - [Extending Language & Framework Adapters](docs/extending-languages.md)
 
 ## License
