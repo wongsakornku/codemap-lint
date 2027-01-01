@@ -4,8 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::constants::{
-    has_ext, CONFIG_FILENAME, DEFAULT_API_PREFIXES, DEFAULT_MAX_FILE_BYTES, DEFAULT_OUTPUT_LIMIT,
-    JS_TS_EXTS, PYPROJECT_FILENAME,
+    CONFIG_FILENAME, DEFAULT_API_PREFIXES, DEFAULT_MAX_FILE_BYTES, DEFAULT_OUTPUT_LIMIT,
+    JS_TS_EXTS, PYPROJECT_FILENAME, has_ext,
 };
 use crate::models::{
     DocsConfig, DuplicateHelpersConfig, HttpWrapper, ProjectConfig, RouteRule, ServiceConfig,
@@ -14,8 +14,16 @@ use crate::models::{
 use crate::parsers::js_source::is_identifier;
 
 const TOP_KEYS: &[&str] = &[
-    "project", "settings", "services", "duplicate_helpers", "docs", "baseline", "external_api",
-    "output", "wrappers", "route_rules",
+    "project",
+    "settings",
+    "services",
+    "duplicate_helpers",
+    "docs",
+    "baseline",
+    "external_api",
+    "output",
+    "wrappers",
+    "route_rules",
 ];
 const ROUTE_RULE_KEYS: &[&str] = &["name", "extensions", "pattern", "method", "prefix", "hint"];
 const PROJECT_KEYS: &[&str] = &["exclude", "api_prefixes", "max_file_bytes"];
@@ -41,7 +49,9 @@ fn reject_unknown_keys<'a>(
     allowed: &[&str],
     scope: &str,
 ) -> Result<&'a toml::map::Map<String, toml::Value>, String> {
-    let table = section.as_table().ok_or_else(|| format!("{scope} must be a table"))?;
+    let table = section
+        .as_table()
+        .ok_or_else(|| format!("{scope} must be a table"))?;
     let mut unknown: Vec<_> = table
         .keys()
         .filter(|k| !allowed.contains(&k.as_str()))
@@ -90,10 +100,11 @@ fn merge_config_dicts(base: toml::Value, override_v: toml::Value) -> toml::Value
                     continue;
                 }
                 if let (Some(existing), true) = (b.get(&k).cloned(), v.is_table())
-                    && existing.is_table() {
-                        b.insert(k, merge_config_dicts(existing, v));
-                        continue;
-                    }
+                    && existing.is_table()
+                {
+                    b.insert(k, merge_config_dicts(existing, v));
+                    continue;
+                }
                 b.insert(k, v);
             }
             toml::Value::Table(b)
@@ -113,7 +124,7 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
         DEFAULT_API_PREFIXES.iter().map(|s| s.to_string()).collect(),
     );
     let max_file_bytes = match proj.get("max_file_bytes") {
-        Some(toml::Value::Integer(n)) if *n >= 0 => *n as u64,
+        Some(toml::Value::Integer(n)) if *n > 0 => *n as u64,
         _ => DEFAULT_MAX_FILE_BYTES,
     };
 
@@ -132,13 +143,14 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
         for (idx, svc) in arr.iter().enumerate() {
             let svc_tbl = reject_unknown_keys(svc, SERVICE_KEYS, &format!("services[{idx}]"))?;
             if let Some(toml::Value::String(name)) = svc_tbl.get("name")
-                && !name.is_empty() {
-                    services.push(ServiceConfig {
-                        name: name.clone(),
-                        route_files: str_tuple(svc_tbl.get("route_files"), Vec::new()),
-                        web_files: str_tuple(svc_tbl.get("web_files"), Vec::new()),
-                    });
-                }
+                && !name.is_empty()
+            {
+                services.push(ServiceConfig {
+                    name: name.clone(),
+                    route_files: str_tuple(svc_tbl.get("route_files"), Vec::new()),
+                    web_files: str_tuple(svc_tbl.get("web_files"), Vec::new()),
+                });
+            }
         }
     }
 
@@ -160,7 +172,10 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
                 toml::Value::Array(items) => {
                     dup_js.insert(
                         k.clone(),
-                        items.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect(),
+                        items
+                            .iter()
+                            .map(|x| x.as_str().unwrap_or("").to_string())
+                            .collect(),
                     );
                 }
                 _ => {}
@@ -178,17 +193,22 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
     };
     if !docs.history_patterns.is_empty() {
         let joined = docs.history_patterns.join("|");
-        Regex::new(&format!("(?i){joined}")).map_err(|e| format!("invalid docs.history_patterns regex: {e}"))?;
+        Regex::new(&format!("(?i){joined}"))
+            .map_err(|e| format!("invalid docs.history_patterns regex: {e}"))?;
     }
 
     let mut baseline = HashMap::new();
     if let Some(raw_base) = root.get("baseline") {
-        let tbl = raw_base.as_table().ok_or_else(|| "baseline must be a table".to_string())?;
+        let tbl = raw_base
+            .as_table()
+            .ok_or_else(|| "baseline must be a table".to_string())?;
         for (k, v) in tbl {
             if let Some(arr) = v.as_array() {
                 baseline.insert(
                     k.clone(),
-                    arr.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect::<HashSet<_>>(),
+                    arr.iter()
+                        .map(|x| x.as_str().unwrap_or("").to_string())
+                        .collect::<HashSet<_>>(),
                 );
             }
         }
@@ -196,19 +216,24 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
 
     let mut external_api = HashMap::new();
     if let Some(raw_ext) = root.get("external_api") {
-        let tbl = raw_ext
-            .as_table()
-            .ok_or_else(|| "external_api must be a table of request signatures and service names".to_string())?;
+        let tbl = raw_ext.as_table().ok_or_else(|| {
+            "external_api must be a table of request signatures and service names".to_string()
+        })?;
         for (signature, target) in tbl {
             let (method, space, path) = match signature.split_once(' ') {
                 Some((m, p)) => (m, true, p),
                 None => (signature.as_str(), false, signature.as_str()),
             };
             let target_s = target.as_str().unwrap_or("");
-            if (space && (method.is_empty() || !method.chars().all(|c| c.is_ascii_alphabetic()) || method != method.to_ascii_uppercase()))
+            if (space
+                && (method.is_empty()
+                    || !method.chars().all(|c| c.is_ascii_alphabetic())
+                    || method != method.to_ascii_uppercase()))
                 || !path.starts_with('/')
                 || path.starts_with("//")
-                || path.chars().any(|ch| ch.is_whitespace() || matches!(ch, '?' | '#' | '*'))
+                || path
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || matches!(ch, '?' | '#' | '*'))
                 || target_s.trim().is_empty()
             {
                 return Err("external_api entries must use an exact path or 'METHOD /path' and a service name".into());
@@ -218,7 +243,9 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
     }
 
     let output_limit = if let Some(output) = root.get("output") {
-        let tbl = output.as_table().ok_or_else(|| "output must be a table with an optional limit".to_string())?;
+        let tbl = output
+            .as_table()
+            .ok_or_else(|| "output must be a table with an optional limit".to_string())?;
         if tbl.keys().any(|k| k != "limit") {
             return Err("output must be a table with an optional limit".into());
         }
@@ -233,16 +260,24 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
 
     let mut http_wrappers = Vec::new();
     if let Some(wrappers) = root.get("wrappers") {
-        let tbl = wrappers.as_table().ok_or_else(|| "wrappers.http must be an array of tables".to_string())?;
+        let tbl = wrappers
+            .as_table()
+            .ok_or_else(|| "wrappers.http must be an array of tables".to_string())?;
         if tbl.keys().any(|k| k != "http") {
             return Err("wrappers.http must be an array of tables".into());
         }
-        let http = tbl.get("http").cloned().unwrap_or(toml::Value::Array(vec![]));
-        let arr = http.as_array().ok_or_else(|| "wrappers.http must be an array of tables".to_string())?;
+        let http = tbl
+            .get("http")
+            .cloned()
+            .unwrap_or(toml::Value::Array(vec![]));
+        let arr = http
+            .as_array()
+            .ok_or_else(|| "wrappers.http must be an array of tables".to_string())?;
         let mut seen = HashSet::new();
         for rule in arr {
             let rt = rule.as_table().ok_or_else(|| {
-                "each wrappers.http entry requires module, symbol, method_arg and path_arg".to_string()
+                "each wrappers.http entry requires module, symbol, method_arg and path_arg"
+                    .to_string()
             })?;
             let keys: HashSet<_> = rt.keys().cloned().collect();
             let expected: HashSet<_> = ["module", "symbol", "method_arg", "path_arg"]
@@ -250,24 +285,39 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
                 .map(str::to_string)
                 .collect();
             if keys != expected {
-                return Err("each wrappers.http entry requires module, symbol, method_arg and path_arg".into());
+                return Err(
+                    "each wrappers.http entry requires module, symbol, method_arg and path_arg"
+                        .into(),
+                );
             }
             let module = rt["module"].as_str().unwrap_or("").to_string();
             let symbol = rt["symbol"].as_str().unwrap_or("").to_string();
             if !is_identifier(&symbol) {
-                return Err("wrappers.http requires a project-relative module path and an exported symbol".into());
+                return Err(
+                    "wrappers.http requires a project-relative module path and an exported symbol"
+                        .into(),
+                );
             }
-            if module.starts_with('/') || module.contains("..") || module.contains('\\') || !has_ext(&module, JS_TS_EXTS) {
+            if module.starts_with('/')
+                || module.contains("..")
+                || module.contains('\\')
+                || !has_ext(&module, JS_TS_EXTS)
+            {
                 return Err("wrappers.http module must be a project-relative JS or TS file".into());
             }
             let method_arg = rt["method_arg"].as_integer().unwrap_or(-1);
             let path_arg = rt["path_arg"].as_integer().unwrap_or(-1);
             if method_arg < 0 || path_arg < 0 || method_arg == path_arg {
-                return Err("wrappers.http argument positions must be distinct non-negative integers".into());
+                return Err(
+                    "wrappers.http argument positions must be distinct non-negative integers"
+                        .into(),
+                );
             }
             let key = (module.clone(), symbol.clone());
             if !seen.insert(key) {
-                return Err(format!("duplicate wrappers.http entry for {module}:{symbol}"));
+                return Err(format!(
+                    "duplicate wrappers.http entry for {module}:{symbol}"
+                ));
             }
             http_wrappers.push(HttpWrapper {
                 module,
@@ -294,7 +344,9 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
             let ext_arr = rt
                 .get("extensions")
                 .and_then(|v| v.as_array())
-                .ok_or_else(|| format!("route_rules[{idx}] requires extensions as an array of strings"))?;
+                .ok_or_else(|| {
+                    format!("route_rules[{idx}] requires extensions as an array of strings")
+                })?;
             let mut extensions = Vec::with_capacity(ext_arr.len());
             for ext_val in ext_arr {
                 let ext = ext_val
@@ -315,7 +367,9 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
             let compiled = Regex::new(&pattern)
                 .map_err(|err| format!("route_rules[{idx}] has invalid regex: {err}"))?;
             if !compiled.capture_names().any(|n| n == Some("path")) {
-                return Err(format!("route_rules[{idx}].pattern must define a (?P<path>...) capture group"));
+                return Err(format!(
+                    "route_rules[{idx}].pattern must define a (?P<path>...) capture group"
+                ));
             }
             let opt_str = |key: &str| -> Result<String, String> {
                 match rt.get(key) {
@@ -346,7 +400,10 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
         max_file_bytes,
         settings,
         services,
-        duplicate_helpers: DuplicateHelpersConfig { python: dup_py, js: dup_js },
+        duplicate_helpers: DuplicateHelpersConfig {
+            python: dup_py,
+            js: dup_js,
+        },
         docs,
         baseline,
         external_api,
@@ -358,7 +415,10 @@ fn parse_config_dict(raw: &toml::Value) -> Result<ProjectConfig, String> {
 }
 
 fn pyproject_section(data: &toml::Value) -> Result<Option<toml::Value>, String> {
-    let tool = data.get("tool").cloned().unwrap_or(toml::Value::Table(Default::default()));
+    let tool = data
+        .get("tool")
+        .cloned()
+        .unwrap_or(toml::Value::Table(Default::default()));
     if !tool.is_table() {
         return Err("pyproject.toml tool must be a table".into());
     }
@@ -375,7 +435,8 @@ fn load_toml_file(path: &Path) -> Result<toml::Value, String> {
 }
 
 pub fn load_baseline_file(path: &Path) -> Result<HashMap<String, HashSet<String>>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("failed to read baseline {}: {e}", path.display()))?;
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read baseline {}: {e}", path.display()))?;
     let mut out: HashMap<String, HashSet<String>> = HashMap::new();
     let is_json = path
         .extension()
@@ -431,7 +492,11 @@ pub fn load_baseline_file(path: &Path) -> Result<HashMap<String, HashSet<String>
     Ok(out)
 }
 
-pub fn load_config(root: &Path, config_path: Option<&Path>, user_config_path: Option<&Path>) -> Result<ProjectConfig, String> {
+pub fn load_config(
+    root: &Path,
+    config_path: Option<&Path>,
+    user_config_path: Option<&Path>,
+) -> Result<ProjectConfig, String> {
     let mut user_data = toml::Value::Table(Default::default());
     let mut user_source = None;
     let u_cand = if let Some(p) = user_config_path {
@@ -442,13 +507,15 @@ pub fn load_config(root: &Path, config_path: Option<&Path>, user_config_path: Op
         None
     };
     if let Some(u) = u_cand
-        && u.is_file() {
-            user_data = load_toml_file(&u)?;
-            if u.file_name().and_then(|n| n.to_str()) == Some(PYPROJECT_FILENAME) {
-                user_data = pyproject_section(&user_data)?.unwrap_or(toml::Value::Table(Default::default()));
-            }
-            user_source = Some(u.canonicalize().unwrap_or(u));
+        && u.is_file()
+    {
+        user_data = load_toml_file(&u)?;
+        if u.file_name().and_then(|n| n.to_str()) == Some(PYPROJECT_FILENAME) {
+            user_data =
+                pyproject_section(&user_data)?.unwrap_or(toml::Value::Table(Default::default()));
         }
+        user_source = Some(u.canonicalize().unwrap_or(u));
+    }
 
     if let Some(path) = config_path {
         let mut data = load_toml_file(path)?;

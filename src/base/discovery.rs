@@ -4,35 +4,99 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::constants::{
-    has_ext, CONFIG_FILENAME, HTML_EXTS, JS_EXTS, JSP_EXTS, PYPROJECT_FILENAME,
+    CONFIG_FILENAME, DEFAULT_MAX_UNMARKED_FILES, HTML_EXTS, JS_EXTS, JSP_EXTS, PYPROJECT_FILENAME,
+    has_ext,
 };
 use crate::languages::LanguageId;
 use crate::models::{DiscoveredFiles, ProjectConfig};
 
 pub const DEFAULT_IGNORED_DIRS: &[&str] = &[
-    ".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules", "__pycache__", ".pytest_cache",
-    ".mypy_cache", ".ruff_cache", ".tox", ".nox", "dist", "build", ".next", ".nuxt", "target",
-    "htmlcov", ".eggs", "graphify-out", "coverage", ".svelte-kit", ".turbo", ".parcel-cache",
-    ".cache", ".vite", ".output", ".astro", "storybook-static", ".worktrees", ".idea", ".gradle",
-    ".terraform", ".angular", ".expo", ".yarn", ".pnpm-store", ".npm", ".bun", ".hypothesis",
-    ".ipynb_checkpoints", ".docusaurus", "playwright-report", "test-results", "allure-results",
-    "bower_components", "Pods", "DerivedData", ".direnv", ".pixi", ".conda",
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "env",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    "target",
+    "htmlcov",
+    ".eggs",
+    "graphify-out",
+    "coverage",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".cache",
+    ".vite",
+    ".output",
+    ".astro",
+    "storybook-static",
+    ".worktrees",
+    ".idea",
+    ".gradle",
+    ".terraform",
+    ".angular",
+    ".expo",
+    ".yarn",
+    ".pnpm-store",
+    ".npm",
+    ".bun",
+    ".hypothesis",
+    ".ipynb_checkpoints",
+    ".docusaurus",
+    "playwright-report",
+    "test-results",
+    "allure-results",
+    "bower_components",
+    "Pods",
+    "DerivedData",
+    ".direnv",
+    ".pixi",
+    ".conda",
 ];
 
 const DEFAULT_IGNORED_REL_PREFIXES: &[&str] = &[".claude/worktrees/"];
 const VENDOR_JS_SUFFIXES: &[&str] = &[
-    ".min.js", ".min.mjs", ".min.cjs", ".production.js", ".bundle.js", ".chunk.js", ".umd.js",
+    ".min.js",
+    ".min.mjs",
+    ".min.cjs",
+    ".production.js",
+    ".bundle.js",
+    ".chunk.js",
+    ".umd.js",
 ];
 const LOCKFILE_NAMES: &[&str] = &[
-    "pnpm-lock.yaml", "yarn.lock", "package-lock.json", "npm-shrinkwrap.json", "uv.lock",
-    "poetry.lock", "Cargo.lock", "Gemfile.lock", "composer.lock", "Pipfile.lock", "bun.lock",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "uv.lock",
+    "poetry.lock",
+    "Cargo.lock",
+    "Gemfile.lock",
+    "composer.lock",
+    "Pipfile.lock",
+    "bun.lock",
 ];
 const GENERATED_PY_SUFFIXES: &[&str] = &["_pb2.py", "_pb2_grpc.py"];
 const GENERATED_JS_TS_SUFFIXES: &[&str] = &["_pb.js", "_pb.ts"];
-const IGNORED_TEMP_SUFFIXES: &[&str] = &[".swp", ".swo", ".orig", ".bak", ".tmp", ".js.map", ".css.map"];
+const IGNORED_TEMP_SUFFIXES: &[&str] = &[
+    ".swp", ".swo", ".orig", ".bak", ".tmp", ".js.map", ".css.map",
+];
 const MINIFIED_CHECK_MIN_BYTES: u64 = 16 * 1024;
 const MINIFIED_LINE_LEN: usize = 2000;
 const MINIFIED_PROBE_BYTES: usize = 8192;
@@ -61,8 +125,10 @@ fn is_robot_html(head: &str) -> bool {
     static NAME_RE: OnceLock<Regex> = OnceLock::new();
     static CONTENT_RE: OnceLock<Regex> = OnceLock::new();
     let meta_re = META_RE.get_or_init(|| Regex::new(r"(?is)<meta\b[^>]*>").unwrap());
-    let name_re = NAME_RE.get_or_init(|| Regex::new(r#"(?i)\bname\s*=\s*["']generator["']"#).unwrap());
-    let content_re = CONTENT_RE.get_or_init(|| Regex::new(r#"(?i)\bcontent\s*=\s*["']Robot Framework\b"#).unwrap());
+    let name_re =
+        NAME_RE.get_or_init(|| Regex::new(r#"(?i)\bname\s*=\s*["']generator["']"#).unwrap());
+    let content_re = CONTENT_RE
+        .get_or_init(|| Regex::new(r#"(?i)\bcontent\s*=\s*["']Robot Framework\b"#).unwrap());
     meta_re.find_iter(head).any(|m| {
         let tag = m.as_str();
         name_re.is_match(tag) && content_re.is_match(tag)
@@ -94,9 +160,11 @@ pub fn rel_path(path: &str, root: &Path) -> String {
         format!("{root_s}{}", std::path::MAIN_SEPARATOR)
     };
     if let Some(rel) = path.strip_prefix(&prefix)
-        && !rel.contains("..") && !rel.contains("//") {
-            return rel.replace('\\', "/");
-        }
+        && !rel.contains("..")
+        && !rel.contains("//")
+    {
+        return rel.replace('\\', "/");
+    }
     pathdiff_rel(path, root)
 }
 
@@ -140,7 +208,9 @@ pub fn unsafe_auto_root_reason(root: &Path) -> Option<&'static str> {
 }
 
 fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from).and_then(|p| p.canonicalize().ok().or(Some(p)))
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|p| p.canonicalize().ok().or(Some(p)))
 }
 
 pub fn find_project_root(start: &Path) -> PathBuf {
@@ -156,6 +226,112 @@ pub fn find_project_root(start: &Path) -> PathBuf {
         match cur.parent() {
             Some(parent) if parent != cur => cur = parent.to_path_buf(),
             _ => return original,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanBlock {
+    UnsafeRoot(&'static str),
+    NestedGit(Vec<String>),
+}
+
+impl ScanBlock {
+    pub fn message(&self, root: &Path) -> String {
+        match self {
+            Self::UnsafeRoot(reason) => format!(
+                "refusing to scan {reason} ({}) without a project marker (.git, .codemap.toml, pyproject.toml); cd into a project or pass --root <project>",
+                root.display()
+            ),
+            Self::NestedGit(_) => "SKIPPED (multi-repo root; use --root <repo>)".into(),
+        }
+    }
+}
+
+pub fn scan_block_reason(root: &Path) -> Option<ScanBlock> {
+    if let Some(reason) = unsafe_auto_root_reason(root) {
+        return Some(ScanBlock::UnsafeRoot(reason));
+    }
+    let nested = find_nested_git_repos(root);
+    if nested.is_empty() {
+        None
+    } else {
+        Some(ScanBlock::NestedGit(nested))
+    }
+}
+
+fn unmarked_discover_limit(root: &Path) -> Option<usize> {
+    if has_project_marker(root) {
+        return None;
+    }
+    if let Ok(raw) = std::env::var("CODEMAP_MAX_DISCOVER_FILES")
+        && let Ok(limit) = raw.parse::<usize>()
+        && limit > 0
+    {
+        return Some(limit);
+    }
+    Some(DEFAULT_MAX_UNMARKED_FILES)
+}
+
+struct WalkBudget {
+    limit: Option<usize>,
+    seen: AtomicUsize,
+    dirs_seen: AtomicUsize,
+    aborted: AtomicBool,
+    aborted_dirs: AtomicBool,
+}
+
+impl WalkBudget {
+    fn new(limit: Option<usize>) -> Self {
+        Self {
+            limit,
+            seen: AtomicUsize::new(0),
+            dirs_seen: AtomicUsize::new(0),
+            aborted: AtomicBool::new(false),
+            aborted_dirs: AtomicBool::new(false),
+        }
+    }
+
+    fn note_file(&self) -> bool {
+        if self.aborted.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(limit) = self.limit else {
+            return true;
+        };
+        let seen = self.seen.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen > limit {
+            self.aborted.store(true, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    fn note_dir(&self) -> bool {
+        if self.aborted.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(limit) = self.limit else {
+            return true;
+        };
+        let seen = self.dirs_seen.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen > limit {
+            self.aborted_dirs.store(true, Ordering::Relaxed);
+            self.aborted.store(true, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    fn aborted(&self) -> bool {
+        self.aborted.load(Ordering::Relaxed)
+    }
+
+    fn aborted_label(&self) -> &'static str {
+        if self.aborted_dirs.load(Ordering::Relaxed) {
+            "directories"
+        } else {
+            "files"
         }
     }
 }
@@ -179,11 +355,7 @@ pub fn find_nested_git_repos(root: &Path) -> Vec<String> {
         }
     }
     repos.sort();
-    if repos.len() >= 2 {
-        repos
-    } else {
-        Vec::new()
-    }
+    if repos.len() >= 2 { repos } else { Vec::new() }
 }
 
 fn read_head(path: &Path, limit: usize) -> Option<Vec<u8>> {
@@ -225,7 +397,11 @@ fn glob_to_regex_str(pattern: &str) -> String {
         } else if ch == '?' {
             out.push_str("[^/]");
         } else if ch == '[' {
-            if let Some(j) = chars[i + 1..].iter().position(|c| *c == ']').map(|p| p + i + 1) {
+            if let Some(j) = chars[i + 1..]
+                .iter()
+                .position(|c| *c == ']')
+                .map(|p| p + i + 1)
+            {
                 let mut cls: String = chars[i + 1..j].iter().collect();
                 if cls.starts_with('!') {
                     cls = format!("^{}", &cls[1..]);
@@ -294,7 +470,11 @@ impl CompiledIgnoreLayer {
                 line = line[1..].to_string();
             }
             let pat = glob_to_regex_str(&line);
-            let safe_pat = if regex_syntax_ok(&pat) { pat } else { "^$".to_string() };
+            let safe_pat = if regex_syntax_ok(&pat) {
+                pat
+            } else {
+                "^$".to_string()
+            };
             if !anchored {
                 unanchored_pats.push(safe_pat.clone());
                 unanchored_indices.push(idx);
@@ -389,7 +569,10 @@ fn git_info_exclude_path(root: &Path) -> Option<PathBuf> {
             if common_path.is_absolute() {
                 common_path
             } else {
-                git_dir.join(common_path).canonicalize().unwrap_or_else(|_| git_dir.join(common_rel))
+                git_dir
+                    .join(common_path)
+                    .canonicalize()
+                    .unwrap_or_else(|_| git_dir.join(common_rel))
             }
         }
     } else {
@@ -418,7 +601,11 @@ impl GitIgnoreMatcher {
         Self::with_source_root(root, extra_excludes, None)
     }
 
-    pub(crate) fn with_source_root(root: &Path, extra_excludes: &[String], source_root: Option<&Path>) -> Self {
+    pub(crate) fn with_source_root(
+        root: &Path,
+        extra_excludes: &[String],
+        source_root: Option<&Path>,
+    ) -> Self {
         let mut matcher = Self {
             layers: Vec::new(),
             layers_by_dir: std::collections::HashMap::new(),
@@ -428,8 +615,14 @@ impl GitIgnoreMatcher {
                 .map(|pat| {
                     let path = pat.trim_end_matches('/');
                     let path_re = glob_to_regex(path);
-                    let directory_re = if path == pat { None } else { Some(glob_to_regex(pat)) };
-                    let globstar_prefix = path.strip_suffix("/**").map(|p| (p.to_owned(), format!("{p}/")));
+                    let directory_re = if path == pat {
+                        None
+                    } else {
+                        Some(glob_to_regex(pat))
+                    };
+                    let globstar_prefix = path
+                        .strip_suffix("/**")
+                        .map(|p| (p.to_owned(), format!("{p}/")));
                     ExcludePattern {
                         path: path.to_owned(),
                         path_slash: format!("{path}/"),
@@ -457,12 +650,17 @@ impl GitIgnoreMatcher {
             .collect()
     }
 
-    pub(crate) fn read_dir_layer(&self, dir_path: &Path, dir_rel: &str) -> Option<Arc<CompiledIgnoreLayer>> {
+    pub(crate) fn read_dir_layer(
+        &self,
+        dir_path: &Path,
+        dir_rel: &str,
+    ) -> Option<Arc<CompiledIgnoreLayer>> {
         let mut raw_lines = Vec::new();
         if dir_rel.is_empty()
-            && let Some(exclude_path) = git_info_exclude_path(dir_path) {
-                raw_lines.extend(Self::read_ignore_lines(&exclude_path));
-            }
+            && let Some(exclude_path) = git_info_exclude_path(dir_path)
+        {
+            raw_lines.extend(Self::read_ignore_lines(&exclude_path));
+        }
         let ignore_path = dir_path.join(".gitignore");
         if self.allows_source(&ignore_path) {
             raw_lines.extend(Self::read_ignore_lines(&ignore_path));
@@ -470,12 +668,17 @@ impl GitIgnoreMatcher {
         CompiledIgnoreLayer::from_lines(raw_lines, dir_rel).map(Arc::new)
     }
 
-    pub(crate) fn load_dir(&mut self, dir_path: &Path, dir_rel: &str) -> Option<Arc<CompiledIgnoreLayer>> {
+    pub(crate) fn load_dir(
+        &mut self,
+        dir_path: &Path,
+        dir_rel: &str,
+    ) -> Option<Arc<CompiledIgnoreLayer>> {
         if let Some(cached) = self.layers_by_dir.get(dir_rel) {
             return cached.clone();
         }
         let layer = self.read_dir_layer(dir_path, dir_rel);
-        self.layers_by_dir.insert(dir_rel.to_string(), layer.clone());
+        self.layers_by_dir
+            .insert(dir_rel.to_string(), layer.clone());
         if let Some(ref l) = layer {
             self.layers.push(Arc::clone(l));
         }
@@ -483,16 +686,32 @@ impl GitIgnoreMatcher {
     }
 
     fn allows_source(&self, path: &Path) -> bool {
-        !path.is_symlink() || self.source_root.as_ref().is_none_or(|root| canonical_within_root(path, root).is_some())
+        !path.is_symlink()
+            || self
+                .source_root
+                .as_ref()
+                .is_none_or(|root| canonical_within_root(path, root).is_some())
     }
 
-    pub(crate) fn is_ignored(&self, path_rel: &str, is_dir: bool, active_layers: Option<&[Arc<CompiledIgnoreLayer>]>, skip_ancestor_checks: bool) -> bool {
+    pub(crate) fn is_ignored(
+        &self,
+        path_rel: &str,
+        is_dir: bool,
+        active_layers: Option<&[Arc<CompiledIgnoreLayer>]>,
+        skip_ancestor_checks: bool,
+    ) -> bool {
         if !skip_ancestor_checks {
             let parts: Vec<&str> = path_rel.split('/').collect();
-            if parts.iter().any(|p| ignored_dirs().contains(p) || p.ends_with(".egg-info")) {
+            if parts
+                .iter()
+                .any(|p| ignored_dirs().contains(p) || p.ends_with(".egg-info"))
+            {
                 return true;
             }
-            if DEFAULT_IGNORED_REL_PREFIXES.iter().any(|pref| path_rel.starts_with(pref)) {
+            if DEFAULT_IGNORED_REL_PREFIXES
+                .iter()
+                .any(|pref| path_rel.starts_with(pref))
+            {
                 return true;
             }
             if is_worktree_rel(path_rel) {
@@ -529,9 +748,10 @@ impl GitIgnoreMatcher {
                 return true;
             }
             if let Some((ref prefix, ref prefix_slash)) = pattern.globstar_prefix
-                && (path_rel == prefix || path_rel.starts_with(prefix_slash)) {
-                    return true;
-                }
+                && (path_rel == prefix || path_rel.starts_with(prefix_slash))
+            {
+                return true;
+            }
         }
         false
     }
@@ -596,12 +816,13 @@ fn fnmatch(name: &str, pat: &str) -> bool {
                 }
             }
             if let Some(sp) = star_pi
-                && (star_cross_slash || n[star_ni] != b'/') {
-                    star_ni += 1;
-                    ni = star_ni;
-                    pi = sp;
-                    continue;
-                }
+                && (star_cross_slash || n[star_ni] != b'/')
+            {
+                star_ni += 1;
+                ni = star_ni;
+                pi = sp;
+                continue;
+            }
             return false;
         }
         while pi < p.len() {
@@ -671,7 +892,11 @@ fn is_other_text(rel: &str) -> bool {
     if LOCKFILE_NAMES.contains(&name) {
         return false;
     }
-    if matches!(name, "requirements.txt" | ".gitignore" | "Dockerfile" | "Makefile") || name.starts_with(".env.") {
+    if matches!(
+        name,
+        "requirements.txt" | ".gitignore" | "Dockerfile" | "Makefile"
+    ) || name.starts_with(".env.")
+    {
         return true;
     }
     if rel.ends_with(".sql") && sql_backup_re().is_match(name) {
@@ -691,7 +916,12 @@ fn is_other_text(rel: &str) -> bool {
         || rel.ends_with(".json")
 }
 
-fn is_large_or_minified_bundle(abs_fp: &str, fname: &str, max_bytes: u64, size: Option<u64>) -> bool {
+fn is_large_or_minified_bundle(
+    abs_fp: &str,
+    fname: &str,
+    max_bytes: u64,
+    size: Option<u64>,
+) -> bool {
     let size = match size {
         Some(s) => s,
         None => fs::metadata(abs_fp).map(|m| m.len()).unwrap_or(0),
@@ -708,7 +938,11 @@ fn is_large_or_minified_bundle(abs_fp: &str, fname: &str, max_bytes: u64, size: 
         && let Some(bytes) = read_head(Path::new(abs_fp), MINIFIED_PROBE_BYTES)
     {
         let sample = String::from_utf8_lossy(&bytes);
-        if sample.len() > MINIFIED_LINE_LEN && sample.split('\n').any(|line| line.len() > MINIFIED_LINE_LEN) {
+        if sample.len() > MINIFIED_LINE_LEN
+            && sample
+                .split('\n')
+                .any(|line| line.len() > MINIFIED_LINE_LEN)
+        {
             return true;
         }
     }
@@ -748,7 +982,9 @@ pub fn discover_files(root: &Path, config: &ProjectConfig) -> DiscoveredFiles {
 }
 
 pub(crate) fn canonical_within_root(path: &Path, root: &Path) -> Option<PathBuf> {
-    path.canonicalize().ok().filter(|path| path.starts_with(root))
+    path.canonicalize()
+        .ok()
+        .filter(|path| path.starts_with(root))
 }
 
 fn needs_file_size(fname: &str, max_bytes: u64) -> bool {
@@ -766,14 +1002,75 @@ struct DirScan {
     children: Vec<DirScan>,
 }
 
-pub(crate) fn discover_files_with_source_root(root: &Path, config: &ProjectConfig, source_root: Option<&Path>) -> DiscoveredFiles {
+pub(crate) fn discover_files_with_source_root(
+    root: &Path,
+    config: &ProjectConfig,
+    source_root: Option<&Path>,
+) -> DiscoveredFiles {
+    if let Some(block) = scan_block_reason(root) {
+        return DiscoveredFiles {
+            aborted_reason: Some(block.message(root)),
+            ..DiscoveredFiles::default()
+        };
+    }
     let matcher = GitIgnoreMatcher::with_source_root(root, &config.exclude, source_root);
     let mut out = DiscoveredFiles::default();
-    let max_bytes = config.max_file_bytes;
+    let max_bytes = if config.max_file_bytes == 0 {
+        crate::constants::DEFAULT_MAX_FILE_BYTES
+    } else {
+        config.max_file_bytes
+    };
     let root_layers: Vec<Arc<CompiledIgnoreLayer>> = matcher.layers.clone();
-    let scan = walk_dir(root, "", &root_layers, &matcher, max_bytes);
+    let budget = WalkBudget::new(unmarked_discover_limit(root));
+    let scan = walk_dir(root, "", &root_layers, &matcher, max_bytes, &budget);
     flatten_dir_scan(scan, &mut out);
+    if budget.aborted() {
+        let limit = budget.limit.unwrap_or(DEFAULT_MAX_UNMARKED_FILES);
+        let label = budget.aborted_label();
+        out.aborted_reason = Some(format!(
+            "refusing to scan {} after {limit} {label} without a project marker (.git, .codemap.toml, pyproject.toml); pass --root <project>",
+            root.display()
+        ));
+    }
     out
+}
+
+fn is_tracked_oversized_candidate(abs_fp: &str, name: &str, rel: &str) -> bool {
+    match LanguageId::from_path(name) {
+        Some(LanguageId::Python) => !GENERATED_PY_SUFFIXES.iter().any(|s| name.ends_with(s)),
+        Some(LanguageId::JavaScript) => {
+            !GENERATED_JS_TS_SUFFIXES.iter().any(|s| name.ends_with(s)) && !is_vendor_js(rel)
+        }
+        Some(LanguageId::TypeScript) => !GENERATED_JS_TS_SUFFIXES.iter().any(|s| name.ends_with(s)),
+        Some(LanguageId::Vue) => true,
+        Some(LanguageId::Go) => {
+            !rel.starts_with("vendor/")
+                && !rel.contains("/vendor/")
+                && !name.ends_with("_templ.go")
+                && !name.ends_with(".pb.go")
+        }
+        Some(LanguageId::Rust) => true,
+        Some(LanguageId::Jvm) => true,
+        Some(LanguageId::Html) => has_ext(name, JSP_EXTS) || !is_robot_report(abs_fp, name),
+        Some(LanguageId::Css) => !name.ends_with(".min.css"),
+        Some(LanguageId::Sql) => is_other_text(rel),
+        Some(LanguageId::Robot) => true,
+        Some(LanguageId::EnvShell) => {
+            matches!(
+                name,
+                ".env.example" | ".env.sample" | ".env.template" | ".env.local.example"
+            ) || name.ends_with(".sh")
+        }
+        None => {
+            is_spring_config(name)
+                || is_other_text(rel)
+                || name.ends_with(".dart")
+                || matches!(
+                    name,
+                    ".cursorrules" | "go.mod" | "pom.xml" | "build.gradle" | "build.gradle.kts"
+                )
+        }
+    }
 }
 
 fn walk_dir(
@@ -782,7 +1079,15 @@ fn walk_dir(
     active_layers: &[Arc<CompiledIgnoreLayer>],
     matcher: &GitIgnoreMatcher,
     max_bytes: u64,
+    budget: &WalkBudget,
 ) -> DirScan {
+    if budget.aborted() {
+        return DirScan {
+            files: Vec::new(),
+            skipped_oversized: Vec::new(),
+            children: Vec::new(),
+        };
+    }
     let Ok(entries) = fs::read_dir(dir_path) else {
         return DirScan {
             files: Vec::new(),
@@ -790,18 +1095,15 @@ fn walk_dir(
             children: Vec::new(),
         };
     };
-    let mut entries: Vec<(std::ffi::OsString, fs::DirEntry)> = entries
-        .flatten()
-        .map(|e| (e.file_name(), e))
-        .collect();
+    let mut entries: Vec<(std::ffi::OsString, fs::DirEntry)> =
+        entries.flatten().map(|e| (e.file_name(), e)).collect();
     let has_gitignore = !cur_rel.is_empty() && entries.iter().any(|(n, _)| n == ".gitignore");
     let mut owned_layers: Option<Vec<Arc<CompiledIgnoreLayer>>> = None;
-    if has_gitignore
-        && let Some(local) = matcher.read_dir_layer(dir_path, cur_rel) {
-            let mut combined = active_layers.to_vec();
-            combined.push(local);
-            owned_layers = Some(combined);
-        }
+    if has_gitignore && let Some(local) = matcher.read_dir_layer(dir_path, cur_rel) {
+        let mut combined = active_layers.to_vec();
+        combined.push(local);
+        owned_layers = Some(combined);
+    }
     let layers: &[Arc<CompiledIgnoreLayer>] = owned_layers.as_deref().unwrap_or(active_layers);
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -826,11 +1128,18 @@ fn walk_dir(
             if ignored_dirs().contains(name.as_str()) || name.ends_with(".egg-info") {
                 continue;
             }
-            if DEFAULT_IGNORED_REL_PREFIXES.iter().any(|pref| rel.starts_with(pref)) || is_worktree_rel(&rel) {
+            if DEFAULT_IGNORED_REL_PREFIXES
+                .iter()
+                .any(|pref| rel.starts_with(pref))
+                || is_worktree_rel(&rel)
+            {
                 continue;
             }
             if matcher.is_ignored(&rel, true, Some(layers), true) {
                 continue;
+            }
+            if !budget.note_dir() {
+                break;
             }
             sub_dirs.push((path, rel));
             continue;
@@ -844,11 +1153,15 @@ fn walk_dir(
             continue;
         }
         if matcher.is_ignored(&rel, false, Some(layers), true)
-            && (!is_spring_config(&name) || matcher.is_excluded(&rel, false)) {
-                continue;
-            }
+            && (!is_spring_config(&name) || matcher.is_excluded(&rel, false))
+        {
+            continue;
+        }
         if IGNORED_TEMP_SUFFIXES.iter().any(|s| name.ends_with(s)) || name.ends_with('~') {
             continue;
+        }
+        if !budget.note_file() {
+            break;
         }
         let abs_fp = path.to_string_lossy().to_string();
         if needs_file_size(&name, max_bytes) {
@@ -858,25 +1171,34 @@ fn walk_dir(
                 entry.metadata().ok().map(|m| m.len())
             };
             if is_large_or_minified_bundle(&abs_fp, &name, max_bytes, fsize) {
-                if max_bytes > 0 && fsize.is_some_and(|s| s > max_bytes) {
+                if max_bytes > 0
+                    && fsize.is_some_and(|s| s > max_bytes)
+                    && is_tracked_oversized_candidate(&abs_fp, &name, &rel)
+                {
                     skipped_oversized.push(rel);
                 }
                 continue;
             }
         }
-        let robot_report = (has_ext(&name, HTML_EXTS) || name.ends_with(".vue")) && is_robot_report(&abs_fp, &name);
+        let robot_report = has_ext(&name, HTML_EXTS) && is_robot_report(&abs_fp, &name);
         files.push((abs_fp, rel, robot_report));
     }
 
-    let children = if sub_dirs.len() >= 2 {
+    let children = if budget.aborted() {
+        Vec::new()
+    } else if sub_dirs.len() >= 2 {
         sub_dirs
             .into_par_iter()
-            .map(|(sub_path, sub_rel)| walk_dir(&sub_path, &sub_rel, layers, matcher, max_bytes))
+            .map(|(sub_path, sub_rel)| {
+                walk_dir(&sub_path, &sub_rel, layers, matcher, max_bytes, budget)
+            })
             .collect()
     } else {
         sub_dirs
             .into_iter()
-            .map(|(sub_path, sub_rel)| walk_dir(&sub_path, &sub_rel, layers, matcher, max_bytes))
+            .map(|(sub_path, sub_rel)| {
+                walk_dir(&sub_path, &sub_rel, layers, matcher, max_bytes, budget)
+            })
             .collect()
     };
 
@@ -897,7 +1219,12 @@ fn flatten_dir_scan(scan: DirScan, out: &mut DiscoveredFiles) {
     }
 }
 
-pub(crate) fn classify_file(out: &mut DiscoveredFiles, abs_fp: &str, rel: &str, robot_report: bool) {
+pub(crate) fn classify_file(
+    out: &mut DiscoveredFiles,
+    abs_fp: &str,
+    rel: &str,
+    robot_report: bool,
+) {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     out.all_files.push(abs_fp.to_owned());
 
@@ -948,7 +1275,11 @@ pub(crate) fn classify_file(out: &mut DiscoveredFiles, abs_fp: &str, rel: &str, 
             }
         }
         Some(LanguageId::Go) => {
-            if rel.starts_with("vendor/") || rel.contains("/vendor/") || name.ends_with("_templ.go") || name.ends_with(".pb.go") {
+            if rel.starts_with("vendor/")
+                || rel.contains("/vendor/")
+                || name.ends_with("_templ.go")
+                || name.ends_with(".pb.go")
+            {
                 return;
             }
             if name.ends_with("_test.go") {
@@ -980,7 +1311,10 @@ pub(crate) fn classify_file(out: &mut DiscoveredFiles, abs_fp: &str, rel: &str, 
             }
         }
         Some(LanguageId::EnvShell) => {
-            if matches!(name, ".env.example" | ".env.sample" | ".env.template" | ".env.local.example") {
+            if matches!(
+                name,
+                ".env.example" | ".env.sample" | ".env.template" | ".env.local.example"
+            ) {
                 out.env_files.push(abs_fp.to_owned());
             } else if name.ends_with(".sh") {
                 out.shell_files.push(abs_fp.to_owned());
@@ -1029,19 +1363,30 @@ mod tests {
             normal_body.push_str(&format!("  \"key_{i}\": \"value_{i}\",\n"));
         }
         fs::write(&normal, &normal_body).unwrap();
-        assert!(!is_large_or_minified_bundle(normal.to_str().unwrap(), "normal.json", 0, None));
+        assert!(!is_large_or_minified_bundle(
+            normal.to_str().unwrap(),
+            "normal.json",
+            0,
+            None
+        ));
 
         let minified = dir.join("minified.json");
         let min_body = "x".repeat(20 * 1024);
         fs::write(&minified, &min_body).unwrap();
-        assert!(is_large_or_minified_bundle(minified.to_str().unwrap(), "minified.json", 0, None));
+        assert!(is_large_or_minified_bundle(
+            minified.to_str().unwrap(),
+            "minified.json",
+            0,
+            None
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn parallel_discovery_respects_gitignore_layers_spring_bypass_and_determinism() {
-        let dir = std::env::temp_dir().join(format!("codemap-lint-par-disc-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("codemap-lint-par-disc-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         for sub in [
             "a",
@@ -1067,6 +1412,8 @@ mod tests {
         fs::write(dir.join("b/ignored.py"), "x = 1\n").unwrap();
         fs::write(dir.join("b/ok.py"), "x = 2\n").unwrap();
         fs::write(dir.join("c/big.txt"), "x".repeat(200)).unwrap();
+        fs::write(dir.join("c/big.png"), vec![0u8; 200]).unwrap();
+        fs::write(dir.join("c/big.mp3"), vec![0u8; 200]).unwrap();
         fs::write(dir.join("c/small.py"), "x = 3\n").unwrap();
         fs::write(dir.join("gen/generated.py"), "g = 1\n").unwrap();
         fs::write(dir.join(".worktrees/wt1/wt.py"), "w = 1\n").unwrap();
@@ -1074,7 +1421,8 @@ mod tests {
 
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(dir.join("c/small.py"), dir.join("a/link_small.py")).unwrap();
+            std::os::unix::fs::symlink(dir.join("c/small.py"), dir.join("a/link_small.py"))
+                .unwrap();
             std::os::unix::fs::symlink(dir.join("b"), dir.join("c/link_b")).unwrap();
         }
 
@@ -1085,9 +1433,8 @@ mod tests {
         };
 
         let first = discover_files(&dir, &cfg);
-        let rels = |files: &[String]| -> Vec<String> {
-            files.iter().map(|p| rel_path(p, &dir)).collect()
-        };
+        let rels =
+            |files: &[String]| -> Vec<String> { files.iter().map(|p| rel_path(p, &dir)).collect() };
         let first_all = rels(&first.all_files);
         let first_py = rels(&first.py_files);
         let first_spring = rels(&first.spring_config_files);
@@ -1116,6 +1463,71 @@ mod tests {
             assert!(!first_all.iter().any(|r| r.starts_with("c/link_b/")));
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_tracking_matches_classified_languages_only() {
+        let dir =
+            std::env::temp_dir().join(format!("codemap-lint-oversized-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in ["vendor", "src", "sql", "robot"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let big = "x".repeat(200);
+        // Must be skipped from skipped_oversized (ignored/generated/vendor/lock/binary/backup)
+        fs::write(dir.join("image.png"), vec![0u8; 200]).unwrap();
+        fs::write(dir.join("theme.mp3"), vec![0u8; 200]).unwrap();
+        fs::write(dir.join("package-lock.json"), &big).unwrap();
+        fs::write(dir.join("data.min.json"), &big).unwrap();
+        fs::write(dir.join("sql/backup_2026.sql"), &big).unwrap();
+        fs::write(dir.join("src/msg_pb2.py"), &big).unwrap();
+        fs::write(dir.join("src/msg_pb.ts"), &big).unwrap();
+        fs::write(dir.join("vendor/lib.js"), &big).unwrap();
+        fs::write(dir.join("src/app.min.js"), &big).unwrap();
+        fs::write(dir.join("src/app.min.css"), &big).unwrap();
+        fs::write(dir.join("src/api.pb.go"), &big).unwrap();
+        fs::write(dir.join("src/view_templ.go"), &big).unwrap();
+        fs::write(dir.join("src/script.bash"), &big).unwrap();
+        fs::write(dir.join(".env.local"), &big).unwrap();
+        fs::write(
+            dir.join("robot/report.html"),
+            format!(
+                "<html><head><meta name=\"generator\" content=\"Robot Framework 7.0\"></head><body>{big}</body></html>"
+            ),
+        )
+        .unwrap();
+
+        // Must be reported in skipped_oversized (real tracked sources/configs)
+        fs::write(dir.join("src/app.ts"), &big).unwrap();
+        fs::write(dir.join("src/main.go"), &big).unwrap();
+        fs::write(dir.join("src/main.py"), &big).unwrap();
+        fs::write(dir.join("src/style.css"), &big).unwrap();
+        fs::write(dir.join("sql/schema.sql"), &big).unwrap();
+        fs::write(dir.join("config.json"), &big).unwrap();
+        fs::write(dir.join("src/deploy.sh"), &big).unwrap();
+        fs::write(dir.join(".env.example"), &big).unwrap();
+        fs::write(dir.join("src/index.html"), &big).unwrap();
+
+        let cfg = ProjectConfig {
+            max_file_bytes: 100,
+            ..ProjectConfig::default()
+        };
+        let disc = discover_files(&dir, &cfg);
+        assert_eq!(
+            disc.skipped_oversized,
+            vec![
+                ".env.example",
+                "config.json",
+                "sql/schema.sql",
+                "src/app.ts",
+                "src/deploy.sh",
+                "src/index.html",
+                "src/main.go",
+                "src/main.py",
+                "src/style.css",
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

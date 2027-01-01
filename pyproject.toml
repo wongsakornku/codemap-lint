@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "codemap-lint"
-version = "0.2.1"
+version = "0.2.2"
 description = "Zero-build cross-layer wiring verifier for CI and AI coding agents"
 readme = "README.md"
 license = { text = "MIT" }

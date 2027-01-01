@@ -1,12 +1,14 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::constants::{DEFAULT_API_PREFIXES, DEFAULT_MAX_FILE_BYTES, DEFAULT_OUTPUT_LIMIT};
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ConfidenceLevel {
     Low,
@@ -204,7 +206,13 @@ pub struct RouteDef {
 }
 
 impl RouteDef {
-    pub fn new(method: impl Into<String>, path: impl Into<String>, norm: impl Into<String>, file: impl Into<String>, line: usize) -> Self {
+    pub fn new(
+        method: impl Into<String>,
+        path: impl Into<String>,
+        norm: impl Into<String>,
+        file: impl Into<String>,
+        line: usize,
+    ) -> Self {
         Self {
             method: method.into(),
             path: path.into(),
@@ -275,7 +283,13 @@ pub struct ApiCall {
 }
 
 impl ApiCall {
-    pub fn new(raw: impl Into<String>, norm: impl Into<String>, file: impl Into<String>, line: usize, via: impl Into<String>) -> Self {
+    pub fn new(
+        raw: impl Into<String>,
+        norm: impl Into<String>,
+        file: impl Into<String>,
+        line: usize,
+        via: impl Into<String>,
+    ) -> Self {
         Self {
             raw: raw.into(),
             norm: norm.into(),
@@ -295,13 +309,21 @@ impl ApiCall {
     }
 
     pub fn effective_confidence(&self) -> ConfidenceLevel {
-        if matches!(self.confidence, ConfidenceLevel::Low | ConfidenceLevel::Medium) {
+        if matches!(
+            self.confidence,
+            ConfidenceLevel::Low | ConfidenceLevel::Medium
+        ) {
             return self.confidence;
         }
         if self.origin_dynamic || !self.unresolved_arguments.is_empty() {
             return ConfidenceLevel::Low;
         }
-        if self.dynamic || self.via == "ref" || self.via == "path_ref" || self.norm.contains("{}") || self.norm.contains("{*") {
+        if self.dynamic
+            || self.via == "ref"
+            || self.via == "path_ref"
+            || self.norm.contains("{}")
+            || self.norm.contains("{*")
+        {
             return ConfidenceLevel::Medium;
         }
         ConfidenceLevel::High
@@ -461,7 +483,10 @@ impl LayerFacts {
         merge_map(&mut self.env_sh, other.env_sh);
         merge_map(&mut self.config_reads, other.config_reads);
         merge_map(&mut self.config_ui, other.config_ui);
-        merge_map(&mut self.config_typo_candidates, other.config_typo_candidates);
+        merge_map(
+            &mut self.config_typo_candidates,
+            other.config_typo_candidates,
+        );
         merge_map(&mut self.py_top_defs, other.py_top_defs);
         merge_map(&mut self.js_defs, other.js_defs);
     }
@@ -598,6 +623,7 @@ pub struct DiscoveredFiles {
     pub other_files: Vec<String>,
     pub all_files: Vec<String>,
     pub skipped_oversized: Vec<String>,
+    pub aborted_reason: Option<String>,
 }
 
 impl DiscoveredFiles {

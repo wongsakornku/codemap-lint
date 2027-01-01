@@ -125,7 +125,7 @@ fn outline_diff_preserves_whitespace_in_git_paths() {
     let out = Command::new(bin()).arg("--root").arg(&project)
         .args(["--outline", "--diff"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "api\\rfile.py:\n  second()\n");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "api\\rfile.py:\n  second() :1\n");
 }
 
 
@@ -639,4 +639,37 @@ fn pr_summary_reports_routes_wiring_errors_and_unprotected_mutating_routes() {
     );
 
     fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn python_trace_ignores_other_receiver_method_calls() {
+    let tmp = tempfile_dir("py-trace-attr");
+    fs::write(
+        tmp.join("widget.py"),
+        "class Widget:\n    def draw(self, ctx):\n        self.helper()\n        ctx.restore()\n\n    def helper(self):\n        pass\n",
+    )
+    .unwrap();
+    fs::write(tmp.join("state.py"), "def restore():\n    pass\n").unwrap();
+
+    let out = Command::new(bin())
+        .args([
+            "--root",
+            tmp.to_str().unwrap(),
+            "--trace",
+            "draw",
+            "--direction",
+            "downstream",
+            "--depth",
+            "2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rendered = body.to_string();
+    assert!(rendered.contains("Widget.helper"), "expected self.helper edge: {body}");
+    assert!(!rendered.contains("state.py"), "unexpected ctx.restore -> state.py:restore edge: {body}");
+
+    fs::remove_dir_all(tmp).ok();
 }

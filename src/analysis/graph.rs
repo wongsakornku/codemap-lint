@@ -1,11 +1,9 @@
 use indexmap::IndexSet;
-use regex::Regex;
 use rustpython_parser::ast::{self, Expr, Ranged, Stmt};
 use serde_json::{json, Value};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::OnceLock;
 
 use crate::cache::FileCache;
 use crate::constants::HTTP_VERBS;
@@ -19,11 +17,6 @@ use crate::parsers::py_ast::{ident, PyModule};
 use crate::parsers::rust_lang::{is_rust_identifier, turbofish_call_after, RUST_NON_CALLS};
 use crate::parsers::typescript::outline_ts_react;
 use crate::parsers::vue_sfc::vue_script_lines;
-
-fn call_name_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b([A-Za-z_$][\w$]*)\s*\(").unwrap())
-}
 
 const JS_KEYWORDS: &[&str] = &[
     "if", "for", "while", "switch", "catch", "return", "typeof", "delete", "void", "await", "new", "function",
@@ -175,12 +168,27 @@ fn aliases_for(node: &GraphNode) -> Vec<String> {
     out
 }
 
+struct PyPendingCall {
+    src_id: String,
+    rel: String,
+    callee: String,
+    self_qual: Option<String>,
+    line: usize,
+}
+
+struct PyCallRef {
+    name: String,
+    receiver: Option<String>,
+    is_attr: bool,
+    line: usize,
+}
+
 struct PyIndexState<'a> {
     graph: &'a mut CallGraph,
     loc_to_node: &'a mut HashMap<(String, usize), String>,
     name_to_nodes: &'a mut HashMap<String, Vec<String>>,
     file_defs: &'a mut HashMap<String, HashMap<String, String>>,
-    pending_calls: &'a mut Vec<(String, String, String, usize)>,
+    pending_calls: &'a mut Vec<PyPendingCall>,
 }
 
 fn walk_py_scope(
@@ -284,8 +292,28 @@ fn register_py_fn(
     fdefs.insert(name.to_string(), nid.clone());
     fdefs.insert(qual, nid.clone());
 
-    for (callee_name, lineno) in py_callees(module, body) {
-        state.pending_calls.push((nid.clone(), rel.to_string(), callee_name, lineno));
+    for call in py_callees(module, body) {
+        if call.is_attr {
+            if matches!(call.receiver.as_deref(), Some("self" | "cls"))
+                && let Some(cls) = cls_stack.last()
+            {
+                state.pending_calls.push(PyPendingCall {
+                    src_id: nid.clone(),
+                    rel: rel.to_string(),
+                    self_qual: Some(format!("{cls}.{}", call.name)),
+                    callee: call.name,
+                    line: call.line,
+                });
+            }
+            continue;
+        }
+        state.pending_calls.push(PyPendingCall {
+            src_id: nid.clone(),
+            rel: rel.to_string(),
+            callee: call.name,
+            self_qual: None,
+            line: call.line,
+        });
     }
 }
 
@@ -310,7 +338,7 @@ fn push_exprs<'a>(stack: &mut Vec<PyNode<'a>>, exprs: &'a [Expr]) {
 
 /// Mirror Python's `_py_callees`: LIFO traversal over child nodes matching
 /// `ast.iter_child_nodes` order, without descending into nested defs/classes.
-fn py_callees(module: &PyModule, body: &[Stmt]) -> Vec<(String, usize)> {
+fn py_callees(module: &PyModule, body: &[Stmt]) -> Vec<PyCallRef> {
     let mut out = Vec::new();
     let mut stack: Vec<PyNode<'_>> = body.iter().map(PyNode::Stmt).collect();
     while let Some(node) = stack.pop() {
@@ -432,9 +460,26 @@ fn py_callees(module: &PyModule, body: &[Stmt]) -> Vec<(String, usize)> {
             }
             PyNode::Expr(expr) => match expr {
                 Expr::Call(c) => {
+                    let line = module.line_of(c.range());
                     match c.func.as_ref() {
-                        Expr::Name(n) => out.push((ident(&n.id).to_string(), module.line_of(c.range()))),
-                        Expr::Attribute(a) => out.push((ident(&a.attr).to_string(), module.line_of(c.range()))),
+                        Expr::Name(n) => out.push(PyCallRef {
+                            name: ident(&n.id).to_string(),
+                            receiver: None,
+                            is_attr: false,
+                            line,
+                        }),
+                        Expr::Attribute(a) => {
+                            let receiver = match a.value.as_ref() {
+                                Expr::Name(r) => Some(ident(&r.id).to_string()),
+                                _ => None,
+                            };
+                            out.push(PyCallRef {
+                                name: ident(&a.attr).to_string(),
+                                receiver,
+                                is_attr: true,
+                                line,
+                            });
+                        }
                         _ => {}
                     }
                     stack.push(PyNode::Expr(&c.func));
@@ -552,7 +597,7 @@ fn index_python(
     let mut loc_to_node = HashMap::new();
     let mut name_to_nodes: HashMap<String, Vec<String>> = HashMap::new();
     let mut file_defs: HashMap<String, HashMap<String, String>> = HashMap::new();
-    let mut pending_calls: Vec<(String, String, String, usize)> = Vec::new();
+    let mut pending_calls: Vec<PyPendingCall> = Vec::new();
 
     {
         let mut state = PyIndexState {
@@ -570,25 +615,53 @@ fn index_python(
         }
     }
 
-    for (src_id, rel, callee_name, line) in pending_calls {
-        let mut target = file_defs.get(&rel).and_then(|m| m.get(&callee_name)).cloned();
-        if target.is_none()
-            && let Some(cands) = name_to_nodes.get(&callee_name)
-                && cands.len() == 1 {
-                    target = Some(cands[0].clone());
-                }
-        if let Some(tgt) = target
-            && tgt != src_id {
-                graph.add_edge(GraphEdge {
-                    source: src_id,
-                    target: tgt,
-                    kind: "calls".into(),
-                    file: rel,
-                    line,
-                });
+    for call in pending_calls {
+        let target = if let Some(ref qual) = call.self_qual {
+            file_defs.get(&call.rel).and_then(|m| m.get(qual)).cloned()
+        } else {
+            let mut tgt = file_defs
+                .get(&call.rel)
+                .and_then(|m| m.get(&call.callee))
+                .cloned();
+            if tgt.is_none()
+                && let Some(cands) = name_to_nodes.get(&call.callee)
+                && cands.len() == 1
+            {
+                tgt = Some(cands[0].clone());
             }
+            tgt
+        };
+        if let Some(tgt) = target
+            && tgt != call.src_id
+        {
+            graph.add_edge(GraphEdge {
+                source: call.src_id,
+                target: tgt,
+                kind: "calls".into(),
+                file: call.rel,
+                line: call.line,
+            });
+        }
     }
     loc_to_node
+}
+
+fn js_direct_calls(source: &JsSource) -> impl Iterator<Item = (&str, usize)> {
+    source.tokens.iter().enumerate().filter_map(|(index, token)| {
+        let name = token.text.as_str();
+        let previous = index.checked_sub(1).map_or("", |i| source.text(i));
+        let after_name = index + 1;
+        let opening = if source.words_are(after_name, after_name + 2, &["?", "."]) {
+            after_name + 2
+        } else {
+            after_name
+        };
+        (!matches!(previous, "." | "function")
+            && is_identifier(name)
+            && !JS_KEYWORDS.contains(&name)
+            && source.text(opening) == "(")
+            .then_some((name, token.line))
+    })
 }
 
 fn resolve_js_callee(
@@ -650,15 +723,9 @@ fn register_js_file(
     }
     if file_spans.contains_key(rel) {
         let collect_tokens = |source: &JsSource, pending: &mut Vec<(String, String, usize)>| {
-            for (index, token) in source.tokens.iter().enumerate() {
-                if source.text(index + 1) == "("
-                    && (index == 0 || source.text(index - 1) != "function")
-                    && !JS_KEYWORDS.contains(&token.text.as_str())
-                    && is_identifier(&token.text)
-                {
-                    pending.push((rel.to_string(), token.text.clone(), token.line));
-                }
-            }
+            pending.extend(
+                js_direct_calls(source).map(|(callee, line)| (rel.to_owned(), callee.to_owned(), line)),
+            );
         };
         if let Some(source) = inline_source {
             collect_tokens(&source, pending);
@@ -1050,7 +1117,6 @@ pub fn build_call_graph(facts: &LayerFacts, discovered: &DiscoveredFiles, root: 
         .map(|(id, _)| id.as_str())
         .collect();
 
-    let re = call_name_re();
     let mut routes_by_key: HashMap<String, Vec<RouteDef>> = HashMap::new();
     for r in &facts.routes {
         if r.mount_unresolved {
@@ -1112,24 +1178,20 @@ pub fn build_call_graph(facts: &LayerFacts, discovered: &DiscoveredFiles, root: 
                 let src_path = root.join(&r.file);
                 if src_path.is_file() {
                     let src_str = src_path.to_string_lossy().to_string();
-                    let file_lines = cache.shared_lines(&src_str);
-                    let end_lineno = r.handler_end_line.min(file_lines.len());
-                    for lineno in r.handler_line..=end_lineno {
-                        for caps in re.captures_iter(&file_lines[lineno - 1]) {
-                            let callee = &caps[1];
-                            if JS_KEYWORDS.contains(&callee) {
-                                continue;
-                            }
-                            if let Some(target) = resolve_js_callee(callee, &r.file, &js_file_defs, &js_name_nodes)
-                                && target != hid {
-                                    graph.add_edge(GraphEdge {
-                                        source: hid.clone(),
-                                        target,
-                                        kind: "calls".into(),
-                                        file: r.file.clone(),
-                                        line: lineno,
-                                    });
-                                }
+                    let source = cache.shared_js(&src_str);
+                    for (callee, line) in js_direct_calls(&source)
+                        .filter(|(_, line)| (r.handler_line..=r.handler_end_line).contains(line))
+                    {
+                        if let Some(target) = resolve_js_callee(callee, &r.file, &js_file_defs, &js_name_nodes)
+                            && target != hid
+                        {
+                            graph.add_edge(GraphEdge {
+                                source: hid.clone(),
+                                target,
+                                kind: "calls".into(),
+                                file: r.file.clone(),
+                                line,
+                            });
                         }
                     }
                 }

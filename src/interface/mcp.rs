@@ -18,7 +18,8 @@ use crate::cache::FileCache;
 use crate::cli::{
     Confidence, Direction, Kind, OutlineDetail, config_details, find_results, retain_errors,
 };
-use crate::discovery::canonical_within_root;
+use crate::constants::MAX_TRACE_DEPTH;
+use crate::discovery::{canonical_within_root, scan_block_reason};
 use crate::engine::CodeMapEngine;
 use crate::formatters::prune_empty_in_place;
 use crate::models::ProjectConfig;
@@ -209,7 +210,11 @@ impl Cmr {
                 return json!({"error": "trace requires a start and accepts either to or direction"});
             }
             let direction = args.direction.unwrap_or_default().to_possible_value().unwrap();
-            engine.trace_with_direction(&args.start, args.to.as_deref().unwrap_or(""), args.depth.unwrap_or(4), direction.get_name())
+            let depth = args.depth.unwrap_or(4);
+            if depth > MAX_TRACE_DEPTH {
+                return json!({"error": format!("depth must be at most {MAX_TRACE_DEPTH}")});
+            }
+            engine.trace_with_direction(&args.start, args.to.as_deref().unwrap_or(""), depth, direction.get_name())
         }).await
     }
 
@@ -367,6 +372,9 @@ pub(crate) fn run(
     lean: bool,
 ) -> anyhow::Result<()> {
     let root = root.canonicalize()?;
+    if let Some(block) = scan_block_reason(&root) {
+        anyhow::bail!("{}", block.message(&root));
+    }
     let project = Arc::new(Project {
         root,
         config,

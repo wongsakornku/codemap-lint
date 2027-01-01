@@ -34,14 +34,26 @@ impl CodeMapEngine {
         snippets
     }
 
-    pub fn extract_sql(&mut self, filter: Option<&str>, limit: usize, case_sensitive: bool) -> Value {
+    pub fn extract_sql(
+        &mut self,
+        filter: Option<&str>,
+        limit: usize,
+        case_sensitive: bool,
+    ) -> Value {
         let _p = crate::profile::scope("engine.extract_sql");
         self.cache.clear();
         let discovered = self.discover();
+        if let Some(err) = Self::refuse_discovered(&discovered) {
+            return err;
+        }
         let mut snippets = self.collect_sql_snippets(&discovered, None);
 
         let needle = filter.filter(|f| !f.is_empty()).map(|f| {
-            if case_sensitive { f.to_string() } else { f.to_lowercase() }
+            if case_sensitive {
+                f.to_string()
+            } else {
+                f.to_lowercase()
+            }
         });
         if let Some(ref q) = needle {
             snippets.retain(|s| {
@@ -65,8 +77,10 @@ impl CodeMapEngine {
 
         let total = snippets.len();
         let dynamic_sql = snippets.iter().filter(|s| s.dynamic).count();
-        let mut by_lang: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-        let mut by_kind: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        let mut by_lang: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut by_kind: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
         for s in &snippets {
             *by_lang.entry(s.lang.clone()).or_insert(0) += 1;
             *by_kind.entry(s.kind.clone()).or_insert(0) += 1;
@@ -112,30 +126,43 @@ impl CodeMapEngine {
         self.check_with_scan_count(min_confidence, hotspots).0
     }
 
-    pub(crate) fn check_with_scan_count(&mut self, min_confidence: &str, hotspots: bool) -> (Value, usize) {
+    pub(crate) fn check_with_scan_count(
+        &mut self,
+        min_confidence: &str,
+        hotspots: bool,
+    ) -> (Value, usize) {
         self.check_impl(min_confidence, hotspots, None)
     }
 
     pub(crate) fn check_impl(
-        &mut self, min_confidence: &str, hotspots: bool, scope: Option<&DiffScope>,
+        &mut self,
+        min_confidence: &str,
+        hotspots: bool,
+        scope: Option<&DiffScope>,
     ) -> (Value, usize) {
         let _p = crate::profile::scope("engine.check");
         self.cache.clear();
         let nested = find_nested_git_repos(&self.root);
         if !nested.is_empty() {
-            return (json!({
-                "coverage": {"route_paths": 0, "checked_requests": 0, "matched_paths": 0, "unresolved_origins": 0},
-                "unresolved_routes": [], "duplicate_routes": [], "unmapped_fetches": [], "method_mismatches": [],
-                "cross_port_fetches": [], "unresolved_api_origins": [], "unresolved_api_wrappers": [],
-                "proxied_fetches": [], "external_api_requests": [], "missing_onclick_handlers": {},
-                "missing_dom_ids": {}, "unused_window_handlers": {}, "unknown_setting_reads": [],
-                "unused_settings": [], "unused_env_example": [], "undeclared_env_reads": [],
-                "suspected_setting_typos": {}, "duplicate_helpers": {}, "nested_git_repos": nested,
-                "skipped": "nested_git_repos", "diagnostics": [],
-                "scan_coverage": build_scan_coverage(0, 0, 0, 0, 0, 0, 0, "nested_git_repos")
-            }), 0);
+            return (
+                json!({
+                    "coverage": {"route_paths": 0, "checked_requests": 0, "matched_paths": 0, "unresolved_origins": 0},
+                    "unresolved_routes": [], "duplicate_routes": [], "unmapped_fetches": [], "method_mismatches": [],
+                    "cross_port_fetches": [], "unresolved_api_origins": [], "unresolved_api_wrappers": [],
+                    "proxied_fetches": [], "external_api_requests": [], "missing_onclick_handlers": {},
+                    "missing_dom_ids": {}, "unused_window_handlers": {}, "unknown_setting_reads": [],
+                    "unused_settings": [], "unused_env_example": [], "undeclared_env_reads": [],
+                    "suspected_setting_typos": {}, "duplicate_helpers": {}, "nested_git_repos": nested,
+                    "skipped": "nested_git_repos", "diagnostics": [],
+                    "scan_coverage": build_scan_coverage(0, 0, 0, 0, 0, 0, 0, "nested_git_repos")
+                }),
+                0,
+            );
         }
         let discovered = self.discover();
+        if let Some(err) = Self::refuse_discovered(&discovered) {
+            return (err, 0);
+        }
         let files_scanned = discovered.all_files.len();
         let facts = self.collect_facts(&discovered, FactMode::Check, None);
         let wiring = {
@@ -146,23 +173,46 @@ impl CodeMapEngine {
             let _p = crate::profile::scope("check.config_env");
             check_config_and_env(&facts, &discovered, &mut self.cache, &self.config)
         };
-        let unresolved_routes = wiring.get("unresolved_routes").and_then(|v| v.as_array()).map_or(0, Vec::len);
-        let unresolved_origins = wiring.get("unresolved_api_origins").and_then(|v| v.as_array()).map_or(0, Vec::len);
-        let unresolved_wrappers = wiring.get("unresolved_api_wrappers").and_then(|v| v.as_array()).map_or(0, Vec::len);
+        let unresolved_routes = wiring
+            .get("unresolved_routes")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let unresolved_origins = wiring
+            .get("unresolved_api_origins")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let unresolved_wrappers = wiring
+            .get("unresolved_api_wrappers")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
         let mut out = wiring;
         if let (Some(dst), Some(src)) = (out.as_object_mut(), cfg_env.as_object()) {
             for (k, v) in src {
                 dst.insert(k.clone(), v.clone());
             }
             dst.insert("nested_git_repos".into(), json!(nested));
-            dst.insert("diagnostics".into(), json!(facts.diagnostics.iter().map(|d| d.to_value()).collect::<Vec<_>>()));
+            dst.insert(
+                "diagnostics".into(),
+                json!(
+                    facts
+                        .diagnostics
+                        .iter()
+                        .map(|d| d.to_value())
+                        .collect::<Vec<_>>()
+                ),
+            );
         }
         if hotspots {
             let counts = git_change_counts(&self.root, 90);
             let mut items: Vec<_> = counts.into_iter().collect();
             items.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             items.truncate(20);
-            out["hotspots"] = json!(items.into_iter().map(|(file, commits)| json!({"file": file, "commits": commits})).collect::<Vec<_>>());
+            out["hotspots"] = json!(
+                items
+                    .into_iter()
+                    .map(|(file, commits)| json!({"file": file, "commits": commits}))
+                    .collect::<Vec<_>>()
+            );
         }
         let scan_cov = build_scan_coverage(
             files_scanned,
@@ -190,7 +240,11 @@ impl CodeMapEngine {
             let _p = crate::profile::scope("diff.git_diff");
             match git_diff_files(&self.root, git_ref) {
                 GitDiffOutcome::Ok { git_ref, files } => (git_ref, files),
-                GitDiffOutcome::Err { git_ref, error, reason } => {
+                GitDiffOutcome::Err {
+                    git_ref,
+                    error,
+                    reason,
+                } => {
                     return json!({
                         "ref": git_ref,
                         "error": error,
@@ -210,6 +264,9 @@ impl CodeMapEngine {
 
         self.cache.clear();
         let discovered = self.discover();
+        if let Some(err) = Self::refuse_discovered(&discovered) {
+            return err;
+        }
         let facts = self.collect_facts(&discovered, FactMode::Diff, None);
         let wiring = {
             let _p = crate::profile::scope("diff.wiring");
@@ -280,7 +337,10 @@ impl CodeMapEngine {
                     if let Some(routes) = changed_routes_by_key.get(key) {
                         for r in routes {
                             let r_methods = route_methods_set(&r.method);
-                            if call_method.is_empty() || r_methods.contains("ANY") || r_methods.contains(&call_method) {
+                            if call_method.is_empty()
+                                || r_methods.contains("ANY")
+                                || r_methods.contains(&call_method)
+                            {
                                 matching_routes.push(r);
                             }
                         }
@@ -331,12 +391,17 @@ impl CodeMapEngine {
                 all_route_keys.insert(key.clone(), HashSet::from([key]));
             }
         }
-        let all_route_matcher = (!all_route_keys.is_empty()).then(|| RouteMatcher::new(all_route_keys));
+        let all_route_matcher =
+            (!all_route_keys.is_empty()).then(|| RouteMatcher::new(all_route_keys));
 
         let mut own_calls_sorted: Vec<_> = facts
             .api_calls
             .iter()
-            .filter(|c| changed_set.contains(&c.file) && c.via != "path_ref" && (!c.norm.is_empty() || !c.unresolved_arguments.is_empty()))
+            .filter(|c| {
+                changed_set.contains(&c.file)
+                    && c.via != "path_ref"
+                    && (!c.norm.is_empty() || !c.unresolved_arguments.is_empty())
+            })
             .collect();
         own_calls_sorted.sort_by(|a, b| {
             a.file
@@ -354,14 +419,21 @@ impl CodeMapEngine {
             } else if call.origin_dynamic {
                 "unresolved_origin"
             } else if let Some(matcher) = &all_route_matcher {
-                let mut matched_keys: Vec<String> = matcher.match_path(&call.norm).unwrap_or_default().into_iter().collect();
+                let mut matched_keys: Vec<String> = matcher
+                    .match_path(&call.norm)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
                 matched_keys.sort();
                 let call_method = call.method.as_deref().unwrap_or("").to_ascii_uppercase();
                 'outer: for key in matched_keys {
                     if let Some(routes) = all_routes_by_key.get(&key) {
                         for r in routes {
                             let r_methods = route_methods_set(&r.method);
-                            if call_method.is_empty() || r_methods.contains("ANY") || r_methods.contains(&call_method) {
+                            if call_method.is_empty()
+                                || r_methods.contains("ANY")
+                                || r_methods.contains(&call_method)
+                            {
                                 let mut t_entry = json!({
                                     "method": r.method,
                                     "path": r.path,
@@ -379,7 +451,11 @@ impl CodeMapEngine {
                         }
                     }
                 }
-                if targets.is_empty() { "unmapped" } else { "matched" }
+                if targets.is_empty() {
+                    "unmapped"
+                } else {
+                    "matched"
+                }
             } else {
                 "unmapped"
             };
@@ -405,24 +481,34 @@ impl CodeMapEngine {
         let mut nodes_by_file: HashMap<String, Vec<String>> = HashMap::new();
         for (nid, node) in &graph.nodes {
             if changed_set.contains(&node.file) {
-                nodes_by_file.entry(node.file.clone()).or_default().push(nid.clone());
+                nodes_by_file
+                    .entry(node.file.clone())
+                    .or_default()
+                    .push(nid.clone());
             }
         }
         let mut sorted_changed_rels: Vec<String> = changed_set.iter().cloned().collect();
         sorted_changed_rels.sort();
         let mut call_graph_impact: Vec<(usize, String, Value)> = Vec::new();
         for rel in sorted_changed_rels {
-            let mut ext_deps: BTreeSet<String> = api_dependents_by_changed_file.remove(&rel).unwrap_or_default();
+            let mut ext_deps: BTreeSet<String> = api_dependents_by_changed_file
+                .remove(&rel)
+                .unwrap_or_default();
             let mut callers: Vec<(usize, String, usize, String, Value)> = Vec::new();
             let mut seen_callers: HashSet<(String, String, usize, String, usize)> = HashSet::new();
             let seed_ids = nodes_by_file.get(&rel).cloned().unwrap_or_default();
             let mut visited: HashSet<String> = seed_ids.iter().cloned().collect();
-            let mut queue: VecDeque<(String, usize)> = seed_ids.into_iter().map(|id| (id, 0)).collect();
+            let mut queue: VecDeque<(String, usize)> =
+                seed_ids.into_iter().map(|id| (id, 0)).collect();
             while let Some((cur_id, depth)) = queue.pop_front() {
                 if depth >= 2 {
                     continue;
                 }
-                let target_label = graph.nodes.get(&cur_id).map(|n| n.label.clone()).unwrap_or_else(|| cur_id.clone());
+                let target_label = graph
+                    .nodes
+                    .get(&cur_id)
+                    .map(|n| n.label.clone())
+                    .unwrap_or_else(|| cur_id.clone());
                 if let Some(edges) = graph.incoming.get(&cur_id) {
                     for edge in edges {
                         let Some(src_node) = graph.nodes.get(&edge.source) else {
@@ -431,8 +517,18 @@ impl CodeMapEngine {
                         let next_depth = depth + 1;
                         if !src_node.file.is_empty() && !changed_set.contains(&src_node.file) {
                             ext_deps.insert(src_node.file.clone());
-                            let line = if edge.line > 0 { edge.line } else { src_node.line };
-                            let sig = (src_node.label.clone(), src_node.file.clone(), line, edge.kind.clone(), next_depth);
+                            let line = if edge.line > 0 {
+                                edge.line
+                            } else {
+                                src_node.line
+                            };
+                            let sig = (
+                                src_node.label.clone(),
+                                src_node.file.clone(),
+                                line,
+                                edge.kind.clone(),
+                                next_depth,
+                            );
                             if seen_callers.insert(sig) {
                                 callers.push((
                                     next_depth,
@@ -457,7 +553,12 @@ impl CodeMapEngine {
                 }
             }
             if !ext_deps.is_empty() || !callers.is_empty() {
-                callers.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+                callers.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then(a.1.cmp(&b.1))
+                        .then(a.2.cmp(&b.2))
+                        .then(a.3.cmp(&b.3))
+                });
                 let ext_list: Vec<String> = ext_deps.into_iter().collect();
                 let ext_len = ext_list.len();
                 let caller_vals: Vec<Value> = callers.into_iter().map(|c| c.4).collect();
@@ -481,24 +582,41 @@ impl CodeMapEngine {
             let _p = crate::profile::scope("diff.sql");
             self.collect_sql_snippets(&discovered, Some(&changed_set))
         };
-        sql_items.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)).then(a.end_line.cmp(&b.end_line)));
+        sql_items.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then(a.line.cmp(&b.line))
+                .then(a.end_line.cmp(&b.end_line))
+        });
         let dynamic_sql_count = sql_items.iter().filter(|s| s.dynamic).count();
 
         // 6. Scoped wiring errors
         let mut wiring_errors = Map::new();
         let mut error_count = 0usize;
-        if let Some(arr) = wiring.get("unmapped_fetches").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+        if let Some(arr) = wiring
+            .get("unmapped_fetches")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+        {
             wiring_errors.insert("unmapped_fetches".into(), json!(arr));
             error_count += arr.len();
         }
-        if let Some(arr) = wiring.get("method_mismatches").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+        if let Some(arr) = wiring
+            .get("method_mismatches")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+        {
             wiring_errors.insert("method_mismatches".into(), json!(arr));
             error_count += arr.len();
         }
         if let Some(arr) = wiring.get("cross_port_fetches").and_then(|v| v.as_array()) {
             let filtered: Vec<Value> = arr
                 .iter()
-                .filter(|f| f.get("file").and_then(|v| v.as_str()).is_some_and(|p| changed_set.contains(p)))
+                .filter(|f| {
+                    f.get("file")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|p| changed_set.contains(p))
+                })
                 .cloned()
                 .collect();
             if !filtered.is_empty() {
@@ -513,7 +631,9 @@ impl CodeMapEngine {
                     .filter(|(_, locs)| {
                         locs.as_array().is_some_and(|arr| {
                             arr.iter().any(|loc| {
-                                loc.get("file").and_then(|v| v.as_str()).is_some_and(|p| changed_set.contains(p))
+                                loc.get("file")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|p| changed_set.contains(p))
                             })
                         })
                     })
@@ -530,11 +650,17 @@ impl CodeMapEngine {
         let mut truncated = Map::new();
         if limit > 0 {
             if impacted_callers.len() > limit {
-                truncated.insert("impacted_callers".into(), json!(impacted_callers.len() - limit));
+                truncated.insert(
+                    "impacted_callers".into(),
+                    json!(impacted_callers.len() - limit),
+                );
                 impacted_callers.truncate(limit);
             }
             if calls_in_changed.len() > limit {
-                truncated.insert("calls_in_changed".into(), json!(calls_in_changed.len() - limit));
+                truncated.insert(
+                    "calls_in_changed".into(),
+                    json!(calls_in_changed.len() - limit),
+                );
                 calls_in_changed.truncate(limit);
             }
             if sql_items.len() > limit {
@@ -543,9 +669,18 @@ impl CodeMapEngine {
             }
         }
 
-        let unresolved_routes = wiring.get("unresolved_routes").and_then(|v| v.as_array()).map_or(0, Vec::len);
-        let unresolved_origins = wiring.get("unresolved_api_origins").and_then(|v| v.as_array()).map_or(0, Vec::len);
-        let unresolved_wrappers = wiring.get("unresolved_api_wrappers").and_then(|v| v.as_array()).map_or(0, Vec::len);
+        let unresolved_routes = wiring
+            .get("unresolved_routes")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let unresolved_origins = wiring
+            .get("unresolved_api_origins")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let unresolved_wrappers = wiring
+            .get("unresolved_api_wrappers")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
         let scan_cov = build_scan_coverage(
             discovered.all_files.len(),
             discovered.skipped_oversized.len(),
@@ -663,20 +798,29 @@ impl CodeMapEngine {
     pub fn doctor(&mut self) -> Value {
         self.cache.clear();
         let discovered = self.discover();
+        if let Some(err) = Self::refuse_discovered(&discovered) {
+            return err;
+        }
         let mut detected = Vec::new();
         for adapter in crate::frameworks::ALL_ADAPTERS {
             if adapter.detect_with_config(&discovered, &self.root, &mut self.cache, &self.config) {
                 detected.push(adapter.id());
             }
         }
-        let (version_hints, version_diags) = check_manifest_versions(&discovered, &self.root, &mut self.cache);
-        let mut diagnostics: Vec<Value> = self.cache.diagnostics.iter().map(|d| {
-            let mut rel_diag = d.clone();
-            if !rel_diag.file.is_empty() && Path::new(&rel_diag.file).is_absolute() {
-                rel_diag.file = rel_path(&rel_diag.file, &self.root);
-            }
-            rel_diag.to_value()
-        }).collect();
+        let (version_hints, version_diags) =
+            check_manifest_versions(&discovered, &self.root, &mut self.cache);
+        let mut diagnostics: Vec<Value> = self
+            .cache
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let mut rel_diag = d.clone();
+                if !rel_diag.file.is_empty() && Path::new(&rel_diag.file).is_absolute() {
+                    rel_diag.file = rel_path(&rel_diag.file, &self.root);
+                }
+                rel_diag.to_value()
+            })
+            .collect();
         for d in version_diags {
             diagnostics.push(d.to_value());
         }
@@ -745,18 +889,37 @@ impl CodeMapEngine {
     pub fn check_docs(&mut self, doc_files: Option<&[String]>) -> Value {
         self.cache.clear();
         let discovered = self.discover();
+        if let Some(err) = Self::refuse_discovered(&discovered) {
+            return err;
+        }
         let facts = self.collect_facts(&discovered, FactMode::Docs, None);
-        run_check_docs(&self.root, &mut self.cache, &discovered, &facts, &self.config, doc_files)
+        run_check_docs(
+            &self.root,
+            &mut self.cache,
+            &discovered,
+            &facts,
+            &self.config,
+            doc_files,
+        )
     }
 
     pub fn trace(&mut self, start: &str, to: &str, max_depth: usize) -> Value {
         self.trace_with_direction(start, to, max_depth, "downstream")
     }
 
-    pub(crate) fn trace_with_direction(&mut self, start: &str, to: &str, max_depth: usize, direction: &str) -> Value {
+    pub(crate) fn trace_with_direction(
+        &mut self,
+        start: &str,
+        to: &str,
+        max_depth: usize,
+        direction: &str,
+    ) -> Value {
         let _p = crate::profile::scope("engine.trace");
         self.cache.clear();
         let discovered = self.discover();
+        if let Some(err) = Self::refuse_discovered(&discovered) {
+            return err;
+        }
         let facts = self.collect_facts(&discovered, FactMode::Trace, None);
         let graph = {
             let _p = crate::profile::scope("trace.call_graph");
@@ -775,28 +938,37 @@ impl CodeMapEngine {
         );
         if starts.is_empty() {
             let mut out = json!({"start": start, "error": format!("target not found in call graph: {start}")});
-            if !to.is_empty() { out["to"] = json!(to); }
-            if scan_cov["status"] != "complete" { out["scan_coverage"] = scan_cov; }
+            if !to.is_empty() {
+                out["to"] = json!(to);
+            }
+            if scan_cov["status"] != "complete" {
+                out["scan_coverage"] = scan_cov;
+            }
             return out;
         }
         if !to.is_empty() {
             let ends = graph.resolve(to);
             if ends.is_empty() {
                 let mut err_out = json!({"start": start, "to": to, "error": format!("target not found in call graph: {to}")});
-                if scan_cov["status"] != "complete" { err_out["scan_coverage"] = scan_cov; }
+                if scan_cov["status"] != "complete" {
+                    err_out["scan_coverage"] = scan_cov;
+                }
                 return err_out;
             }
             let mut best: Option<Vec<Value>> = None;
             for s in &starts {
                 for e in &ends {
                     if let Some(cand) = shortest_path(&graph, s, e, max_depth.max(1))
-                        && best.as_ref().is_none_or(|b| cand.len() < b.len()) {
-                            best = Some(cand);
-                        }
+                        && best.as_ref().is_none_or(|b| cand.len() < b.len())
+                    {
+                        best = Some(cand);
+                    }
                 }
             }
             let mut path_out = json!({"start": start, "to": to, "found": best.is_some(), "path": best.unwrap_or_default()});
-            if scan_cov["status"] != "complete" { path_out["scan_coverage"] = scan_cov; }
+            if scan_cov["status"] != "complete" {
+                path_out["scan_coverage"] = scan_cov;
+            }
             return path_out;
         }
         let mut result = json!({
@@ -806,14 +978,16 @@ impl CodeMapEngine {
             "chains": starts.iter().map(|id| walk_chain_in_direction(&graph, id, max_depth, direction == "upstream")).collect::<Vec<_>>(),
         });
         if direction == "both" {
-            result["upstream_chains"] = json!(starts.iter()
-                .map(|id| walk_chain_in_direction(&graph, id, max_depth, true))
-                .collect::<Vec<_>>());
+            result["upstream_chains"] = json!(
+                starts
+                    .iter()
+                    .map(|id| walk_chain_in_direction(&graph, id, max_depth, true))
+                    .collect::<Vec<_>>()
+            );
         }
         if scan_cov["status"] != "complete" {
             result["scan_coverage"] = scan_cov;
         }
         result
     }
-
 }

@@ -6,11 +6,15 @@ pub const DEFAULT_API_PREFIXES: &[&str] = &["/api/"];
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 512 * 1024;
 pub const DEFAULT_OUTPUT_LIMIT: usize = 40;
 pub const MIN_QUERY_LEN: usize = 3;
+pub const DEFAULT_MAX_UNMARKED_FILES: usize = 80_000;
+pub const MAX_TRACE_DEPTH: usize = 16;
 
 pub const JS_EXTS: &[&str] = &[".js", ".mjs", ".cjs"];
 pub const TS_EXTS: &[&str] = &[".ts", ".tsx", ".jsx", ".cts", ".mts"];
 pub const JS_TS_EXTS: &[&str] = &[".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".cts", ".mts"];
-pub const HTML_EXTS: &[&str] = &[".html", ".htm", ".jinja", ".jinja2", ".gohtml", ".tmpl", ".templ"];
+pub const HTML_EXTS: &[&str] = &[
+    ".html", ".htm", ".jinja", ".jinja2", ".gohtml", ".tmpl", ".templ",
+];
 pub const JSP_EXTS: &[&str] = &[".jsp", ".jspx"];
 pub const JVM_EXTS: &[&str] = &[".java", ".kt"];
 pub const ROBOT_EXTS: &[&str] = &[".robot", ".resource"];

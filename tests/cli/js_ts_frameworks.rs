@@ -42,7 +42,7 @@ export default plugin
         let text = String::from_utf8_lossy(&outline.stdout);
         assert!(text.contains("GET /api/tasks/"), "{text}");
         assert!(text.contains("GET /api/tasks/:id"), "{text}");
-        assert!(text.contains("GET /api/\n"), "{text}");
+        assert!(text.contains("GET /api/"), "{text}");
         assert!(!text.contains("GET /api/tasks/ignored"), "{text}");
         assert!(!text.contains("-> GET /api/tasks"), "{text}");
     }

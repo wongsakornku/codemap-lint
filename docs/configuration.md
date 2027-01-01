@@ -14,7 +14,7 @@ Codemap selects a config each time it runs. An explicit `--config FILE` wins, fo
 exclude = ["legacy/**", "migrations/**"]
 # URL prefixes treated as API endpoints (default: ["/api/"])
 api_prefixes = ["/api/", "/v1/"]
-# Skip files larger than this byte limit (default: 524288 = 512 KB, 0 = unlimited).
+# Skip files larger than this byte limit (default: 524288 = 512 KB). 0 uses the default.
 # Minified/bundle JS & HTML files (>=16 KB with >2000-char lines) and generated dirs
 # like graphify-out/ or coverage/ are also auto-skipped.
 max_file_bytes = 524288

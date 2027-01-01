@@ -7,4 +7,5 @@ mod go_rust_jvm;
 mod js_ts_frameworks;
 mod mcp_and_sarif;
 mod python_frameworks;
+mod scan_guards;
 mod sql_and_web;

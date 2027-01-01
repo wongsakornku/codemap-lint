@@ -2,7 +2,7 @@
 
 ## Project
 
-`codemap-lint` (`v0.2.1`) is a Rust (Edition 2024) cross-layer code map and wiring linter distributed on PyPI as prebuilt native wheels via `maturin` (`bindings = "bin"`), with a thin Python shim (`python/code_map/`) so `python -m code_map` delegates to the native `codemap-lint` binary. It keeps zero Python runtime dependencies (`dependencies = []`).
+`codemap-lint` (`v0.2.2`) is a Rust (Edition 2024) cross-layer code map and wiring linter distributed on PyPI as prebuilt native wheels via `maturin` (`bindings = "bin"`), with a thin Python shim (`python/code_map/`) so `python -m code_map` delegates to the native `codemap-lint` binary. It keeps zero Python runtime dependencies (`dependencies = []`).
 
 - CLI & entry point: `src/main.rs`, `src/interface/cli.rs`
 - Engine: `src/engine/`

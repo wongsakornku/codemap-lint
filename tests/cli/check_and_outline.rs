@@ -118,8 +118,8 @@ fetch('/health');
 
     let expected = concat!(
         "app/api/orders.py:\n",
-        "  POST /orders -> create_order() [emits: order.created]\n",
-        "  GET /orders/{id} -> get_order(id: int)\n",
+        "  POST /orders -> create_order() [emits: order.created] :6-13\n",
+        "  GET /orders/{id} -> get_order(id: int) :16-17\n",
         "static/orders.js:\n",
         "  #submit-order -> POST /orders\n",
         "  -> GET /health\n",
@@ -151,7 +151,7 @@ fn compact_outline_keeps_inline_requests_and_unicode_listener_links() {
     fs::write(tmp.join("client.js"), format!("{listener}\n")).unwrap();
     fs::write(tmp.join("client.vue"), format!("<script>{listener}</script>\n")).unwrap();
     for (file, expected) in [
-        ("server.js", "server.js:\n  GET /api/route\n  -> GET /api/upstream\n  -> GET /api/report/{}\n"),
+        ("server.js", "server.js:\n  GET /api/route :3\n  -> GET /api/upstream\n  -> GET /api/report/{}\n"),
         ("client.js", "client.js:\n  #save -> GET /api/orders\n"),
         ("client.vue", "client.vue:\n  #save -> GET /api/orders\n"),
     ] {
@@ -201,17 +201,20 @@ def serialize_internal_order_details_for_background_processing():
     assert_eq!(run(&["--full", "--detail", "docs", "--budget", &full_budget]), full);
 
     let bridges = concat!(
-        "api.py:\n  POST /api/orders -> create_order() [emits: order.created]\n",
+        "api.py:\n  POST /api/orders -> create_order() [emits: order.created] :5-7\n",
         "static/orders.js:\n  #save-order -> POST /api/orders\n",
-        "static/página.html:\n  #save-order\n",
+        "static/página.html:\n  #save-order :1\n",
     );
     let summary_prefix = "3 files, 3 bridges\napi.py\nstatic/orders.js\n";
     let summary = format!("{summary_prefix}static/página.html\n");
+    let compact_budget_num = (compact.chars().count() + 1) / 4;
+    let full_budget_num = (compact.chars().count() + "... [budget: 99/99 tok, level: 0]".len() + 1) / 4;
+    let bridges_budget_num = (bridges.chars().count() + "... [budget: 99/99 tok, level: 1]".len() + 1) / 4;
     for (budget, level, body, flags) in [
-        (93, 0, compact.as_str(), full_flags.as_slice()),
-        (47, 1, bridges, &[]),
-        (47, 1, bridges, &full_flags),
-        (46, 2, summary.as_str(), &[]),
+        (full_budget_num, 0, compact.as_str(), full_flags.as_slice()),
+        (compact_budget_num - 1, 1, bridges, &[]),
+        (full_budget_num - 1, 1, bridges, &full_flags),
+        (bridges_budget_num - 1, 2, summary.as_str(), &[]),
         (24, 2, summary.as_str(), &[]),
         (22, 2, summary_prefix, &[]),
         (8, 2, "", &[]),

@@ -5,7 +5,6 @@ use std::sync::OnceLock;
 use crate::models::OutlineItem;
 
 const MAX_LABEL_LEN: usize = 80;
-const SMALL_CSS_RULE_LIMIT: usize = 25;
 
 fn css_id_sel_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -67,18 +66,6 @@ fn clean_section_comment(raw: &str) -> String {
         return String::new();
     }
     cap_label(&text, MAX_LABEL_LEN)
-}
-
-fn is_root_selector(header: &str) -> bool {
-    let is_ident_like = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-    for (idx, _) in header.match_indices(":root") {
-        let prev_ok = header[..idx].chars().next_back().is_none_or(|c| !is_ident_like(c));
-        let next_ok = header[idx + ":root".len()..].chars().next().is_none_or(|c| !is_ident_like(c));
-        if prev_ok && next_ok {
-            return true;
-        }
-    }
-    false
 }
 
 fn extract_ids_from_unquoted(seg: &str) -> Vec<String> {
@@ -308,6 +295,17 @@ pub fn extract_css_id_selectors(lines: &[String]) -> Vec<(String, usize)> {
     id_selectors
 }
 
+/// Return selector headers and their starting lines, including rules in grouping at-rules.
+pub(crate) fn css_selector_headers(lines: &[String]) -> Vec<(String, usize)> {
+    let (_, _, _, rules) = scan_css(lines);
+    let mut headers: Vec<_> = rules
+        .into_iter()
+        .map(|(header, start, _)| (header, start))
+        .collect();
+    headers.sort_by_key(|(_, start)| *start);
+    headers
+}
+
 /// Extract section comments, block at-rules, and selectors with line ranges from CSS.
 pub fn outline_css(lines: &[String], detail: &str) -> Vec<OutlineItem> {
     outline_css_views(lines, &[detail]).pop().unwrap()
@@ -334,36 +332,13 @@ fn outline_rules(
         items.push(OutlineItem::new("at-rule", cap_label(header, MAX_LABEL_LEN), *start_line, *end_line));
     }
 
-    if detail == "docs" || rules.len() <= SMALL_CSS_RULE_LIMIT {
-        for (header, start_line, end_line) in rules {
-            items.push(OutlineItem::new("selector", cap_label(header, MAX_LABEL_LEN), *start_line, *end_line));
-        }
-    } else {
-        let mut seen_ids: HashSet<String> = HashSet::new();
-        let mut matched_rules: Vec<OutlineItem> = Vec::new();
-        for (header, start_line, end_line) in rules {
-            if is_root_selector(header) {
-                matched_rules.push(OutlineItem::new("selector", cap_label(header, MAX_LABEL_LEN), *start_line, *end_line));
-                continue;
-            }
-            let ids = extract_ids_from_unquoted(header);
-            if ids.is_empty() {
-                continue;
-            }
-            if ids.iter().any(|el_id| !seen_ids.contains(el_id)) {
-                for el_id in ids {
-                    seen_ids.insert(el_id);
-                }
-                matched_rules.push(OutlineItem::new("selector", cap_label(header, MAX_LABEL_LEN), *start_line, *end_line));
-            }
-        }
-        if !matched_rules.is_empty() {
-            items.extend(matched_rules);
-        } else if items.is_empty() {
-            for (header, start_line, end_line) in rules {
-                items.push(OutlineItem::new("selector", cap_label(header, MAX_LABEL_LEN), *start_line, *end_line));
-            }
-        }
+    for (header, start_line, end_line) in rules {
+        items.push(OutlineItem::new(
+            "selector",
+            cap_label(header, MAX_LABEL_LEN),
+            *start_line,
+            *end_line,
+        ));
     }
 
     items.sort_by_key(|item| (item.start_line, item.end_line));
